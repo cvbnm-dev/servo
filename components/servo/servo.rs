@@ -102,7 +102,7 @@ use storage_traits::StorageThreads;
 use style::global_style_data::StyleThreadPool;
 #[cfg(feature = "storage-sql-conformance")]
 use vedro_sql::Provider;
-#[cfg(feature = "storage-sql-conformance")]
+#[cfg(all(feature = "storage-sql-conformance", not(target_env = "ohos")))]
 use vedro_sqlite::SqliteProvider;
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
@@ -1198,7 +1198,15 @@ impl Servo {
             // TODO: Let embedders choose the SQL implementation used for storage,
             // for example OpenHarmony's RDB, with a `ServoBuilder::sql_provider`
             // method. SQLite is the default.
-            #[cfg(feature = "storage-sql-conformance")]
+            // Try-only: use RDB on OpenHarmony. Only the conformance check uses
+            // the provider so far, so this doesn't affect storage.
+            #[cfg(all(feature = "storage-sql-conformance", target_env = "ohos"))]
+            sql_provider: Arc::new(vedro_rdb::RdbProvider::new(
+                "org.servo.servo",
+                "entry",
+                vedro_rdb::SecurityArea::El2,
+            )),
+            #[cfg(all(feature = "storage-sql-conformance", not(target_env = "ohos")))]
             sql_provider: Arc::new(SqliteProvider),
             _cache_directory: cache_directory,
             _private_storage_directory: private_storage_directory,

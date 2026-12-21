@@ -434,6 +434,32 @@ jobs:
           name: hos-${{ inputs.profile }}-scenario-failures-screenshots
           path: "servo_scenario_*_error.jpg"
           if-no-files-found: error
+      # Try-only: run the SQL conformance checks with RDB on the device.
+      - name: Check RDB SQL conformance
+        if: ${{ steps.install_hap.outcome == 'success' && ! cancelled() }}
+        run: |
+          hdc shell aa force-stop org.servo.servo || true
+          hdc shell hilog -r
+          # The default log level on OpenHarmony is warn, which hides the
+          # results of checks that pass.
+          hdc shell aa start -a EntryAbility -b org.servo.servo \
+            --psn=--check-storage-sql-conformance \
+            --ps=--log-filter warn,storage=info
+          summary='SQL conformance: (all [0-9]+ checks passed|[0-9]+ of [0-9]+ checks failed)'
+          for attempt in $(seq 1 30); do
+            hdc shell hilog -x --domain=0xE0C3 > servo-hilog.txt
+            if grep -Eq "$summary" servo-hilog.txt; then
+              break
+            fi
+            sleep 1
+          done
+          hdc shell aa force-stop org.servo.servo || true
+          grep -E 'SQL conformance' servo-hilog.txt || true
+          # Shows whether the log filter reached servoshell.
+          grep -iE 'log filter' servo-hilog.txt || true
+          grep -Eq "$summary" servo-hilog.txt || {
+            echo 'Missing SQL conformance summary'; exit 1;
+          }
       - name: Save result as job output
         id: result
         if: always()

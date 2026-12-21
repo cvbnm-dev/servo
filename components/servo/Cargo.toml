@@ -232,6 +232,7 @@ futures = { workspace = true, features = ["async-await", "std"], optional = true
 [target.'cfg(target_env = "ohos")'.dependencies]
 servo-media-ohos = { workspace = true }
 ohos-pasteboard = { workspace = true, optional = true }
+vedro-rdb = { workspace = true }
 
 [dev-dependencies]
 accesskit_consumer = { workspace = true }

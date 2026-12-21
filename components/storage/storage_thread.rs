@@ -130,7 +130,9 @@ pub fn check_sql_conformance(
                 .filter(|check| check.result.is_err())
                 .count();
             if failed == 0 {
-                info!("SQL conformance: all {} checks passed", report.checks.len());
+                // Try-only: warn, so the summary shows up on OpenHarmony even
+                // if the log filter isn't applied.
+                warn!("SQL conformance: all {} checks passed", report.checks.len());
             } else {
                 warn!(
                     "SQL conformance: {failed} of {} checks failed",
