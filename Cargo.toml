@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "components/media/examples",
     "components/svg",
+    "components/vedro/backends/rdb",
     "components/vedro/backends/sqlite",
     "components/vedro/sql",
     "components/xpath",
@@ -185,6 +186,7 @@ ohos-ime = "0.4.2"
 ohos-ime-sys = "0.2.4"
 ohos-media-sys = "0.1.1"
 ohos-pasteboard = "0.1.0"
+ohos-rdb-sys = "0.1.1"
 ohos-sys-opaque-types = "0.1.7"
 ohos-vsync = "0.1.3"
 ohos-window-manager-sys = "0.1"
@@ -381,6 +383,7 @@ speech_traits = { package = "servo-speech-traits", version = "=0.9.0", path = "c
 storage_traits = { package = "servo-storage-traits", version = "=0.9.0", path = "components/shared/storage" }
 timers = { package = "servo-timers", version = "=0.9.0", path = "components/timers" }
 vedro = { version = "=0.9.0", path = "components/vedro/vedro" }
+vedro-rdb = { version = "=0.9.0", path = "components/vedro/backends/rdb" }
 vedro-sql = { version = "=0.9.0", path = "components/vedro/sql" }
 vedro-sqlite = { version = "=0.9.0", path = "components/vedro/backends/sqlite" }
 vedro-types = { version = "=0.9.0", path = "components/vedro/types" }

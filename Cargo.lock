@@ -6383,6 +6383,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ohos-rdb-sys"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96105fde5e7b713002307e0c3a5a2474bcef6c949d8985c614264584220d576e"
+dependencies = [
+ "ohos-sys-opaque-types",
+]
+
+[[package]]
 name = "ohos-sys-opaque-types"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11579,6 +11588,14 @@ dependencies = [
  "rusqlite",
  "uuid",
  "vedro-types",
+]
+
+[[package]]
+name = "vedro-rdb"
+version = "0.9.0"
+dependencies = [
+ "ohos-rdb-sys",
+ "vedro-sql",
 ]
 
 [[package]]

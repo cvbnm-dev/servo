@@ -23,11 +23,15 @@ logic apart from how requests reach it.
   The crate documentation has examples.
 - `backends/sqlite` (`vedro-sqlite`): the default implementation of
   `vedro-sql`, on top of rusqlite.
+- `backends/rdb` (`vedro-rdb`): an experimental implementation of `vedro-sql`
+  on top of OpenHarmony's relational database (RDB). It isn't used yet.
 
 ## Status
 
 Backend code is moving here from `components/storage` step by step, with small
 cleanups before and after each move to keep it easy to review. The registry
-will be changed to use `vedro-sql`, and an implementation for OpenHarmony's RDB
-may follow. The IndexedDB backend will follow the same path.
-See [#50077](https://github.com/servo/servo/issues/50077) for the plan.
+will be changed to use `vedro-sql`. The IndexedDB backend will follow the same
+path. See [#50077](https://github.com/servo/servo/issues/50077) for the plan.
+
+`vedro-rdb` fails a few conformance checks, because RDB doesn't support
+everything SQLite does. Its crate documentation lists them.

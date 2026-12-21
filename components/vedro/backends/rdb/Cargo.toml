@@ -1,0 +1,22 @@
+[package]
+name = "vedro-rdb"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "An implementation of vedro-sql on top of OpenHarmony's relational database (RDB)."
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+vedro-sql = { workspace = true }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+ohos-rdb-sys = { workspace = true, features = ["api-20"] }
+
+[lints]
+workspace = true

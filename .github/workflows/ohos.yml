@@ -103,6 +103,11 @@ jobs:
         run: |
           ./mach build --locked --target ${{ matrix.target }} --profile ${{ inputs.profile }}
           mv target/cargo-timings target/cargo-timings-ohos-${{ matrix.target }}
+      # Servo doesn't use vedro-rdb yet, so the build above doesn't compile it.
+      - name: Check vedro-rdb (arch ${{ matrix.target }})
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --locked -p vedro-rdb --target ${{ matrix.target }}
       - name: Archive build timing
         uses: actions/upload-artifact@v7
         with:
