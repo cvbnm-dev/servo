@@ -9,8 +9,8 @@
 //! also be run at runtime, for example to diagnose a platform's SQL
 //! implementation on a real device.
 
-use std::fmt;
 use std::path::Path;
+use std::{fmt, fs, thread};
 
 use crate::{Connection, Error, OptionalExtension, Provider, Result, Value};
 
@@ -58,7 +58,12 @@ type CheckFn = fn(&dyn Provider, &Path) -> Result<()>;
 const CHECKS: &[(&str, CheckFn)] = &[
     ("execute_statement", execute_statement),
     ("round_trip_values", round_trip_values),
+    ("round_trip_text", round_trip_text),
     ("changed_rows", changed_rows),
+    (
+        "changed_rows_without_transaction",
+        changed_rows_without_transaction,
+    ),
     ("query_without_rows", query_without_rows),
     ("query_many_rows", query_many_rows),
     ("stop_reading_early", stop_reading_early),
@@ -78,16 +83,29 @@ const CHECKS: &[(&str, CheckFn)] = &[
         commit_persists_across_reopen,
     ),
     ("drop_rolls_back", drop_rolls_back),
+    ("several_databases", several_databases),
+    ("same_name_in_other_directory", same_name_in_other_directory),
+    ("many_open_databases", many_open_databases),
+    ("open_twice", open_twice),
+    (
+        "uncommitted_changes_stay_private",
+        uncommitted_changes_stay_private,
+    ),
+    ("remove_and_recreate", remove_and_recreate),
+    ("move_to_another_thread", move_to_another_thread),
 ];
 
-/// Runs all checks. Each check uses its own database file in `dir`, which
-/// should be an empty directory that the caller removes afterwards.
+/// Runs all checks. Each check uses its own directory in `dir`, which should
+/// be an empty directory that the caller removes afterwards.
 pub fn run(provider: &dyn Provider, dir: &Path) -> Report {
     let checks = CHECKS
         .iter()
-        .map(|(name, check)| Check {
-            name,
-            result: check(provider, &dir.join(format!("{name}.db"))),
+        .map(|(name, check)| {
+            let dir = dir.join(name);
+            let result = fs::create_dir_all(&dir)
+                .map_err(Error::new)
+                .and_then(|()| check(provider, &dir));
+            Check { name, result }
         })
         .collect();
     Report { checks }
@@ -115,11 +133,13 @@ fn count(connection: &mut Connection, sql: &str) -> Result<i64> {
     transaction.query_row(sql, [], |row| row.get(0))
 }
 
-fn execute_statement(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn execute_statement(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     open_with_table(provider, path).map(|_| ())
 }
 
-fn round_trip_values(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn round_trip_values(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = provider.open(path)?;
     connection.execute(
         "CREATE TABLE items (number INTEGER, text TEXT, missing TEXT)",
@@ -145,7 +165,35 @@ fn round_trip_values(provider: &dyn Provider, path: &Path) -> Result<()> {
     )
 }
 
-fn changed_rows(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn round_trip_text(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
+    let mut connection = open_with_table(provider, path)?;
+    let mut texts = vec!["", "a", "é", "✓", "🦀"];
+    for text in &texts {
+        insert(&mut connection, text)?;
+    }
+    // Implementations may reject text with a NUL, but must not cut it short.
+    for text in ["a\0", "a\0b"] {
+        if insert(&mut connection, text).is_ok() {
+            texts.push(text);
+        }
+    }
+    ensure(values(&mut connection)? == texts, "Text did not round trip")?;
+    // SQL can make such text too, even if it can't be stored.
+    let transaction = connection.transaction()?;
+    for (sql, text) in [
+        ("SELECT 'a' || char(0)", "a\0"),
+        ("SELECT 'a' || char(0) || 'b'", "a\0b"),
+    ] {
+        if let Ok(read) = transaction.query_row(sql, [], |row| row.get::<_, String>(0)) {
+            ensure(read == text, "Text with a NUL was cut short")?;
+        }
+    }
+    Ok(())
+}
+
+fn changed_rows(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     let transaction = connection.transaction()?;
     for value in ["a", "b", "b"] {
@@ -164,7 +212,38 @@ fn changed_rows(provider: &dyn Provider, path: &Path) -> Result<()> {
     ensure(changed == 2, "A delete did not report two changed rows")
 }
 
-fn query_without_rows(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn changed_rows_without_transaction(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
+    let connection = open_with_table(provider, path)?;
+    // The ids differ from the expected numbers, so that returning the last
+    // inserted id instead fails.
+    for (sql, expected) in [
+        (
+            "INSERT INTO items (id, value) VALUES (10, 'a'), (20, 'b'), (30, 'b')",
+            3,
+        ),
+        ("UPDATE items SET value = 'c' WHERE value = 'b'", 2),
+        ("DELETE FROM items WHERE value = 'x'", 0),
+        ("DELETE FROM items WHERE value = 'c'", 2),
+        ("REPLACE INTO items (id, value) VALUES (10, 'd')", 1),
+    ] {
+        let changed = connection.execute(sql, [])?;
+        ensure(
+            changed == expected,
+            &format!("{sql} reported {changed} changed rows instead of {expected}"),
+        )?;
+    }
+    // A connection also sees its own uncommitted changes, so open another one.
+    drop(connection);
+    let mut connection = provider.open(path)?;
+    ensure(
+        values(&mut connection)? == ["d"],
+        "Statements outside of a transaction were not committed",
+    )
+}
+
+fn query_without_rows(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     let transaction = connection.transaction()?;
     let id: Option<i64> = transaction
@@ -180,7 +259,8 @@ fn query_without_rows(provider: &dyn Provider, path: &Path) -> Result<()> {
     ensure(ids == 0, "A query matching no rows returned rows")
 }
 
-fn query_many_rows(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn query_many_rows(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     let transaction = connection.transaction()?;
     for value in ["a", "b", "c"] {
@@ -198,7 +278,8 @@ fn query_many_rows(provider: &dyn Provider, path: &Path) -> Result<()> {
     ensure(first == "a", "query_row did not return the first row")
 }
 
-fn stop_reading_early(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn stop_reading_early(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     let transaction = connection.transaction()?;
     for value in ["a", "b", "c"] {
@@ -230,17 +311,21 @@ fn stop_reading_early(provider: &dyn Provider, path: &Path) -> Result<()> {
     transaction.commit()
 }
 
-fn invalid_sql_fails(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn invalid_sql_fails(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     let transaction = connection.transaction()?;
-    // Implementations may report invalid SQL when preparing or when executing.
+    // Implementations may report invalid SQL when preparing, when querying, or
+    // when reading the first row, like any other error that happens while
+    // running a query.
     let result = transaction
         .prepare("SELECT missing FROM items")
-        .and_then(|mut statement| statement.query([]).map(|_| ()));
+        .and_then(|mut statement| statement.query([])?.next().map(|_| ()));
     ensure(result.is_err(), "Invalid SQL did not fail")
 }
 
-fn failed_statement_keeps_transaction(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn failed_statement_keeps_transaction(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = provider.open(path)?;
     connection.execute("CREATE TABLE items (value TEXT UNIQUE)", [])?;
     let transaction = connection.transaction()?;
@@ -255,7 +340,8 @@ fn failed_statement_keeps_transaction(provider: &dyn Provider, path: &Path) -> R
     )
 }
 
-fn wrong_type_fails(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn wrong_type_fails(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     let transaction = connection.transaction()?;
     transaction.execute("INSERT INTO items (value) VALUES (?1)", ["a"])?;
@@ -271,7 +357,7 @@ fn wrong_type_fails(provider: &dyn Provider, path: &Path) -> Result<()> {
     })
 }
 
-fn in_memory(provider: &dyn Provider, _path: &Path) -> Result<()> {
+fn in_memory(provider: &dyn Provider, _dir: &Path) -> Result<()> {
     let create = "CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)";
     let mut first = provider.open_in_memory()?;
     first.execute(create, [])?;
@@ -291,7 +377,8 @@ fn in_memory(provider: &dyn Provider, _path: &Path) -> Result<()> {
     )
 }
 
-fn insert_returning(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn insert_returning(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     let transaction = connection.transaction()?;
     let first: i64 = transaction.query_row(
@@ -312,7 +399,8 @@ fn insert_returning(provider: &dyn Provider, path: &Path) -> Result<()> {
     ensure(rows == 2, "INSERT ... RETURNING did not insert every row")
 }
 
-fn upsert_returning(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn upsert_returning(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = provider.open(path)?;
     connection.execute(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT UNIQUE)",
@@ -330,7 +418,8 @@ fn upsert_returning(provider: &dyn Provider, path: &Path) -> Result<()> {
     )
 }
 
-fn partial_unique_index(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn partial_unique_index(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = provider.open(path)?;
     connection.execute("CREATE TABLE items (kind TEXT NOT NULL, context TEXT)", [])?;
     connection.execute(
@@ -358,7 +447,8 @@ fn partial_unique_index(provider: &dyn Provider, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn foreign_key_cascade(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn foreign_key_cascade(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = provider.open(path)?;
     // vedro enables foreign keys itself when it opens a database, so this checks that enabling
     // them works, not that they are enabled by default.
@@ -388,7 +478,8 @@ fn foreign_key_cascade(provider: &dyn Provider, path: &Path) -> Result<()> {
     )
 }
 
-fn commit_persists_across_reopen(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn commit_persists_across_reopen(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     {
         let mut connection = open_with_table(provider, path)?;
         let transaction = connection.transaction()?;
@@ -402,7 +493,8 @@ fn commit_persists_across_reopen(provider: &dyn Provider, path: &Path) -> Result
     )
 }
 
-fn drop_rolls_back(provider: &dyn Provider, path: &Path) -> Result<()> {
+fn drop_rolls_back(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
     let mut connection = open_with_table(provider, path)?;
     {
         let transaction = connection.transaction()?;
@@ -411,5 +503,160 @@ fn drop_rolls_back(provider: &dyn Provider, path: &Path) -> Result<()> {
     ensure(
         count(&mut connection, "SELECT COUNT(*) FROM items")? == 0,
         "Dropping a transaction did not roll it back",
+    )
+}
+
+fn insert(connection: &mut Connection, value: &str) -> Result<()> {
+    let transaction = connection.transaction()?;
+    transaction.execute("INSERT INTO items (value) VALUES (?1)", [value])?;
+    transaction.commit()
+}
+
+fn values(connection: &mut Connection) -> Result<Vec<String>> {
+    let transaction = connection.transaction()?;
+    let mut statement = transaction.prepare("SELECT value FROM items ORDER BY id")?;
+    statement.query_map([], |row| row.get(0))?.collect()
+}
+
+fn several_databases(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let mut first = open_with_table(provider, &dir.join("first.db"))?;
+    let mut second = open_with_table(provider, &dir.join("second.db"))?;
+    insert(&mut first, "a")?;
+    insert(&mut second, "b")?;
+    ensure(
+        values(&mut first)? == ["a"] && values(&mut second)? == ["b"],
+        "Two databases in one directory shared their data",
+    )
+}
+
+fn same_name_in_other_directory(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    fs::create_dir(&a).map_err(Error::new)?;
+    fs::create_dir(&b).map_err(Error::new)?;
+    let mut first = open_with_table(provider, &a.join("test.db"))?;
+    let mut second = open_with_table(provider, &b.join("test.db"))?;
+    insert(&mut first, "a")?;
+    insert(&mut second, "b")?;
+    ensure(
+        values(&mut first)? == ["a"] && values(&mut second)? == ["b"],
+        "Databases with the same name in different directories shared their data",
+    )
+}
+
+fn many_open_databases(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    // Errors tell which database failed, as a platform may only fail after it
+    // opened many.
+    let in_database = |index: usize, error: Error| Error::new(format!("Database {index}: {error}"));
+    let mut connections = Vec::new();
+    for index in 0..64 {
+        let mut connection = open_with_table(provider, &dir.join(format!("{index}.db")))
+            .map_err(|error| in_database(index, error))?;
+        insert(&mut connection, &index.to_string()).map_err(|error| in_database(index, error))?;
+        connections.push(connection);
+    }
+    for (index, connection) in connections.iter_mut().enumerate() {
+        let values = values(connection).map_err(|error| in_database(index, error))?;
+        ensure(
+            values == [index.to_string()],
+            &format!("Database {index} lost its data while many were open"),
+        )?;
+    }
+    Ok(())
+}
+
+fn open_twice(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
+    let mut first = open_with_table(provider, path)?;
+    let mut second = provider.open(path)?;
+    insert(&mut first, "a")?;
+    ensure(
+        values(&mut second)? == ["a"],
+        "A committed row was missing from a second connection",
+    )?;
+    // Closing one connection must not affect the other.
+    drop(first);
+    insert(&mut second, "b")?;
+    ensure(
+        values(&mut second)? == ["a", "b"],
+        "A connection stopped working after another one was closed",
+    )
+}
+
+fn uncommitted_changes_stay_private(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = &dir.join("test.db");
+    let mut first = open_with_table(provider, path)?;
+    let mut second = provider.open(path)?;
+    let transaction = first.transaction()?;
+    transaction.execute("INSERT INTO items (value) VALUES (?1)", ["a"])?;
+    ensure(
+        values(&mut second)?.is_empty(),
+        "A second connection saw a row before it was committed",
+    )?;
+    transaction.commit()?;
+    ensure(
+        values(&mut second)? == ["a"],
+        "A committed row was missing from a second connection",
+    )
+}
+
+fn remove_and_recreate(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let (removed, kept) = (dir.join("removed"), dir.join("kept"));
+    fs::create_dir(&removed).map_err(Error::new)?;
+    fs::create_dir(&kept).map_err(Error::new)?;
+    let mut other = open_with_table(provider, &kept.join("test.db"))?;
+    insert(&mut other, "b")?;
+    {
+        let mut connection = open_with_table(provider, &removed.join("test.db"))?;
+        insert(&mut connection, "a")?;
+    }
+    // Removing a closed database's directory removes the database with every
+    // file that belongs to it.
+    fs::remove_dir_all(&removed).map_err(Error::new)?;
+    fs::create_dir(&removed).map_err(Error::new)?;
+    let mut connection = open_with_table(provider, &removed.join("test.db"))?;
+    ensure(
+        values(&mut connection)?.is_empty(),
+        "A database created again in a removed directory had old data",
+    )?;
+    ensure(
+        values(&mut other)? == ["b"],
+        "Removing a database changed another one",
+    )?;
+    // An open connection can still read files that were removed, so only
+    // opening the other database again shows that its files are still there.
+    drop(other);
+    let mut other = provider.open(&kept.join("test.db"))?;
+    ensure(
+        values(&mut other)? == ["b"],
+        "Removing a database removed the files of another one",
+    )
+}
+
+fn move_to_another_thread(provider: &dyn Provider, dir: &Path) -> Result<()> {
+    let path = dir.join("test.db");
+    let in_memory = provider.open_in_memory()?;
+    in_memory.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)",
+        [],
+    )?;
+    // Storage may open a database on one thread, and use and close it on
+    // another.
+    for mut connection in [open_with_table(provider, &path)?, in_memory] {
+        insert(&mut connection, "a")?;
+        let moved = thread::spawn(move || {
+            insert(&mut connection, "b")?;
+            values(&mut connection)
+        })
+        .join()
+        .map_err(|_| Error::new("A connection panicked on another thread"))??;
+        ensure(
+            moved == ["a", "b"],
+            "A connection lost data on another thread",
+        )?;
+    }
+    let mut connection = provider.open(&path)?;
+    ensure(
+        values(&mut connection)? == ["a", "b"],
+        "A connection closed on another thread lost data",
     )
 }
