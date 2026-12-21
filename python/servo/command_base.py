@@ -734,6 +734,7 @@ class CommandBase(object):
         capture_output: bool = False,
         target_override: Optional[str] = None,
         subcommand: str | None = None,
+        build_type: Optional[BuildType] = None,
         **_kwargs: Any,
     ) -> CompletedProcess[bytes] | int:
         env = cast(dict[str, str], env or self.build_env())
@@ -806,6 +807,10 @@ class CommandBase(object):
                 features.append("webgl-backtrace")
             if self.config["build"]["dom-backtrace"]:
                 features.append("js_backtrace")
+            # Builds that are shipped leave out the conformance check of the
+            # storage SQL implementation, which is only for development and CI.
+            if build_type is None or not build_type.is_prod():
+                features.append("storage-sql-conformance")
             args += ["--features", " ".join(features)]
 
         if with_debug_assertions or self.config["build"]["debug-assertions"]:
