@@ -266,6 +266,14 @@ impl WebResourceLoad {
         &self.request
     }
 
+    /// Refuse the request before a response exists. Unlike cancelling an
+    /// intercepted load, this reports no response headers or status.
+    pub fn cancel(mut self) {
+        if let Err(error) = self.responder.send(WebResourceResponseMsg::CancelLoad) {
+            self.error_sender.raise_response_send_error(error);
+        }
+    }
+
     /// Intercept this [`WebResourceLoad`] and control the response via the returned
     /// [`InterceptedWebResourceLoad`].
     pub fn intercept(mut self, response: WebResourceResponse) -> InterceptedWebResourceLoad {
@@ -1254,6 +1262,24 @@ mod test {
             )
             .status_code(StatusCode::IM_A_TEAPOT)
         };
+
+        // Local refusal sends neither a placeholder status nor the automatic fallback.
+        let errors = ServoErrorChannel::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
+        request.cancel();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WebResourceResponseMsg::CancelLoad)
+        ));
+        assert!(matches!(receiver.try_recv(), Err(_)));
+        assert!(errors.try_recv().is_none());
+
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
+        drop(receiver);
+        request.cancel();
+        assert!(errors.try_recv().is_some());
 
         // Explicit intercept with explicit cancel yields Start and Cancel and nothing else
         let errors = ServoErrorChannel::default();
