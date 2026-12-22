@@ -11,6 +11,7 @@
 pub mod embedder_controls;
 pub mod geolocation;
 pub mod input_events;
+pub mod request_origin;
 pub mod resources;
 pub mod user_contents;
 pub mod webdriver;
