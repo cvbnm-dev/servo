@@ -24,7 +24,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Sender, unbounded};
 use cssparser::SourceLocation;
 use dom_struct::dom_struct;
-use embedder_traits::user_contents::UserScript;
+use embedder_traits::user_contents::{UserContentManagerId, UserScript};
 use embedder_traits::{
     AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
     SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
@@ -447,6 +447,11 @@ pub(crate) struct Window {
     /// Cross-process access to `Paint`.
     #[no_trace]
     paint_api: CrossProcessPaintApi,
+
+    /// Synchronous child creation bypasses the constellation's pipeline
+    /// constructor. Pass on the manager of this WebView in that case too.
+    #[no_trace]
+    user_content_manager_id: Option<UserContentManagerId>,
 
     /// The [`UserScript`]s added via `UserContentManager`. These are potentially shared with other
     /// `WebView`s in this `ScriptThread`.
@@ -887,6 +892,10 @@ impl Window {
 
     pub(crate) fn paint_api(&self) -> &CrossProcessPaintApi {
         &self.paint_api
+    }
+
+    pub(crate) fn user_content_manager_id(&self) -> Option<UserContentManagerId> {
+        self.user_content_manager_id
     }
 
     pub(crate) fn userscripts(&self) -> &[UserScript] {
@@ -4227,6 +4236,7 @@ impl Window {
         unminify_js: bool,
         unminify_css: bool,
         local_script_source: Option<String>,
+        user_content_manager_id: Option<UserContentManagerId>,
         user_scripts: Rc<Vec<UserScript>>,
         player_context: WindowGLContext,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
@@ -4312,6 +4322,7 @@ impl Window {
             paint_worklet: Default::default(),
             exists_mut_observer: Cell::new(false),
             paint_api,
+            user_content_manager_id,
             user_scripts,
             player_context,
             throttled: Cell::new(false),

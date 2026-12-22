@@ -476,11 +476,22 @@ impl ServoInner {
                     );
                 }
             },
+            NetToEmbedderMsg::InterceptionChanged(id, key, result) => {
+                if let Some(view) = self.get_webview_handle(id) {
+                    view.observe(|observer| observer.outcome(key, result));
+                }
+            },
             NetToEmbedderMsg::WebResourceRequested(
                 webview_id,
                 web_resource_request,
                 response_sender,
+                observed,
             ) => {
+                if let Some(key) = observed
+                    && let Some(view) = webview_id.and_then(|id| self.get_webview_handle(id))
+                {
+                    view.observe(|observer| observer.requested(key));
+                }
                 if let Some(webview) =
                     webview_id.and_then(|webview_id| self.get_webview_handle(webview_id))
                 {
@@ -870,6 +881,11 @@ impl ServoInner {
     fn handle_constellation_embedder_message(&self, message: ConstellationToEmbedderMsg) {
         match message {
             ConstellationToEmbedderMsg::ShutdownComplete => self.finish_shutting_down(),
+            ConstellationToEmbedderMsg::FrameChanged(id, change) => {
+                if let Some(view) = self.get_webview_handle(id) {
+                    view.observe(|observer| observer.update(change));
+                }
+            },
             ConstellationToEmbedderMsg::AllowNavigationRequest(
                 webview_id,
                 pipeline_id,

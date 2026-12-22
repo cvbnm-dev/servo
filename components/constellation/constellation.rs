@@ -182,7 +182,7 @@ use webgpu::canvas_context::WebGpuExternalImageMap;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPU, WebGPURequest};
 
-use super::embedder::ConstellationToEmbedderMsg;
+use super::embedder::{ConstellationToEmbedderMsg, FrameChange};
 use crate::broadcastchannel::BroadcastChannels;
 use crate::browsingcontext::{
     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
@@ -1044,13 +1044,30 @@ where
             target_snapshot_params,
             frame_name: name,
         };
+        self.observe_frame(
+            webview_id,
+            FrameChange::Started(browsing_context_id, new_pipeline_id, parent_pipeline_id),
+        );
         let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
             Ok(pipeline) => pipeline,
-            Err(error) => return self.handle_send_error(new_pipeline_id, error),
+            Err(error) => {
+                self.observe_frame(
+                    webview_id,
+                    FrameChange::Retired(browsing_context_id, new_pipeline_id),
+                );
+                return self.handle_send_error(new_pipeline_id, error);
+            },
         };
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
+    }
+
+    fn observe_frame(&self, webview_id: WebViewId, change: FrameChange) {
+        if embedder_traits::request_origin::is_observed(webview_id) {
+            self.constellation_to_embedder_proxy
+                .send(ConstellationToEmbedderMsg::FrameChanged(webview_id, change));
+        }
     }
 
     /// Get an iterator for the fully active browsing contexts in a subtree.
@@ -3106,6 +3123,12 @@ where
             return;
         };
 
+        // The normal close path may already have retired this pipeline.
+        // A crashed renderer can reach this point without a close message.
+        self.observe_frame(
+            pipeline.webview_id,
+            FrameChange::Retired(pipeline.browsing_context_id, pipeline_id),
+        );
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
 
         // Let the embedding layer release resources it is holding on this pipeline's behalf.
@@ -3810,6 +3833,10 @@ where
         // Per <https://html.spec.whatwg.org/multipage/#initialize-the-navigable>
         // we want to set the session history entry directly instead of adding
         // a pending operation.
+        self.observe_frame(
+            webview_id,
+            FrameChange::InitialBlank(browsing_context_id, new_pipeline_id, parent_pipeline_id),
+        );
         self.new_browsing_context(
             browsing_context_id,
             webview_id,
@@ -4527,6 +4554,7 @@ where
         initial_about_blank: bool,
     ) {
         debug!("Load finished in {pipeline_id:?} aborted={aborted}");
+        self.observe_frame(webview_id, FrameChange::Finished(pipeline_id, aborted));
 
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
             pipeline.load_finished = true;
@@ -4573,6 +4601,7 @@ where
                 return warn!("{}: Navigated to fragment after closure", pipeline_id);
             },
         };
+        self.observe_frame(webview_id, FrameChange::Fragment(pipeline_id));
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return warn!("Ignoring navigation in non-existent WebView ({webview_id:?}).");
@@ -4773,6 +4802,7 @@ where
 
         for (pipeline_id, (history_state_id, url)) in pipeline_changes.drain() {
             self.update_pipeline_history_state(pipeline_id, history_state_id, url);
+            self.observe_frame(webview_id, FrameChange::HistoryState(pipeline_id));
         }
 
         self.notify_history_changed(webview_id);
@@ -4989,6 +5019,10 @@ where
                 },
             };
 
+        self.observe_frame(
+            webview_id,
+            FrameChange::Traversed(browsing_context_id, new_pipeline_id),
+        );
         self.unload_document(old_pipeline_id);
 
         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
@@ -5972,7 +6006,15 @@ where
             let _ = parent_pipeline.event_loop.send(msg);
         }
 
+        let context = change.browsing_context_id;
         self.change_session_history(change);
+        if self
+            .browsing_contexts
+            .get(&context)
+            .is_some_and(|frame| frame.pipeline_id == pipeline_id)
+        {
+            self.observe_frame(webview_id, FrameChange::Activated(context, pipeline_id));
+        }
 
         if let Some(webview) = self.webviews.get_mut(&webview_id) {
             webview.send_screenshot_readiness_requests_to_pipelines(
@@ -6186,6 +6228,13 @@ where
             warn!("fn close_browsing_context: {browsing_context_id}: Closing twice");
             return None;
         };
+        if embedder_traits::request_origin::is_observed(webview_id) {
+            self.constellation_to_embedder_proxy
+                .send(ConstellationToEmbedderMsg::FrameChanged(
+                    webview_id,
+                    FrameChange::Detached(browsing_context_id),
+                ));
+        }
 
         if let Some(parent_pipeline_id) = browsing_context.parent_pipeline_id {
             match self.pipelines.get_mut(&parent_pipeline_id) {
@@ -6306,6 +6355,10 @@ where
             return warn!("Tried closing unknown pipeline: {pipeline_id:?}");
         };
 
+        self.observe_frame(
+            webview_id,
+            FrameChange::Retired(browsing_context_id, pipeline_id),
+        );
         if let Some(browsing_context) = self.browsing_contexts.get_mut(&browsing_context_id) {
             browsing_context.pipelines.remove(&pipeline_id);
         }

@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use embedder_traits::request_origin::{self, RequestOrigin};
 use js::context::JSContext;
 use js::gc::Rootable;
 use js::jsapi::ExceptionStackBehavior;
@@ -62,6 +63,7 @@ use crate::dom::request::Request;
 use crate::dom::response::Response;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
+use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::fetch::body::BodyMixin;
 use crate::fetch::network_listener::{
     self, FetchResponseListener, NetworkListener, ResourceTimingListener, submit_timing_data,
@@ -110,6 +112,28 @@ pub(crate) struct FetchGroup {
     pub(crate) fetch_records: FxHashMap<NoTrace<RequestId>, FetchRecord>,
 }
 
+/// Bind a request to the global scheduling it. A worker may inherit a
+/// window's pipeline and a navigation may target another document entirely.
+fn observe_request(global: &GlobalScope, request: &RequestBuilder) {
+    let Some(view) = request.target_webview_id else {
+        return;
+    };
+    if !request_origin::is_observed(view) {
+        return;
+    }
+    let matching_view = global.webview_id() == Some(view);
+    let origin = if !matching_view || request.pipeline_id != Some(global.pipeline_id()) {
+        RequestOrigin::Unknown
+    } else if let Some(worker) = global.downcast::<WorkerGlobalScope>() {
+        RequestOrigin::Worker(worker.pipeline_id(), worker.worker_id())
+    } else if let Some(window) = global.downcast::<Window>() {
+        RequestOrigin::Window(window.pipeline_id())
+    } else {
+        RequestOrigin::Unknown
+    };
+    request_origin::record(view, request.id.0, origin);
+}
+
 impl FetchGroup {
     pub(crate) fn new(core_resource_thread: CoreResourceThread) -> Self {
         Self {
@@ -121,15 +145,17 @@ impl FetchGroup {
 
     pub(crate) fn fetch<Listener: FetchResponseListener>(
         &mut self,
+        global: &GlobalScope,
         request: RequestBuilder,
         listener: NetworkListener<Listener>,
         request_object: Option<&Request>,
     ) {
-        self.fetch_with_options(request, listener, request_object, true);
+        self.fetch_with_options(global, request, listener, request_object, true);
     }
 
     pub(crate) fn fetch_with_options<Listener: FetchResponseListener>(
         &mut self,
+        global: &GlobalScope,
         request: RequestBuilder,
         listener: NetworkListener<Listener>,
         request_object: Option<&Request>,
@@ -147,6 +173,7 @@ impl FetchGroup {
                 cancelling_invalidates_salvageability,
             },
         );
+        observe_request(global, &request);
         fetch_async(
             &self.core_resource_thread,
             request,
@@ -256,6 +283,7 @@ impl FetchGroup {
         };
         let task_source = global.task_manager().networking_task_source().to_sendable();
         self.fetch(
+            global,
             request_init_from_request(deferred_fetch.request.clone(), global),
             NetworkListener::new(fetch_later_listener, task_source),
             None, /* state */
@@ -414,9 +442,12 @@ pub(crate) fn Fetch(
 
     // Step 12. Set controller to the result of calling fetch given request and
     // processResponse given response being these steps:
-    global
-        .fetch_group_mut()
-        .fetch(request_builder, network_listener, Some(&request_object));
+    global.fetch_group_mut().fetch(
+        global,
+        request_builder,
+        network_listener,
+        Some(&request_object),
+    );
 
     // Step 13. Return p.
     promise
@@ -872,6 +903,7 @@ pub(crate) fn load_whole_resource(
 ) -> Result<(Metadata, Vec<u8>, bool), NetworkError> {
     let (action_sender, action_receiver) = GenericCallback::new_blocking().unwrap();
     let url = request.url.url();
+    observe_request(global, &request);
     core_resource_thread
         .send(CoreResourceMsg::Fetch(
             request,

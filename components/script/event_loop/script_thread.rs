@@ -3627,6 +3627,7 @@ impl ScriptThread {
                     self.unminify_js,
                     self.unminify_css,
                     self.local_script_source.clone(),
+                    incomplete.user_content_manager_id,
                     user_contents,
                     self.player_context.clone(),
                     #[cfg(feature = "webgpu")]

@@ -266,6 +266,14 @@ impl WebResourceLoad {
         &self.request
     }
 
+    /// Refuse the request before a response exists. Unlike cancelling an
+    /// intercepted load, this reports no response headers or status.
+    pub fn cancel(mut self) {
+        if let Err(error) = self.responder.send(WebResourceResponseMsg::CancelLoad) {
+            self.error_sender.raise_response_send_error(error);
+        }
+    }
+
     /// Intercept this [`WebResourceLoad`] and control the response via the returned
     /// [`InterceptedWebResourceLoad`].
     pub fn intercept(mut self, response: WebResourceResponse) -> InterceptedWebResourceLoad {
@@ -931,6 +939,15 @@ impl CreateNewWebViewRequest {
 /// instance. A [`WebView`]'s delegate needs to be set at the time of creation using
 /// [`WebViewBuilder::delegate`].
 pub trait WebViewDelegate {
+    /// Opt in once, when the WebView is created. Observations confer no
+    /// authority to navigate, intercept requests or consume responses.
+    fn observe_frame_events(&self) -> bool {
+        false
+    }
+
+    /// The sequence and identifiers are scoped to this WebView.
+    fn notify_frame_event(&self, _webview: WebView, _event: crate::frame_events::FrameEvent) {}
+
     /// Get the [`ScreenGeometry`] for this [`WebView`]. If this is unimplemented or returns `None`
     /// the screen will have the size of the [`WebView`]'s `RenderingContext` and `WebView` will be
     /// considered to be positioned at the screen's origin.
@@ -1245,6 +1262,24 @@ mod test {
             )
             .status_code(StatusCode::IM_A_TEAPOT)
         };
+
+        // Local refusal sends neither a placeholder status nor the automatic fallback.
+        let errors = ServoErrorChannel::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
+        request.cancel();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WebResourceResponseMsg::CancelLoad)
+        ));
+        assert!(matches!(receiver.try_recv(), Err(_)));
+        assert!(errors.try_recv().is_none());
+
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
+        drop(receiver);
+        request.cancel();
+        assert!(errors.try_recv().is_some());
 
         // Explicit intercept with explicit cancel yields Start and Cancel and nothing else
         let errors = ServoErrorChannel::default();

@@ -42,6 +42,7 @@
 //! [`winit_minimal`]: https://github.com/servo/servo/blob/main/components/servo/examples/winit_minimal.rs
 
 mod clipboard_delegate;
+pub mod frame_events;
 #[cfg(feature = "gamepad")]
 mod gamepad_delegate;
 #[cfg(all(feature = "geolocation", target_os = "linux", not(target_env = "ohos")))]

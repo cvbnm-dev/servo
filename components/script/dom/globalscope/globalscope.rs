@@ -3134,6 +3134,7 @@ impl GlobalScope {
         task_source: SendableTaskSource,
     ) {
         self.fetch_group_mut().fetch(
+            self,
             request_builder,
             NetworkListener::new(context, task_source),
             None, /* state */
@@ -3147,6 +3148,7 @@ impl GlobalScope {
         task_source: SendableTaskSource,
     ) {
         self.fetch_group_mut().fetch_with_options(
+            self,
             request_builder,
             NetworkListener::new(context, task_source),
             None, /* state */

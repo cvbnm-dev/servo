@@ -10,7 +10,7 @@ use net_traits::request::Request;
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
 
-use crate::embedder::NetToEmbedderMsg;
+use crate::embedder::{Interception, InterceptionResult, NetToEmbedderMsg};
 
 #[derive(Clone)]
 pub struct RequestInterceptor {
@@ -40,18 +40,46 @@ impl RequestInterceptor {
             is_redirect: request.redirect_count > 0,
         };
 
+        let observed = request
+            .target_webview_id
+            .filter(|id| embedder_traits::request_origin::is_observed(*id))
+            .map(|id| {
+                (
+                    id,
+                    Interception {
+                        id: request.id,
+                        hop: request.redirect_count,
+                        pipeline: request.pipeline_id,
+                        navigation: matches!(
+                            request.destination,
+                            Destination::Document | Destination::IFrame
+                        ),
+                    },
+                )
+            });
+        let report = |result| {
+            if let Some((id, key)) = observed {
+                self.embedder_proxy
+                    .send(NetToEmbedderMsg::InterceptionChanged(id, key, result));
+            }
+        };
         self.embedder_proxy
             .send(NetToEmbedderMsg::WebResourceRequested(
                 request.target_webview_id,
                 web_resource_request,
                 sender,
+                observed.map(|(_, key)| key),
             ));
 
         // TODO: use done_chan and run in CoreResourceThreadPool.
         let mut accumulated_body = Vec::new();
+        let mut outcome = InterceptionResult::Cancelled;
         while let Some(message) = receiver.recv().await {
             match message {
                 WebResourceResponseMsg::Start(webresource_response) => {
+                    report(InterceptionResult::Response(
+                        webresource_response.status_code.as_u16(),
+                    ));
                     let timing = timing_info.inner().clone();
                     let mut response_override =
                         Response::new(webresource_response.url.into(), timing);
@@ -66,6 +94,9 @@ impl RequestInterceptor {
                     accumulated_body.push(data);
                 },
                 WebResourceResponseMsg::FinishLoad => {
+                    if response.is_some() {
+                        outcome = InterceptionResult::Completed;
+                    }
                     if accumulated_body.is_empty() {
                         break;
                     }
@@ -81,8 +112,12 @@ impl RequestInterceptor {
                     *response = Some(Response::network_error(NetworkError::LoadCancelled));
                     break;
                 },
-                WebResourceResponseMsg::DoNotIntercept => break,
+                WebResourceResponseMsg::DoNotIntercept => {
+                    outcome = InterceptionResult::PassedThrough;
+                    break;
+                },
             }
         }
+        report(outcome);
     }
 }

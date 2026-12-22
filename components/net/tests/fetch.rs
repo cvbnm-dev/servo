@@ -1534,6 +1534,7 @@ fn test_fetch_request_intercepted() {
                 _,
                 web_resource_request,
                 response_sender,
+                _,
             ) => {
                 let mut headers = HeaderMap::new();
                 headers.insert(
