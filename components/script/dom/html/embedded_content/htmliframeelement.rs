@@ -157,7 +157,7 @@ impl HTMLIFrameElement {
     /// <https://html.spec.whatwg.org/multipage/#shared-attribute-processing-steps-for-iframe-and-frame-elements>,
     fn shared_attribute_processing_steps_for_iframe_and_frame_elements(
         &self,
-        _mode: ProcessingMode,
+        mode: ProcessingMode,
     ) -> Option<ServoUrl> {
         let element = self.upcast::<Element>();
         // Step 2. If element has a src attribute specified, and its value is not the empty string, then:
@@ -181,7 +181,22 @@ impl HTMLIFrameElement {
 
         // Step 4. If url matches about:blank and initialInsertion is true, then perform the URL and history update steps
         // given element's content navigable's active document and url.
-        // TODO
+        // Keep the already-created document and its inherited origin. Reflect
+        // a query or fragment before the synchronous iframe load handler.
+        if mode == ProcessingMode::FirstTime &&
+            url.matches_about_blank() &&
+            let Some(document) = self.pipeline_id.get().and_then(ScriptThread::find_document) &&
+            document.is_initial_about_blank() &&
+            document.url() != url
+        {
+            document.set_url(url.clone());
+            document.window().send_to_constellation(
+                ScriptToConstellationMessage::NavigatedToFragment(
+                    url.clone(),
+                    NavigationHistoryBehavior::Replace,
+                ),
+            );
+        }
 
         // Step 5. Return url.
         Some(url)
