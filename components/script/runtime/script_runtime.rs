@@ -319,6 +319,10 @@ unsafe extern "C" fn promise_rejection_tracker(
                         reason.handle(),
                     );
 
+                    if target.is::<Window>() {
+                        use embedder_traits::window_job_observation::{Event as JobEvent, record};
+                        record(JobEvent::RejectionHandled);
+                    }
                     event.upcast::<Event>().fire(cx, &target);
                 })
                 );
@@ -507,6 +511,10 @@ pub(crate) fn notify_about_rejected_promises(cx: &mut JSContext, global: &Global
                     &promise,
                     reason.handle(),
                 );
+                if target.is::<Window>() {
+                    use embedder_traits::window_job_observation::{Event as JobEvent, record};
+                    record(JobEvent::UnhandledRejection);
+                }
                 let not_canceled = event.upcast::<Event>().fire(cx, &target);
 
                 // Step 4.1.3 If notCanceled is true, then the user agent may report

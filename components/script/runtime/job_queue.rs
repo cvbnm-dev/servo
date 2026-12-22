@@ -283,6 +283,11 @@ pub(crate) fn job_queue_microtask_checkpoint(
         run_a_script::<DomTypeHolder, _, _>(cx, &global_scope, |cx| {
             let mut r = || {
                 let mut realm = AutoRealm::new_from_handle(cx, execution_global.handle());
+                use crate::dom::bindings::inheritance::Castable;
+                if global_scope.is::<crate::dom::window::Window>() {
+                    use embedder_traits::window_job_observation::{Event, record};
+                    record(Event::Microtask);
+                }
                 let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
             };
             if incumbent_global.get().is_null() {

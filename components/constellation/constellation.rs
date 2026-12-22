@@ -4273,6 +4273,9 @@ where
                     webview_id,
                     source_id,
                     load_data.url,
+                    self.browsing_contexts
+                        .get(&BrowsingContextId::from(webview_id))
+                        .is_some_and(|ctx| ctx.pipeline_id == source_id),
                 ),
             );
         }

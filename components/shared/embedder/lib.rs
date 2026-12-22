@@ -1243,6 +1243,30 @@ pub mod frame_observation {
     }
 }
 
+/// Presence only, across all windows during a single process-local visit.
+/// Never inspect the job, promise value, reason or page script.
+pub mod window_job_observation {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static EVENTS: AtomicU8 = AtomicU8::new(0);
+
+    #[repr(u8)]
+    pub enum Event {
+        Microtask = 1,
+        UnhandledRejection = 2,
+        RejectionHandled = 4,
+        NonRootNavigation = 8,
+    }
+
+    pub fn record(event: Event) {
+        EVENTS.fetch_or(event as u8, Ordering::Relaxed);
+    }
+
+    pub fn snapshot() -> u8 {
+        EVENTS.load(Ordering::Relaxed)
+    }
+}
+
 /// The type of wake lock to acquire or release.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum WakeLockType {
