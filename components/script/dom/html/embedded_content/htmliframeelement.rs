@@ -1224,9 +1224,8 @@ impl VirtualMethods for HTMLIFrameElement {
                 // may be in a different script thread. Instead, we check to see if the parent
                 // is in a document tree and has a browsing context, which is what causes
                 // the child browsing context to be created.
-                if self
-                    .upcast::<Node>()
-                    .is_connected_with_browsing_context(cx.no_gc())
+                if !self.upcast::<Element>().has_attribute(&local_name!("srcdoc")) &&
+                    self.upcast::<Node>().is_connected_with_browsing_context(cx.no_gc())
                 {
                     debug!("iframe src set while in browsing context.");
                     self.process_the_iframe_attributes(cx, ProcessingMode::NotFirstTime);

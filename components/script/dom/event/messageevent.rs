@@ -265,6 +265,7 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
             init.lastEventId.clone(),
             ports,
         );
+        ev.upcast::<Event>().set_composed(init.parent.composed);
         Ok(ev)
     }
 
@@ -333,6 +334,10 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
         source: Option<WindowProxyOrMessagePortOrServiceWorker>,
         ports: Vec<DomRoot<MessagePort>>,
     ) {
+        // As for initEvent, skip the entire initialization during dispatch.
+        if self.event.dispatching() {
+            return;
+        }
         self.data.set(data.get());
         *self.origin.safe_borrow_mut(cx.no_gc()) = origin.traced();
         *self.source.safe_borrow_mut(cx.no_gc()) = source.as_ref().map(|source| source.into());
