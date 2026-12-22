@@ -1317,6 +1317,9 @@ pub mod window_job_observation {
         Microtask = 2,
         WindowError = 4,
         UnhandledRejection = 8,
+        TimerCallSucceeded = 16,
+        TimerCallFailed = 32,
+        StringTimer = 64,
     }
 
     /// Visit-wide event presence only. An event in another window may count.
