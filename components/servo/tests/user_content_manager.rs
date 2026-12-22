@@ -100,6 +100,34 @@ fn test_user_content_manager_user_script() {
 }
 
 #[test]
+fn test_user_content_manager_for_initial_iframe_windows() {
+    let servo_test = ServoTest::new();
+    let manager = Rc::new(UserContentManager::new(servo_test.servo()));
+    manager.add_script(Rc::new("window.fromUserContentScript = 42;".into()));
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .user_content_manager(manager)
+        .url(Url::parse("data:text/html,<!DOCTYPE html><body>").unwrap())
+        .build();
+
+    // The initial document is observable during load and immediately after insertion.
+    // A nested frame must use the same manager even before any navigation.
+    let result = evaluate_javascript(
+        &servo_test,
+        webview,
+        r#"
+        const child = document.createElement("iframe");
+        let duringLoad;
+        child.onload = () => duringLoad = child.contentWindow.fromUserContentScript;
+        document.body.append(child);
+        const nested = child.contentDocument.createElement("iframe");
+        child.contentDocument.body.append(nested);
+        [duringLoad, child.contentWindow.fromUserContentScript, nested.contentWindow.fromUserContentScript]
+        "#,
+    );
+    assert_eq!(result, Ok(JSValue::Array(vec![JSValue::Number(42.0); 3])));
+}
+
+#[test]
 fn test_user_content_manager_for_auxiliary_webviews() {
     let servo_test = ServoTest::new();
     struct WebViewAuxiliaryTestDelegate {
