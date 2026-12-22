@@ -225,6 +225,18 @@ impl HTMLIFrameElement {
     ) {
         let document = self.owner_document();
 
+        // Compare URL origins only. This does not establish an effective
+        // security origin, a successful request or a committed navigation.
+        if matches!(load_data.url.scheme(), "http" | "https") {
+            use embedder_traits::frame_observation::{Event, record};
+            let same = load_data.url.as_url().origin() == document.url().as_url().origin();
+            record(if same {
+                Event::SameUrlOrigin
+            } else {
+                Event::OtherUrlOrigin
+            });
+        }
+
         {
             let load_blocker = &self.load_blocker;
             // Any oustanding load is finished from the point of view of the blocked

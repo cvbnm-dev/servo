@@ -496,6 +496,16 @@ pub async fn main_fetch(
                 .expect("Always has a valid policy container"),
         );
 
+        if matches!(request.destination, Destination::Frame | Destination::IFrame) &&
+            matches!(request.current_url().scheme(), "http" | "https")
+        {
+            use embedder_traits::frame_observation::{Event, record};
+            record(Event::FramePolicyChecked);
+            if check_result == csp::CheckResult::Blocked {
+                record(Event::FramePolicyDenied);
+            }
+        }
+
         if !violations.is_empty() {
             target.process_csp_violations(request, violations);
         }

@@ -1228,6 +1228,10 @@ pub mod frame_observation {
         Load = 2,
         BodyDescendant = 4,
         Removed = 8,
+        SameUrlOrigin = 16,
+        OtherUrlOrigin = 32,
+        FramePolicyChecked = 64,
+        FramePolicyDenied = 128,
     }
 
     pub fn record(event: Event) {
