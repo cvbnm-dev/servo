@@ -93,6 +93,7 @@ pub(crate) struct HTMLIFrameElement {
     /// during dispatch and Some(false) after it until another load starts.
     blank_dispatch: Cell<Option<bool>>,
     observed_connection: Cell<bool>,
+    constructed_after_removal: bool,
     sandbox: MutNullableDom<DOMTokenList>,
     #[no_trace]
     sandboxing_flag_set: Cell<Option<SandboxingFlagSet>>,
@@ -759,6 +760,7 @@ impl HTMLIFrameElement {
             about_blank_pipeline_id: Cell::new(None),
             blank_dispatch: Cell::new(None),
             observed_connection: Cell::new(false),
+            constructed_after_removal: embedder_traits::frame_observation::constructed(),
             sandbox: Default::default(),
             sandboxing_flag_set: Cell::new(None),
             load_blocker: DomRefCell::new(None),
@@ -1291,7 +1293,10 @@ impl VirtualMethods for HTMLIFrameElement {
 
         // Step 2. Create a new child navigable for insertedNode.
         self.blank_dispatch.set(None);
-        embedder_traits::frame_observation::connecting(self.observed_connection.replace(true));
+        embedder_traits::frame_observation::connecting(
+            self.observed_connection.replace(true),
+            self.constructed_after_removal,
+        );
         self.create_nested_browsing_context(cx);
         if self.GetContentDocument().is_some() {
             use embedder_traits::frame_observation::{Event, record};

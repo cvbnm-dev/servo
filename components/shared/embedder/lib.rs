@@ -1238,9 +1238,25 @@ pub mod frame_observation {
 
     static ACTIVITY: AtomicU8 = AtomicU8::new(0);
 
-    pub fn connecting(reused: bool) {
+    /// Record detached construction separately from making a child navigable.
+    pub fn constructed() -> bool {
+        let after_removal = REMOVALS.load(Ordering::Relaxed) != 0;
+        if after_removal {
+            ACTIVITY.fetch_or(32, Ordering::Relaxed);
+        }
+        after_removal
+    }
+
+    pub fn connecting(reused: bool, constructed_after_removal: bool) {
         if REMOVALS.load(Ordering::Relaxed) != 0 {
-            ACTIVITY.fetch_or(if reused { 16 } else { 8 }, Ordering::Relaxed);
+            // A detached new iframe and a pre-existing sibling can coexist.
+            // Only set 64 for a first connection of the newly made element.
+            let flags = match (reused, constructed_after_removal) {
+                (true, _) => 16,
+                (false, true) => 8 | 64,
+                (false, false) => 8,
+            };
+            ACTIVITY.fetch_or(flags, Ordering::Relaxed);
         }
     }
 
