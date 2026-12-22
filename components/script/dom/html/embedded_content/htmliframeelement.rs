@@ -92,6 +92,7 @@ pub(crate) struct HTMLIFrameElement {
     /// Observation only. None outside the initial blank load, Some(true)
     /// during dispatch and Some(false) after it until another load starts.
     blank_dispatch: Cell<Option<bool>>,
+    observed_connection: Cell<bool>,
     sandbox: MutNullableDom<DOMTokenList>,
     #[no_trace]
     sandboxing_flag_set: Cell<Option<SandboxingFlagSet>>,
@@ -757,6 +758,7 @@ impl HTMLIFrameElement {
             pending_pipeline_id: Cell::new(None),
             about_blank_pipeline_id: Cell::new(None),
             blank_dispatch: Cell::new(None),
+            observed_connection: Cell::new(false),
             sandbox: Default::default(),
             sandboxing_flag_set: Cell::new(None),
             load_blocker: DomRefCell::new(None),
@@ -1289,6 +1291,7 @@ impl VirtualMethods for HTMLIFrameElement {
 
         // Step 2. Create a new child navigable for insertedNode.
         self.blank_dispatch.set(None);
+        embedder_traits::frame_observation::connecting(self.observed_connection.replace(true));
         self.create_nested_browsing_context(cx);
         if self.GetContentDocument().is_some() {
             use embedder_traits::frame_observation::{Event, record};
@@ -1318,7 +1321,9 @@ impl VirtualMethods for HTMLIFrameElement {
             record(Event::Removed);
             // Only the detached subtree root has lost its parent at this point.
             let direct = self.upcast::<Node>().get_parent_node_unrooted(cx.no_gc()).is_none();
-            embedder_traits::frame_observation::removed(direct, self.blank_dispatch.take());
+            let same = crate::dom::bindings::settings_stack::scripted_caller_global()
+                .map(|caller| caller == self.global());
+            embedder_traits::frame_observation::removed(direct, self.blank_dispatch.take(), same);
         }
 
         // The iframe HTML element removing steps, given removedNode, are to destroy a child

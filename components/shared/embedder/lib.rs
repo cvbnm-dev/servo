@@ -1236,8 +1236,27 @@ pub mod frame_observation {
 
     static REMOVALS: AtomicU8 = AtomicU8::new(0);
 
+    static ACTIVITY: AtomicU8 = AtomicU8::new(0);
+
+    pub fn connecting(reused: bool) {
+        if REMOVALS.load(Ordering::Relaxed) != 0 {
+            ACTIVITY.fetch_or(if reused { 16 } else { 8 }, Ordering::Relaxed);
+        }
+    }
+
+    pub fn activity() -> u8 {
+        ACTIVITY.load(Ordering::Relaxed)
+    }
+
     /// Classify each detached context before combining results across windows.
-    pub fn removed(direct: bool, blank_dispatch: Option<bool>) {
+    pub fn removed(direct: bool, blank_dispatch: Option<bool>, owner_caller: Option<bool>) {
+        // No visible scripted caller is inconclusive, including caller overrides.
+        let caller = match owner_caller {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 4,
+        };
+        ACTIVITY.fetch_or(caller, Ordering::Relaxed);
         let phase = match blank_dispatch {
             None => 1,
             Some(true) => 2,

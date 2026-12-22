@@ -50,16 +50,8 @@ pub(crate) fn maybe_entry_global() -> Option<DomRoot<GlobalScope>> {
     })
 }
 
-/// Returns the ["incumbent"] global object.
-///
-/// ["incumbent"]: https://html.spec.whatwg.org/multipage/#incumbent
-pub(crate) fn incumbent_global() -> Option<DomRoot<GlobalScope>> {
-    // https://html.spec.whatwg.org/multipage/#incumbent-settings-object
-
-    // Step 1, 3: See what the JS engine has to say. If we've got a scripted
-    // caller override in place, the JS engine will lie to us and pretend that
-    // there's nothing on the JS stack, which will cause us to check the
-    // incumbent script stack below.
+/// Visible scripted caller only. An override can hide the caller.
+pub(crate) fn scripted_caller_global() -> Option<DomRoot<GlobalScope>> {
     unsafe {
         let Some(cx) = Runtime::get() else {
             // It's not meaningful to return a global object if the runtime
@@ -70,6 +62,24 @@ pub(crate) fn incumbent_global() -> Option<DomRoot<GlobalScope>> {
         if !global.is_null() {
             return Some(GlobalScope::from_object(global));
         }
+    }
+    None
+}
+
+/// Returns the ["incumbent"] global object.
+///
+/// ["incumbent"]: https://html.spec.whatwg.org/multipage/#incumbent
+pub(crate) fn incumbent_global() -> Option<DomRoot<GlobalScope>> {
+    // https://html.spec.whatwg.org/multipage/#incumbent-settings-object
+
+    // Step 1, 3: See what the JS engine has to say. If we've got a scripted
+    // caller override in place, the JS engine will lie to us and pretend that
+    // there's nothing on the JS stack, which will cause us to check the
+    // incumbent script stack below.
+    // Preserve the no-runtime early return before consulting the stack.
+    Runtime::get()?;
+    if let Some(global) = scripted_caller_global() {
+        return Some(global);
     }
 
     // Step 2: nothing from the JS engine. Let's use whatever's on the explicit stack.
