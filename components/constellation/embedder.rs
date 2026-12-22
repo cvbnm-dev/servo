@@ -7,11 +7,25 @@ use embedder_traits::{
     MediaSessionEvent, NewWebViewDetails, TraversalId,
 };
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::{PipelineId, WebViewId};
+use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_url::ServoUrl;
+
+/// Changes ordered by the owner of the browsing context tree. Libservo maps
+/// the engine identifiers into a distinct set for each observed WebView.
+pub enum FrameChange {
+    Started(BrowsingContextId, PipelineId, Option<PipelineId>),
+    InitialBlank(BrowsingContextId, PipelineId, PipelineId),
+    Activated(BrowsingContextId, PipelineId),
+    Traversed(BrowsingContextId, PipelineId),
+    Fragment(PipelineId),
+    Finished(PipelineId, bool),
+    Retired(BrowsingContextId, PipelineId),
+    Detached(BrowsingContextId),
+}
 
 /// Messages sent from the `Constellation` to the embedder.
 pub enum ConstellationToEmbedderMsg {
+    FrameChanged(WebViewId, FrameChange),
     /// Informs the embedder that the constellation has completed shutdown.
     /// Required because the constellation can have pending calls to make
     /// (e.g. SetFrameTree) at the time that we send it an ExitMsg.

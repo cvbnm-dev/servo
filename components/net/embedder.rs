@@ -10,10 +10,28 @@ use embedder_traits::{
     WebResourceResponseMsg,
 };
 use net_traits::CookieOperationId;
-use servo_base::id::WebViewId;
+use net_traits::request::RequestId;
+use servo_base::id::{PipelineId, WebViewId};
 use servo_url::ServoUrl;
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::sync::oneshot::Sender as TokioOneshotSender;
+
+/// Correlation data for an intercepted request. Never sent to content.
+#[derive(Clone, Copy)]
+pub struct Interception {
+    pub id: RequestId,
+    pub hop: u32,
+    pub pipeline: Option<PipelineId>,
+    pub navigation: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum InterceptionResult {
+    Response(u16),
+    Completed,
+    Cancelled,
+    PassedThrough,
+}
 
 /// Messages sent from the network threads to the embedder.
 pub enum NetToEmbedderMsg {
@@ -27,7 +45,9 @@ pub enum NetToEmbedderMsg {
         Option<WebViewId>,
         WebResourceRequest,
         TokioSender<WebResourceResponseMsg>,
+        Option<Interception>,
     ),
+    InterceptionChanged(WebViewId, Interception, InterceptionResult),
     /// Request authentication for a load or navigation from the embedder.
     RequestAuthentication(
         WebViewId,

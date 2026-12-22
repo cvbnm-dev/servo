@@ -99,6 +99,7 @@ impl Hash for WebView {
 }
 
 pub(crate) struct WebViewInner {
+    observer: Option<Box<crate::frame_events::Observer>>,
     pub(crate) id: WebViewId,
     pub(crate) servo: Servo,
     pub(crate) delegate: Rc<dyn WebViewDelegate>,
@@ -165,7 +166,12 @@ impl WebView {
             .register_rendering_context(builder.rendering_context.clone());
 
         let id = WebViewId::new(painter_id);
+        let observer = builder
+            .delegate
+            .observe_frame_events()
+            .then(|| Box::new(crate::frame_events::Observer::new(id)));
         let webview = Self(Rc::new(RefCell::new(WebViewInner {
+            observer,
             id,
             servo: servo.clone(),
             rendering_context: builder.rendering_context,
@@ -296,6 +302,34 @@ impl WebView {
 
     pub(crate) fn weak_handle(&self) -> Weak<RefCell<WebViewInner>> {
         Rc::downgrade(&self.0)
+    }
+
+    pub(crate) fn observe(&self, record: impl FnOnce(&mut crate::frame_events::Observer)) {
+        // Release the RefCell before invoking the embedder. A callback can
+        // query this WebView or arrange another navigation.
+        {
+            let mut inner = self.inner_mut();
+            let Some(observer) = inner.observer.as_mut() else {
+                return;
+            };
+            record(observer);
+            if observer.notifying {
+                return;
+            }
+            observer.notifying = true;
+        }
+        loop {
+            let event = {
+                let mut inner = self.inner_mut();
+                let observer = inner.observer.as_mut().unwrap();
+                let Some(event) = observer.next_event() else {
+                    observer.notifying = false;
+                    return;
+                };
+                event
+            };
+            self.delegate().notify_frame_event(self.clone(), event);
+        }
     }
 
     /// Get the [`WebViewDelegate`] associated with this [`WebView`].

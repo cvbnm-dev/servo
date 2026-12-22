@@ -26,7 +26,7 @@ mod serviceworker;
 mod session_history;
 
 pub use crate::constellation::{Constellation, InitialConstellationState};
-pub use crate::embedder::ConstellationToEmbedderMsg;
+pub use crate::embedder::{ConstellationToEmbedderMsg, FrameChange};
 pub use crate::event_loop::EventLoop;
 #[cfg(feature = "multiprocess")]
 pub use crate::event_loop::NewScriptEventLoopProcessInfo;
