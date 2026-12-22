@@ -4430,6 +4430,17 @@ impl ScriptThread {
         meta.set_content_type(Some(&mime::TEXT_HTML));
         meta.set_referrer_policy(incomplete.load_data.referrer_policy);
 
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context
+        // The initial document takes its creator's URL, not the base URL or a
+        // request referrer. Later about:blank navigations are separate loads.
+        if incomplete.load_data.is_initial_about_blank {
+            meta.referrer = incomplete
+                .load_data
+                .creator_pipeline_id
+                .and_then(ScriptThread::find_document)
+                .map(|creator| creator.url());
+        }
+
         // If this page load is the result of a javascript scheme url, map
         // the evaluation result into a response.
         let chunk = match incomplete.load_data.js_eval_result {

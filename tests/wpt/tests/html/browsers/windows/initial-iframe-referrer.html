@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>Initial iframe documents take the URL of their immediate creator</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const child = document.createElement("iframe");
+  child.src = "about:blank?child";
+  t.add_cleanup(() => child.remove());
+  document.body.append(child);
+  const creator = child.contentDocument;
+  const nested = creator.createElement("iframe");
+  creator.body.append(nested);
+  assert_not_equals(creator.URL, creator.baseURI);
+  assert_equals(creator.referrer, document.URL);
+  assert_equals(nested.contentDocument.referrer, creator.URL);
+}, "The creator URL is independent of the inherited base URL and request referrer policy");
+
+promise_test(async t => {
+  const child = document.createElement("iframe");
+  t.add_cleanup(() => child.remove());
+  document.body.append(child);
+  const initial = child.contentDocument;
+  const loaded = new Promise(resolve => child.onload = resolve);
+  child.src = "about:blank";
+  await loaded;
+  assert_not_equals(child.contentDocument, initial);
+  assert_equals(child.contentDocument.referrer, "");
+}, "A later about:blank navigation honors no-referrer");
+</script>
