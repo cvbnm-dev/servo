@@ -1215,6 +1215,30 @@ impl UrlRequest {
     }
 }
 
+/// Diagnostic flags for a single isolated visit per process. These events
+/// may belong to different frames and never establish whether input is safe.
+pub mod frame_observation {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static EVENTS: AtomicU8 = AtomicU8::new(0);
+
+    #[repr(u8)]
+    pub enum Event {
+        InitialDocument = 1,
+        Load = 2,
+        BodyDescendant = 4,
+        Removed = 8,
+    }
+
+    pub fn record(event: Event) {
+        EVENTS.fetch_or(event as u8, Ordering::Relaxed);
+    }
+
+    pub fn snapshot() -> u8 {
+        EVENTS.load(Ordering::Relaxed)
+    }
+}
+
 /// The type of wake lock to acquire or release.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum WakeLockType {

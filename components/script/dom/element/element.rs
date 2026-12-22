@@ -5504,6 +5504,17 @@ impl VirtualMethods for Element {
             shadow_root.bind_to_tree(cx, context);
         }
 
+        let document = self.owner_document();
+        if self.is_connected() &&
+            document.window().parent_info().is_some() &&
+            document
+                .GetBody()
+                .is_some_and(|body| body.upcast::<Node>().is_ancestor_of(self.upcast::<Node>()))
+        {
+            use embedder_traits::frame_observation::{Event, record};
+            record(Event::BodyDescendant);
+        }
+
         if !context.is_in_tree() {
             return;
         }

@@ -858,6 +858,7 @@ impl HTMLIFrameElement {
         // TODO
 
         // Step 6. Fire an event named load at element.
+        embedder_traits::frame_observation::record(embedder_traits::frame_observation::Event::Load);
         self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
 
         let blocker = &self.load_blocker;
@@ -1263,6 +1264,10 @@ impl VirtualMethods for HTMLIFrameElement {
 
         // Step 2. Create a new child navigable for insertedNode.
         self.create_nested_browsing_context(cx);
+        if self.GetContentDocument().is_some() {
+            use embedder_traits::frame_observation::{Event, record};
+            record(Event::InitialDocument);
+        }
 
         // Step 3. Process the iframe attributes for insertedNode, with initialInsertion set to true.
         self.process_the_iframe_attributes(cx, ProcessingMode::FirstTime);
@@ -1280,6 +1285,11 @@ impl VirtualMethods for HTMLIFrameElement {
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         if let Some(super_type) = self.super_type() {
             super_type.unbind_from_tree(cx, context);
+        }
+
+        if self.browsing_context_id.get().is_some() {
+            use embedder_traits::frame_observation::{Event, record};
+            record(Event::Removed);
         }
 
         // The iframe HTML element removing steps, given removedNode, are to destroy a child
