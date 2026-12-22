@@ -4802,6 +4802,7 @@ where
 
         for (pipeline_id, (history_state_id, url)) in pipeline_changes.drain() {
             self.update_pipeline_history_state(pipeline_id, history_state_id, url);
+            self.observe_frame(webview_id, FrameChange::HistoryState(pipeline_id));
         }
 
         self.notify_history_changed(webview_id);

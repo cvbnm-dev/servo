@@ -17,6 +17,7 @@ pub enum FrameChange {
     InitialBlank(BrowsingContextId, PipelineId, PipelineId),
     Activated(BrowsingContextId, PipelineId),
     Traversed(BrowsingContextId, PipelineId),
+    HistoryState(PipelineId),
     Fragment(PipelineId),
     Finished(PipelineId, bool),
     Retired(BrowsingContextId, PipelineId),

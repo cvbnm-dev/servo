@@ -90,6 +90,9 @@ pub enum Event {
         document: Document,
         aborted: bool,
     },
+    /// The current document was lost without a replacement, for example
+    /// when its pipeline exited. The frame may still exist.
+    Retired(Document),
     Detached(FrameId),
     /// The network queue ran before the matching navigation or activation.
     /// No outcome can be attributed until the owner is resolved.
@@ -323,6 +326,13 @@ impl Observer {
                     self.emit(Event::Traversed(document));
                 }
             },
+            FrameChange::HistoryState(pipeline) => {
+                // A same-document traversal changes history without activating
+                // a new pipeline or replacing a pending navigation.
+                if let Some(doc) = self.current(pipeline) {
+                    self.emit(Event::Traversed(doc));
+                }
+            },
             FrameChange::Fragment(pipeline) => {
                 if let Some(doc) = self.current(pipeline) {
                     self.emit(Event::Fragment(doc));
@@ -334,8 +344,16 @@ impl Observer {
                 }
             },
             FrameChange::Retired(context, pipeline) => {
-                if self.documents.remove(&pipeline).is_some() {
+                if let Some((owner, document)) = self.documents.remove(&pipeline) {
                     self.retired.insert(pipeline);
+                    if owner == context
+                        && self
+                            .frames
+                            .get(&owner)
+                            .is_some_and(|f| f.current == Some(pipeline))
+                    {
+                        self.emit(Event::Retired(document));
+                    }
                 }
                 self.release(pipeline, None);
                 if let Some(frame) = self.frames.get_mut(&context) {
@@ -354,6 +372,19 @@ impl Observer {
                     self.emit(Event::Detached(frame.id));
                 }
             },
+        }
+        // A pending descendant can already have replies waiting for activation.
+        // Cancel it as soon as its parent leaves the active document tree.
+        let abandoned: Vec<_> = self
+            .frames
+            .iter()
+            .filter_map(|(context, frame)| {
+                frame.pending?;
+                self.current(frame.parent?).is_none().then_some(*context)
+            })
+            .collect();
+        for context in abandoned {
+            self.cancel(context);
         }
         // A traversal can later re-activate the very same pipeline. End an
         // outstanding request at the first loss of its owner, not at reply time.
@@ -419,11 +450,20 @@ impl Observer {
         if self.sequence == LIMIT {
             return;
         }
-        let prior = self.requests.get(&key.id).copied();
-        let resource = Resource {
-            id: prior.map_or(ResourceId(self.sequence + 1), |r| r.resource.id),
-            hop: key.hop,
-        };
+        // A redirect can reach this queue before the first hop has been
+        // attributed. Keep the chain identity through both waiting and binding.
+        let id = self
+            .requests
+            .get(&key.id)
+            .map(|r| r.resource.id)
+            .or_else(|| {
+                self.waiting
+                    .iter()
+                    .find(|r| r.key.id == key.id)
+                    .map(|r| r.resource.id)
+            })
+            .unwrap_or(ResourceId(self.sequence + 1));
+        let resource = Resource { id, hop: key.hop };
         let owner = request_origin::lookup(self.view, key.id.0);
         let waiting_for = if key.navigation {
             key.pipeline
@@ -976,5 +1016,93 @@ mod tests {
             kinds(&mut o).last(),
             Some(Event::Result(_, Outcome::Discarded))
         ));
+    }
+
+    #[test]
+    fn same_document_history_uses_only_the_active_pipeline() {
+        let mut o = visit(310);
+        let document = o.current(pipeline(310)).unwrap();
+        o.update(FrameChange::Started(context(310), pipeline(311), None));
+        let nav = o.pending(pipeline(311)).unwrap();
+        o.drain();
+        o.update(FrameChange::HistoryState(pipeline(311)));
+        o.update(FrameChange::HistoryState(pipeline(310)));
+        assert_eq!(kinds(&mut o), vec![Event::Traversed(document)]);
+        assert_eq!(o.pending(pipeline(311)), Some(nav));
+    }
+
+    #[test]
+    fn redirects_before_activation_keep_one_resource() {
+        let mut o = visit(290);
+        let first = request(&o, RequestOrigin::Window(pipeline(291)));
+        let next = Interception { hop: 1, ..first };
+        for (key, status) in [(first, 302), (next, 200)] {
+            o.requested(key);
+            o.outcome(key, InterceptionResult::Response(status));
+            o.outcome(key, InterceptionResult::Completed);
+        }
+        o.update(FrameChange::Started(context(290), pipeline(291), None));
+        o.update(FrameChange::Activated(context(290), pipeline(291)));
+        let events = kinds(&mut o);
+        let [
+            Event::Waiting(a),
+            Event::Waiting(b),
+            Event::Started(_),
+            Event::Activated(..),
+            Event::Requested {
+                resource: first, ..
+            },
+            Event::Result(_, Outcome::Response(302)),
+            Event::Result(_, Outcome::Completed),
+            Event::Requested { resource: next, .. },
+            Event::Result(_, Outcome::Response(200)),
+            Event::Result(_, Outcome::Completed),
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}")
+        };
+        assert_eq!((a, b), (first, next));
+        assert_eq!(first.id, next.id);
+        assert_eq!((first.hop, next.hop), (0, 1));
+    }
+
+    #[test]
+    fn history_restore_cannot_revive_a_pending_child_navigation() {
+        let mut o = visit(300);
+        let child = context(301);
+        let parent = pipeline(300);
+        o.update(FrameChange::InitialBlank(child, pipeline(301), parent));
+        o.update(FrameChange::Started(child, pipeline(302), Some(parent)));
+        let nav = o.pending(pipeline(302)).unwrap();
+        let key = request(&o, RequestOrigin::Window(pipeline(302)));
+        o.requested(key);
+        o.outcome(key, InterceptionResult::Response(200));
+        o.outcome(key, InterceptionResult::Completed);
+        o.update(FrameChange::Started(context(300), pipeline(303), None));
+        o.drain();
+        o.update(FrameChange::Activated(context(300), pipeline(303)));
+        o.update(FrameChange::Traversed(context(300), parent));
+        o.update(FrameChange::Activated(child, pipeline(302)));
+        assert!(o.current(pipeline(302)).is_none());
+        assert!(matches!(kinds(&mut o).as_slice(), [
+            Event::Activated(..), Event::Cancelled(cancelled),
+            Event::Result(_, Outcome::Discarded), Event::Traversed(_)
+        ] if *cancelled == nav));
+    }
+
+    #[test]
+    fn losing_the_current_document_is_visible_exactly_once() {
+        let mut o = visit(320);
+        let document = o.current(pipeline(320)).unwrap();
+        o.update(FrameChange::Retired(context(320), pipeline(320)));
+        o.update(FrameChange::Retired(context(320), pipeline(320)));
+        assert!(o.current(pipeline(320)).is_none());
+        assert_eq!(kinds(&mut o), vec![Event::Retired(document)]);
+        o.update(FrameChange::Started(context(320), pipeline(321), None));
+        o.update(FrameChange::Activated(context(320), pipeline(321)));
+        o.drain();
+        o.update(FrameChange::Retired(context(320), pipeline(320)));
+        assert!(kinds(&mut o).is_empty());
+        assert_ne!(o.current(pipeline(321)).unwrap(), document);
     }
 }
