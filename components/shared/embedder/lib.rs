@@ -1309,7 +1309,33 @@ pub mod window_job_observation {
         NonRootNavigation = 8,
     }
 
+    static AFTER_REMOVAL: AtomicU8 = AtomicU8::new(0);
+
+    #[repr(u8)]
+    pub enum Callback {
+        Timer = 1,
+        Microtask = 2,
+        WindowError = 4,
+        UnhandledRejection = 8,
+    }
+
+    /// Visit-wide event presence only. An event in another window may count.
+    pub fn note_callback(callback: Callback) {
+        if super::frame_observation::removals() != 0 {
+            AFTER_REMOVAL.fetch_or(callback as u8, Ordering::Relaxed);
+        }
+    }
+
+    pub fn after_removal() -> u8 {
+        AFTER_REMOVAL.load(Ordering::Relaxed)
+    }
+
     pub fn record(event: Event) {
+        match event {
+            Event::Microtask => note_callback(Callback::Microtask),
+            Event::UnhandledRejection => note_callback(Callback::UnhandledRejection),
+            _ => {},
+        }
         EVENTS.fetch_or(event as u8, Ordering::Relaxed);
     }
 
