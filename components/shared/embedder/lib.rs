@@ -1234,6 +1234,22 @@ pub mod frame_observation {
         FramePolicyDenied = 128,
     }
 
+    static REMOVALS: AtomicU8 = AtomicU8::new(0);
+
+    /// Classify each detached context before combining results across windows.
+    pub fn removed(direct: bool, blank_dispatch: Option<bool>) {
+        let phase = match blank_dispatch {
+            None => 1,
+            Some(true) => 2,
+            Some(false) => 4,
+        };
+        REMOVALS.fetch_or(if direct { phase } else { phase << 3 }, Ordering::Relaxed);
+    }
+
+    pub fn removals() -> u8 {
+        REMOVALS.load(Ordering::Relaxed)
+    }
+
     pub fn record(event: Event) {
         EVENTS.fetch_or(event as u8, Ordering::Relaxed);
     }

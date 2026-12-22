@@ -89,6 +89,9 @@ pub(crate) struct HTMLIFrameElement {
     pending_pipeline_id: Cell<Option<PipelineId>>,
     #[no_trace]
     about_blank_pipeline_id: Cell<Option<PipelineId>>,
+    /// Observation only. None outside the initial blank load, Some(true)
+    /// during dispatch and Some(false) after it until another load starts.
+    blank_dispatch: Cell<Option<bool>>,
     sandbox: MutNullableDom<DOMTokenList>,
     #[no_trace]
     sandboxing_flag_set: Cell<Option<SandboxingFlagSet>>,
@@ -225,6 +228,7 @@ impl HTMLIFrameElement {
     ) {
         let document = self.owner_document();
 
+        self.blank_dispatch.set(None);
         // Compare URL origins only. This does not establish an effective
         // security origin, a successful request or a committed navigation.
         if matches!(load_data.url.scheme(), "http" | "https") {
@@ -752,6 +756,7 @@ impl HTMLIFrameElement {
             pipeline_id: Cell::new(None),
             pending_pipeline_id: Cell::new(None),
             about_blank_pipeline_id: Cell::new(None),
+            blank_dispatch: Cell::new(None),
             sandbox: Default::default(),
             sandboxing_flag_set: Cell::new(None),
             load_blocker: DomRefCell::new(None),
@@ -870,8 +875,16 @@ impl HTMLIFrameElement {
         // TODO
 
         // Step 6. Fire an event named load at element.
+        let context = self.browsing_context_id.get();
+        if self.GetContentDocument().is_some_and(|doc| doc.url().matches_about_blank()) {
+            self.blank_dispatch.set(Some(true));
+        }
         embedder_traits::frame_observation::record(embedder_traits::frame_observation::Event::Load);
         self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+        // A handler may navigate, detach, or reinsert this same element.
+        if self.browsing_context_id.get() == context && self.blank_dispatch.get() == Some(true) {
+            self.blank_dispatch.set(Some(false));
+        }
 
         let blocker = &self.load_blocker;
         LoadBlocker::terminate(cx, blocker);
@@ -1275,6 +1288,7 @@ impl VirtualMethods for HTMLIFrameElement {
         self.parse_sandbox_attribute();
 
         // Step 2. Create a new child navigable for insertedNode.
+        self.blank_dispatch.set(None);
         self.create_nested_browsing_context(cx);
         if self.GetContentDocument().is_some() {
             use embedder_traits::frame_observation::{Event, record};
@@ -1302,6 +1316,9 @@ impl VirtualMethods for HTMLIFrameElement {
         if self.browsing_context_id.get().is_some() {
             use embedder_traits::frame_observation::{Event, record};
             record(Event::Removed);
+            // Only the detached subtree root has lost its parent at this point.
+            let direct = self.upcast::<Node>().get_parent_node_unrooted(cx.no_gc()).is_none();
+            embedder_traits::frame_observation::removed(direct, self.blank_dispatch.take());
         }
 
         // The iframe HTML element removing steps, given removedNode, are to destroy a child
