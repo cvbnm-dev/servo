@@ -11,6 +11,7 @@ use dom_struct::dom_struct;
 use euclid::{Rect, SideOffsets2D, Size2D, Vector2D};
 use js::context::{JSContext, NoGC};
 use js::rust::{HandleObject, MutableHandleValue};
+use layout_api::AxesOverflow;
 use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
@@ -504,11 +505,11 @@ impl IntersectionObserver {
     /// An Element is defined as having a content clip if its computed style has overflow properties
     /// that cause its content to be clipped to the element’s padding edge.
     // TODO: this is not clear for `overflow: clip` since it is clipped based on overflow clip rect.
-    fn has_content_clip(element: &Element) -> bool {
+    fn content_clip(element: &Element) -> Option<AxesOverflow> {
         element
             .upcast::<Node>()
             .effective_overflow_without_reflow()
-            .is_some_and(|overflow_axes| {
+            .filter(|overflow_axes| {
                 overflow_axes.x != Overflow::Visible || overflow_axes.y != Overflow::Visible
             })
     }
@@ -522,7 +523,7 @@ impl IntersectionObserver {
             // Handle if root is an element.
             Some(ElementOrDocument::Element(element)) => {
                 // TODO: recheck scrollbar approach and clip-path clipping from Chromium implementation.
-                if IntersectionObserver::has_content_clip(&element) {
+                if IntersectionObserver::content_clip(&element).is_some() {
                     // > Otherwise, if the intersection root has a content clip, it’s the element’s padding area.
                     element.upcast::<Node>().padding_box_without_reflow()
                 } else {
@@ -1061,25 +1062,33 @@ fn compute_the_intersection(
         // >      to the container’s clip rect as described in apply scroll margin to a scrollport.
         // > 3.4. If container has a content clip or a css clip-path property, update intersectionRect
         // >      by applying container’s clip.
-        // TODO(#35767): handle `overflow: clip` and resolve clipping for x-axis and y-axis independently.
-        // Additionally, handle css `clip-path` as well.
-        if IntersectionObserver::has_content_clip(&containing_element) &&
+        // TODO(#35767): handle overflow-clip-margin and clip-path.
+        if let Some(overflow) = IntersectionObserver::content_clip(&containing_element) &&
             let Some(container_padding_box) = containing_element
                 .upcast::<Node>()
                 .padding_box_without_reflow()
         {
-            let container_padding_box =
-                if containing_element.establishes_scroll_container_without_reflow() {
-                    let margin = IntersectionObserver::resolve_percentages_with_basis(
-                        scroll_margin,
-                        container_padding_box,
-                    );
-                    container_padding_box.outer_rect(margin)
-                } else {
-                    container_padding_box
-                };
+            let mut clip = if containing_element.establishes_scroll_container_without_reflow() {
+                let margin = IntersectionObserver::resolve_percentages_with_basis(
+                    scroll_margin,
+                    container_padding_box,
+                );
+                container_padding_box.outer_rect(margin)
+            } else {
+                container_padding_box
+            };
 
-            intersection_rect = intersect_rectangle(&intersection_rect, &container_padding_box)?;
+            // With `overflow: clip visible` or `visible clip`, only one axis clips.
+            // Preserve the intersection already accumulated on the visible axis.
+            if overflow.x == Overflow::Visible {
+                clip.origin.x = intersection_rect.origin.x;
+                clip.size.width = intersection_rect.size.width;
+            }
+            if overflow.y == Overflow::Visible {
+                clip.origin.y = intersection_rect.origin.y;
+                clip.size.height = intersection_rect.size.height;
+            }
+            intersection_rect = intersect_rectangle(&intersection_rect, &clip)?;
         }
 
         // > 3.5. If container is the root element of a browsing context, update container to be the

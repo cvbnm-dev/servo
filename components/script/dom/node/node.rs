@@ -115,6 +115,7 @@ use crate::dom::node::iterators::{
     FollowingNodeIterator, PrecedingNodeIterator, SimpleNodeIterator, TreeIterator,
     UnrootedSimpleNodeIterator, UnrootedTreeIterator,
 };
+use crate::dom::node::nodeiterator::NodeIteratorCursor;
 use crate::dom::node::nodelist::NodeList;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
@@ -777,6 +778,32 @@ impl Node {
         }
 
         cmp & NodeConstants::DOCUMENT_POSITION_PRECEDING != 0
+    }
+
+    pub(crate) fn register_node_iterator(&self, cursor: &Rc<NodeIteratorCursor>) {
+        let cursors = &mut self.ensure_rare_data().node_iterators;
+        if cursors.len() == cursors.capacity() {
+            cursors.retain(|entry| entry.strong_count() != 0);
+        }
+        cursors.push(Rc::downgrade(cursor));
+    }
+
+    /// Only iterators rooted at a strict ancestor can be affected. Using the
+    /// root also handles detached trees and iterators created by another document.
+    fn pre_remove_node_iterators(&self, no_gc: &NoGC) {
+        for root in self.ancestors_unrooted(no_gc) {
+            let mut data = root.rare_data.safe_borrow_mut(no_gc);
+            let Some(data) = data.as_mut() else {
+                continue;
+            };
+            data.node_iterators.retain(|entry| {
+                let Some(cursor) = entry.upgrade() else {
+                    return false;
+                };
+                cursor.pre_remove_steps(&root, self);
+                true
+            });
+        }
     }
 
     /// Return all registered mutation observers for this node. Lazily initialize the
@@ -1519,8 +1546,8 @@ impl Node {
         }
         document.live_range_pre_remove_steps(cx.no_gc(), node, &old_parent, &mut lazy_index);
 
-        // TODO Step 10. For each NodeIterator object iterator whose root’s node document is node’s
-        // node document: run the NodeIterator pre-remove steps given node and iterator.
+        // Step 10. Run the NodeIterator pre-remove steps.
+        node.pre_remove_node_iterators(cx.no_gc());
 
         // Step 11. Let oldPreviousSibling be node’s previous sibling.
         let old_previous_sibling = node.prev_sibling.get();
@@ -1587,7 +1614,7 @@ impl Node {
         }
 
         // Step 17. Add transient registered observers given node and oldParent.
-        // TODO: Implement this.
+        MutationObserver::add_transient_observers(cx, node, &old_parent);
 
         // Step 18. If child is non-null:
         if let Some(child) = child {
@@ -3308,7 +3335,8 @@ impl Node {
             document.live_range_pre_remove_steps(cx.no_gc(), node, parent, &mut lazy_index);
         }
 
-        // TODO: Step 4. Pre-removing steps for node iterators
+        // Step 4. Run the NodeIterator pre-remove steps.
+        node.pre_remove_node_iterators(cx.no_gc());
 
         // Step 5.
         let old_previous_sibling = node.GetPreviousSibling();
@@ -3348,7 +3376,8 @@ impl Node {
             node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
-        // TODO: Step 15. transient registered observers
+        // Step 15. Add transient registered observers given node and parent.
+        MutationObserver::add_transient_observers(cx, node, parent);
 
         // Step 16.
         if let SuppressObserver::Unsuppressed = suppress_observers {

@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text range geometry includes only the selected glyphs</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-range-getclientrects">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-range-getboundingclientrect">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  span {
+    font: 48px monospace;
+    font-kerning: none;
+    font-variant-ligatures: none;
+    letter-spacing: 0;
+    white-space: nowrap;
+  }
+</style>
+<body>
+<span>AAAA</span>
+<script>
+const label = document.querySelector("span");
+
+function selectLetters(start, end) {
+  const range = document.createRange();
+  range.setStart(label.firstChild, start);
+  range.setEnd(label.firstChild, end);
+  return range;
+}
+
+test(() => {
+  const range = selectLetters(0, 4);
+  const rect = range.getBoundingClientRect();
+  assert_greater_than(rect.width, 0);
+  assert_greater_than(rect.height, 0);
+  assert_equals(range.getClientRects().length, 1);
+  assert_approx_equals(rect.width, label.getBoundingClientRect().width, 1);
+}, "Selecting the entire text node returns a nonempty rectangle");
+
+test(() => {
+  const full = label.getBoundingClientRect();
+  assert_greater_than(full.width, 0);
+  const range = selectLetters(1, 3);
+  const middle = range.getBoundingClientRect();
+  assert_approx_equals(middle.left, full.left + full.width / 4, 1, "first selected glyph");
+  assert_approx_equals(middle.width, full.width / 2, 1, "two selected glyphs");
+  assert_approx_equals(middle.right, full.right - full.width / 4, 1, "last selected glyph");
+  assert_approx_equals(range.getClientRects()[0].width, middle.width, 1);
+}, "Selecting the middle letters of four equal glyphs excludes the outer letters");
+</script>

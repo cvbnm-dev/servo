@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Adopted stylesheets on detached and adopted shadow hosts</title>
+<link rel="help" href="https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets">
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-adopt">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function makeRoot(t, sheet) {
+  const host = document.body.appendChild(document.createElement("div"));
+  t.add_cleanup(() => host.remove());
+  const root = host.attachShadow({mode: "open"});
+  root.innerHTML = "<style>div { width: 10px }</style><div></div>";
+  root.adoptedStyleSheets = [sheet];
+  return root;
+}
+
+function width(root) {
+  return root.ownerDocument.defaultView.getComputedStyle(root.lastChild).width;
+}
+
+test(t => {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync("div { width: 20px }");
+  const first = makeRoot(t, sheet);
+  const second = makeRoot(t, sheet);
+  assert_equals(width(first), "20px");
+  assert_equals(width(second), "20px");
+  second.host.remove();
+  sheet.replaceSync("div { width: 40px }");
+  assert_equals(width(first), "40px");
+  document.body.append(second.host);
+  assert_equals(second.adoptedStyleSheets[0], sheet);
+  assert_equals(width(second), "40px");
+  second.adoptedStyleSheets = [];
+  sheet.replaceSync("div { width: 60px }");
+  assert_equals(width(first), "60px");
+  assert_equals(width(second), "10px");
+}, "Reattaching a shadow host preserves the shared sheet until explicit removal");
+
+test(t => {
+  const frame = document.body.appendChild(document.createElement("iframe"));
+  t.add_cleanup(() => frame.remove());
+  const original = new CSSStyleSheet();
+  original.replaceSync("div { width: 20px }");
+  const first = makeRoot(t, original);
+  const second = makeRoot(t, original);
+  assert_equals(width(second), "20px");
+  second.adoptedStyleSheets = [];
+  frame.contentDocument.body.append(second.host);
+  assert_equals(second.ownerDocument, frame.contentDocument);
+  assert_equals(width(second), "10px");
+  assert_throws_dom("NotAllowedError", () => { second.adoptedStyleSheets = [original]; });
+  const replacement = new frame.contentWindow.CSSStyleSheet();
+  replacement.replaceSync("div { width: 30px }");
+  second.adoptedStyleSheets = [replacement];
+  original.replaceSync("div { width: 40px }");
+  assert_equals(width(first), "40px");
+  assert_equals(width(second), "30px");
+  replacement.replaceSync("div { width: 50px }");
+  assert_equals(width(first), "40px");
+  assert_equals(width(second), "50px");
+}, "A moved shadow root accepts a sheet constructed by its new document");
+
+test(t => {
+  const frame = document.body.appendChild(document.createElement("iframe"));
+  t.add_cleanup(() => frame.remove());
+  const original = new CSSStyleSheet();
+  const other = new CSSStyleSheet();
+  const root = makeRoot(t, original);
+  root.adoptedStyleSheets = [original, other];
+  assert_equals(root.adoptedStyleSheets.length, 2);
+  frame.contentDocument.body.append(root.host);
+
+  root.adoptedStyleSheets = [];
+  assert_equals(root.adoptedStyleSheets.length, 0);
+  const replacement = new frame.contentWindow.CSSStyleSheet();
+  replacement.replaceSync("div { width: 70px }");
+  root.adoptedStyleSheets = [replacement];
+  assert_equals(root.adoptedStyleSheets[0], replacement);
+  assert_equals(width(root), "70px");
+  assert_throws_dom("NotAllowedError", () => { root.adoptedStyleSheets.push(other); });
+  assert_equals(root.adoptedStyleSheets.length, 1);
+  assert_equals(root.adoptedStyleSheets[0], replacement);
+}, "A moved host allows clearing multiple sheets and validates every new assignment");
+</script>

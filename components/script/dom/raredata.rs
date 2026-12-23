@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use euclid::Rect;
 use html5ever::LocalName;
@@ -25,6 +25,7 @@ use crate::dom::html::htmlslotelement::SlottableData;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::IntersectionObserverRegistration;
 use crate::dom::mutationobserver::RegisteredObserver;
+use crate::dom::node::nodeiterator::NodeIteratorCursor;
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::Range;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
@@ -43,6 +44,10 @@ pub(crate) struct NodeRareData {
     pub(crate) containing_shadow_root: Option<Dom<ShadowRoot>>,
     /// Registered observers for this node.
     pub(crate) mutation_observers: Vec<RegisteredObserver>,
+    /// Positions of live NodeIterators rooted here, even after adoption.
+    #[no_trace]
+    #[ignore_malloc_size_of = "The iterator owns the cursor"]
+    pub(crate) node_iterators: Vec<Weak<NodeIteratorCursor>>,
     /// Lazily-generated Unique Id for this node.
     #[no_trace]
     pub(crate) unique_id: Option<Uuid>,

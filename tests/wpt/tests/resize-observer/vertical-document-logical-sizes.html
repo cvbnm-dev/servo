@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ResizeObserver reports logical sizes in a vertical document</title>
+<link rel="help" href="https://drafts.csswg.org/resize-observer/#calculate-box-size">
+<link rel="help" href="https://drafts.csswg.org/resize-observer/#create-and-populate-a-resizeobserverentry">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  :root { writing-mode: vertical-rl }
+  #target { width: 120px; height: 60px; box-sizing: content-box; padding: 4px; border: 2px solid }
+</style>
+<div id="target"></div>
+<script>
+async_test(t => {
+  const target = document.getElementById("target");
+  assert_equals(getComputedStyle(target).writingMode, "vertical-rl");
+  const observer = new ResizeObserver(t.step_func_done(entries => {
+    const entry = entries[0];
+    assert_equals(entry.target, target);
+    assert_equals(entry.contentRect.width, 120, "physical width");
+    assert_equals(entry.contentRect.height, 60, "physical height");
+    const content = entry.contentBoxSize[0];
+    const border = entry.borderBoxSize[0];
+    assert_equals(content.inlineSize, 60, "content inline size");
+    assert_equals(content.blockSize, 120, "content block size");
+    assert_equals(border.inlineSize, 72, "border inline size");
+    assert_equals(border.blockSize, 132, "border block size");
+  }));
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(target);
+}, "Sizes follow vertical-rl inherited from the document root");
+</script>

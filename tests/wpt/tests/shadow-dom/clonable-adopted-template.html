@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Shadow descendants and inert template contents across documents</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-clone">
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-adopt">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/scripting.html#template-contents">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const clonable of [false, true]) {
+  test(() => {
+    const source = document.createElement("div");
+    source.append("light");
+    const root = source.attachShadow({mode: "open", clonable});
+    root.innerHTML = "<b>shadow</b>";
+    const other = document.implementation.createHTMLDocument("");
+    for (const deep of [false, true]) {
+      const copy = source.cloneNode(deep);
+      other.body.appendChild(copy);
+      assert_equals(copy.ownerDocument, other);
+      assert_equals(copy.textContent, deep ? "light" : "");
+      if (clonable) {
+        assert_equals(copy.shadowRoot.host, copy);
+        assert_equals(copy.shadowRoot.ownerDocument, other);
+        assert_equals(copy.shadowRoot.firstChild.ownerDocument, other);
+        assert_equals(copy.shadowRoot.textContent, "shadow");
+        copy.shadowRoot.firstChild.textContent = "edited";
+        assert_equals(root.textContent, "shadow");
+      } else {
+        assert_equals(copy.shadowRoot, null);
+      }
+      assert_equals(root.ownerDocument, document);
+    }
+  }, "Adopting a clone into another document with clonable set to " + clonable);
+}
+
+for (const nested of [false, true]) {
+  test(t => {
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    t.add_cleanup(() => frame.remove());
+    const original = frame.contentDocument.createElement("template");
+    original.innerHTML = nested ? "<template><b>A</b></template>" : "<b>A</b>";
+    frame.contentDocument.body.append(original);
+    const contents = template => nested ? template.content.firstChild.content : template.content;
+    const oldOwner = contents(original).ownerDocument;
+    frame.remove();
+    const inert = document.createElement("template").content.ownerDocument;
+    assert_not_equals(inert, oldOwner);
+    assert_equals(document.importNode(original, false).content.childNodes.length, 0);
+    for (let i = 0; i < 2; ++i) {
+      const copy = document.importNode(original, true);
+      const fragment = contents(copy);
+      assert_equals(copy.ownerDocument, document);
+      assert_equals(copy.content.ownerDocument, inert);
+      assert_equals(fragment.ownerDocument, inert);
+      assert_equals(fragment.firstChild.ownerDocument, inert);
+      assert_equals(fragment.textContent, "A");
+      const container = document.createElement("div");
+      container.append(fragment);
+      assert_equals(container.firstChild.ownerDocument, document);
+      container.firstChild.textContent = "B";
+      assert_equals(contents(original).textContent, "A");
+      assert_equals(contents(original).ownerDocument, oldOwner);
+    }
+  }, "Repeated import after removing the source frame with nested set to " + nested);
+}
+</script>

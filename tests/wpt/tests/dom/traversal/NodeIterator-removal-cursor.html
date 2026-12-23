@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>NodeIterator position when a subtree is removed or moved</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps">
+<link rel="help" href="https://dom.spec.whatwg.org/#move">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function children(root, count) {
+  return Array.from({length: count}, () => root.appendChild(document.createElement("div")));
+}
+
+function at(root, target, before = false) {
+  const iterator = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  let node;
+  do {
+    node = iterator.nextNode();
+    assert_not_equals(node, null, "target is in the iterator's tree");
+  } while (node !== target);
+  if (before) assert_equals(iterator.previousNode(), target);
+  return iterator;
+}
+
+test(() => {
+  const root = document.createElement("div");
+  const [a, b, c] = children(root, 3);
+  const after = at(root, b);
+  const before = at(root, b, true);
+  b.remove();
+  assert_equals(after.referenceNode, a);
+  assert_false(after.pointerBeforeReferenceNode);
+  assert_equals(before.referenceNode, c);
+  assert_true(before.pointerBeforeReferenceNode);
+  assert_equals(after.nextNode(), c);
+  assert_equals(before.previousNode(), a);
+}, "Removing the reference node updates both cursor directions independently");
+
+test(() => {
+  const root = document.createElement("div");
+  const [a, b, c] = children(root, 3);
+  const [leaf] = children(b, 1);
+  const text = a.appendChild(document.createTextNode("hidden by the filter"));
+  const after = at(root, leaf);
+  const before = at(root, leaf, true);
+  b.remove();
+  assert_equals(after.referenceNode, text);
+  assert_equals(after.nextNode(), c);
+  assert_equals(before.referenceNode, c);
+  assert_true(before.pointerBeforeReferenceNode);
+  assert_equals(before.nextNode(), c);
+}, "Removing an ancestor skips its subtree and preserves a filtered predecessor");
+
+test(() => {
+  const outer = document.createElement("div");
+  const [root] = children(outer, 2);
+  const [only] = children(root, 1);
+  const iterator = at(root, only, true);
+  only.remove();
+  assert_equals(iterator.referenceNode, root);
+  assert_false(iterator.pointerBeforeReferenceNode);
+  assert_equals(iterator.nextNode(), null);
+  assert_equals(iterator.previousNode(), root);
+}, "A cursor before the final child falls back to its parent without leaving the root");
+
+test(() => {
+  const root = document.createElement("div");
+  const [branch, next] = children(root, 2);
+  const [leaf] = children(branch, 1);
+  const iterator = at(root, leaf, true);
+  leaf.remove();
+  assert_equals(iterator.referenceNode, next);
+  assert_true(iterator.pointerBeforeReferenceNode);
+  assert_equals(iterator.previousNode(), branch);
+}, "A cursor before the last child can advance to a following ancestor sibling");
+
+test(() => {
+  const parent = document.createElement("div");
+  const [root] = children(parent, 1);
+  const [a, b, c] = children(root, 3);
+  const iterator = at(root, b);
+  a.remove();
+  root.remove();
+  assert_equals(iterator.referenceNode, b);
+  assert_false(iterator.pointerBeforeReferenceNode);
+  assert_equals(iterator.nextNode(), c);
+}, "Removing a sibling and then the iterator root preserves the position");
+
+test(() => {
+  const root = document.createElement("div");
+  const [a, b, c] = children(root, 3);
+  const iterator = at(root, b);
+  document.implementation.createHTMLDocument().adoptNode(root);
+  b.remove();
+  assert_equals(iterator.referenceNode, a);
+  assert_equals(iterator.nextNode(), c);
+}, "Cursor updates follow the iterator root when it is adopted by another document");
+
+test(() => {
+  const root = document.createElement("div");
+  const [a, b, c] = children(root, 3);
+  const iterator = at(root, b);
+  root.moveBefore(b, null);
+  assert_equals(iterator.referenceNode, a);
+  assert_equals(iterator.nextNode(), c);
+  assert_equals(iterator.nextNode(), b);
+}, "Moving the reference uses its old position for the next traversal");
+</script>

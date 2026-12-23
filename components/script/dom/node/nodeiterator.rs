@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -14,7 +15,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::{NodeFilter, NodeFilterConstants};
 use crate::dom::bindings::codegen::Bindings::NodeIteratorBinding::NodeIteratorMethods;
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::root::{Dom, DomRoot, MutDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutDom, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
@@ -23,12 +24,87 @@ use crate::dom::node::Node;
 pub(crate) struct NodeIterator {
     reflector_: Reflector,
     root_node: Dom<Node>,
-    #[ignore_malloc_size_of = "Defined in rust-mozjs"]
-    reference_node: MutDom<Node>,
-    pointer_before_reference_node: Cell<bool>,
+    #[conditional_malloc_size_of]
+    cursor: Rc<NodeIteratorCursor>,
     what_to_show: u32,
     filter: Filter,
     active: Cell<bool>,
+}
+
+/// The iterator traces its cursor. The root only needs a weak reference so
+/// removals can adjust the position without keeping the iterator or filter alive.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
+pub(crate) struct NodeIteratorCursor {
+    #[ignore_malloc_size_of = "Defined in rust-mozjs"]
+    reference_node: MutDom<Node>,
+    pointer_before_reference_node: Cell<bool>,
+    candidate: MutNullableDom<Node>,
+    pointer_before_candidate: Cell<bool>,
+}
+
+impl NodeIteratorCursor {
+    /// <https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps>
+    pub(crate) fn pre_remove_steps(&self, root: &Node, removed: &Node) {
+        if let Some((node, before)) = Self::adjust(
+            root,
+            removed,
+            &self.reference_node.get(),
+            self.pointer_before_reference_node.get(),
+        ) {
+            self.reference_node.set(&node);
+            self.pointer_before_reference_node.set(before);
+        }
+
+        // A filter can remove its own candidate or an ancestor. The public
+        // reference still describes the last accepted position during filtering.
+        if let Some(candidate) = self.candidate.get()
+            && let Some((node, before)) = Self::adjust(
+                root,
+                removed,
+                &candidate,
+                self.pointer_before_candidate.get(),
+            )
+        {
+            self.candidate.set(Some(&node));
+            self.pointer_before_candidate.set(before);
+        }
+    }
+
+    /// <https://dom.spec.whatwg.org/#interface-nodeiterator>
+    fn adjust(
+        root: &Node,
+        removed: &Node,
+        reference: &Node,
+        before: bool,
+    ) -> Option<(DomRoot<Node>, bool)> {
+        // The caller visits only roots strictly above the removed node.
+        if !removed.is_inclusive_ancestor_of(reference) {
+            return None;
+        }
+
+        if before
+            && let Some(next) = removed
+                .following_nodes(root, ShadowIncluding::No)
+                .next_skipping_children()
+        {
+            return Some((next, true));
+        }
+
+        // A previous sibling's last descendant, or the parent if there
+        // is no previous sibling. Do not run the iterator's node filter.
+        let previous = removed
+            .preceding_nodes(root)
+            .next()
+            .expect("A non-root node has a parent within the iterator's root");
+        Some((previous, false))
+    }
+}
+
+enum Direction {
+    Next,
+    Previous,
 }
 
 impl NodeIterator {
@@ -40,8 +116,12 @@ impl NodeIterator {
         NodeIterator {
             reflector_: Reflector::new(),
             root_node: Dom::from_ref(root_node),
-            reference_node: MutDom::new(root_node),
-            pointer_before_reference_node: Cell::new(true),
+            cursor: Rc::new(NodeIteratorCursor {
+                reference_node: MutDom::new(root_node),
+                pointer_before_reference_node: Cell::new(true),
+                candidate: Default::default(),
+                pointer_before_candidate: Cell::new(false),
+            }),
             what_to_show,
             filter: match node_filter {
                 None => Filter::None,
@@ -58,7 +138,7 @@ impl NodeIterator {
         what_to_show: u32,
         node_filter: Option<RootedCallback<NodeFilter>>,
     ) -> DomRoot<NodeIterator> {
-        reflect_dom_object(
+        let iterator = reflect_dom_object(
             cx,
             Box::new(NodeIterator::new_inherited(
                 root_node,
@@ -66,7 +146,9 @@ impl NodeIterator {
                 node_filter,
             )),
             document.window(),
-        )
+        );
+        root_node.register_node_iterator(&iterator.cursor);
+        iterator
     }
 
     pub(crate) fn new(
@@ -101,100 +183,22 @@ impl NodeIteratorMethods<crate::DomTypeHolder> for NodeIterator {
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-referencenode>
     fn ReferenceNode(&self) -> DomRoot<Node> {
-        self.reference_node.get()
+        self.cursor.reference_node.get()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-pointerbeforereferencenode>
     fn PointerBeforeReferenceNode(&self) -> bool {
-        self.pointer_before_reference_node.get()
+        self.cursor.pointer_before_reference_node.get()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-nextnode>
     fn NextNode(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<Node>>> {
-        // https://dom.spec.whatwg.org/#concept-NodeIterator-traverse
-        // Step 1.
-        let node = self.reference_node.get();
-
-        // Step 2.
-        let mut before_node = self.pointer_before_reference_node.get();
-
-        // Step 3-1.
-        if before_node {
-            before_node = false;
-
-            // Step 3-2.
-            let result = self.accept_node(cx, &node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(node));
-            }
-        }
-
-        // Step 3-1.
-        for following_node in node.following_nodes(&self.root_node, ShadowIncluding::No) {
-            // Step 3-2.
-            let result = self.accept_node(cx, &following_node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&following_node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(following_node));
-            }
-        }
-
-        Ok(None)
+        self.traverse(cx, Direction::Next)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-previousnode>
     fn PreviousNode(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<Node>>> {
-        // https://dom.spec.whatwg.org/#concept-NodeIterator-traverse
-        // Step 1.
-        let node = self.reference_node.get();
-
-        // Step 2.
-        let mut before_node = self.pointer_before_reference_node.get();
-
-        // Step 3-1.
-        if !before_node {
-            before_node = true;
-
-            // Step 3-2.
-            let result = self.accept_node(cx, &node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(node));
-            }
-        }
-
-        // Step 3-1.
-        for preceding_node in node.preceding_nodes(&self.root_node) {
-            // Step 3-2.
-            let result = self.accept_node(cx, &preceding_node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&preceding_node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(preceding_node));
-            }
-        }
-
-        Ok(None)
+        self.traverse(cx, Direction::Previous)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-detach>
@@ -204,14 +208,58 @@ impl NodeIteratorMethods<crate::DomTypeHolder> for NodeIterator {
 }
 
 impl NodeIterator {
+    /// <https://dom.spec.whatwg.org/#concept-nodeiterator-traverse>
+    fn traverse(
+        &self,
+        cx: &mut JSContext,
+        direction: Direction,
+    ) -> Fallible<Option<DomRoot<Node>>> {
+        let cursor = &self.cursor;
+        let mut node = cursor.reference_node.get();
+        let mut before = cursor.pointer_before_reference_node.get();
+
+        loop {
+            let candidate = match direction {
+                Direction::Next if !before => node
+                    .following_nodes(&self.root_node, ShadowIncluding::No)
+                    .next(),
+                Direction::Previous if before => node.preceding_nodes(&self.root_node).next(),
+                _ => Some(node),
+            };
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+
+            // Step 1 of filtering. A recursive call must not overwrite the
+            // candidate belonging to the outer filter.
+            if self.active.get() {
+                return Err(Error::InvalidState(Some(
+                    "Node iterator cannot be active".into(),
+                )));
+            }
+            cursor.candidate.set(Some(&candidate));
+            cursor
+                .pointer_before_candidate
+                .set(matches!(direction, Direction::Previous));
+            let result = self.accept_node(cx, &candidate);
+
+            // Clear the candidate even on exceptions. Resume from its adjusted
+            // position but return the actual node passed to the filter.
+            node = cursor
+                .candidate
+                .take()
+                .expect("Filtering preserves a candidate");
+            before = cursor.pointer_before_candidate.get();
+            if result? == NodeFilterConstants::FILTER_ACCEPT {
+                cursor.reference_node.set(&node);
+                cursor.pointer_before_reference_node.set(before);
+                return Ok(Some(candidate));
+            }
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-node-filter>
     fn accept_node(&self, cx: &mut JSContext, node: &Node) -> Fallible<u16> {
-        // Step 1.
-        if self.active.get() {
-            return Err(Error::InvalidState(Some(
-                "Node iterator cannot be active".into(),
-            )));
-        }
         // Step 2.
         let n = node.NodeType() - 1;
         // Step 3.

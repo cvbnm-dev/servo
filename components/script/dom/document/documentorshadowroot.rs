@@ -31,7 +31,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
-use crate::dom::node::{self, Node};
+use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::types::{CSSStyleSheet, EventTarget, ShadowRoot};
 use crate::dom::window::Window;
 
@@ -364,33 +364,37 @@ impl DocumentOrShadowRoot {
 
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
     ///
-    /// To replace the DOM-side adopted stylesheet list:
-    /// 1. Validate each incoming stylesheet against the owner document.
-    /// 2. Remove the old effective constructed stylesheets from the style set.
-    /// 3. Rebuild the effective constructed stylesheet order from `incoming_stylesheets`.
-    fn set_adopted_stylesheets(
+    /// Apply one observable array operation and rebuild the effective stylesheet order.
+    fn update_adopted_stylesheets(
         adopted_stylesheets: &mut Vec<Dom<CSSStyleSheet>>,
-        incoming_stylesheets: &[Dom<CSSStyleSheet>],
+        index: u32,
+        value: Option<&CSSStyleSheet>,
         owner: &StyleSheetListOwner,
     ) -> ErrorResult {
         if !pref!(dom_adoptedstylesheet_enabled) {
             return Ok(());
         }
 
-        let owner_doc = match owner {
-            StyleSheetListOwner::Document(doc) => doc,
-            StyleSheetListOwner::ShadowRoot(root) => root.owner_doc(),
-        };
-
-        for sheet in incoming_stylesheets {
+        rooted_vec!(let mut incoming_stylesheets <- adopted_stylesheets.iter().cloned());
+        if let Some(sheet) = value {
+            // A shadow host can move to a different document after its root was created.
+            let owner_doc = match owner {
+                StyleSheetListOwner::Document(doc) => doc.as_rooted(),
+                StyleSheetListOwner::ShadowRoot(root) => root.owner_document(),
+            };
             // > If value’s constructed flag is not set, or its constructor document is not equal
             // > to this DocumentOrShadowRoot’s node document, throw a "NotAllowedError" DOMException.
-            if !sheet.constructor_document_matches(owner_doc) {
+            if !sheet.constructor_document_matches(&owner_doc) {
                 return Err(Error::NotAllowed(Some(
                     "Stylesheet is not constructed or its constructor document does not match"
                         .into(),
                 )));
             }
+            incoming_stylesheets.insert(index as usize, Dom::from_ref(sheet));
+        } else {
+            // Clearing deletes one item at a time. The remaining items are not
+            // new assignments, even if the host has changed documents.
+            incoming_stylesheets.remove(index as usize);
         }
 
         // The set to check for the duplicates when removing the old stylesheets.
@@ -414,7 +418,7 @@ impl DocumentOrShadowRoot {
 
         // Readd all stylesheet to the StyleSet. This workflow is limited by the utilities
         // Stylo StyleSet given to us.
-        for sheet in incoming_stylesheets {
+        for sheet in incoming_stylesheets.iter() {
             // Check for duplicates.
             if !stylesheet_add_set.insert(sheet) {
                 // The idea is that this case is rare, so we pay the price of removing the
@@ -442,9 +446,7 @@ impl DocumentOrShadowRoot {
         index: u32,
         owner: &StyleSheetListOwner,
     ) -> ErrorResult {
-        rooted_vec!(let mut incoming_stylesheets <- adopted_stylesheets.iter().cloned());
-        incoming_stylesheets.insert(index as usize, Dom::from_ref(value));
-        Self::set_adopted_stylesheets(adopted_stylesheets, &incoming_stylesheets, owner)
+        Self::update_adopted_stylesheets(adopted_stylesheets, index, Some(value), owner)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
@@ -453,9 +455,7 @@ impl DocumentOrShadowRoot {
         index: u32,
         owner: &StyleSheetListOwner,
     ) -> ErrorResult {
-        rooted_vec!(let mut incoming_stylesheets <- adopted_stylesheets.iter().cloned());
-        incoming_stylesheets.remove(index as usize);
-        Self::set_adopted_stylesheets(adopted_stylesheets, &incoming_stylesheets, owner)
+        Self::update_adopted_stylesheets(adopted_stylesheets, index, None, owner)
     }
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement>
