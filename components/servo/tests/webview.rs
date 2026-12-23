@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use embedder_traits::{RefreshDriver, UrlRequest};
@@ -27,8 +28,8 @@ use servo::profile_traits::mem::MemoryReportResult;
 use servo::{
     CreateNewWebViewRequest, Cursor, EmbedderControl, InputEvent, InputMethodType, JSValue,
     LoadStatus, MouseButton, MouseLeftViewportEvent, MouseMoveEvent, PrefValue, RenderingContext,
-    Scroll, SimpleDialog, Theme, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint,
-    WebViewVector,
+    Scroll, ServoDelegate, SimpleDialog, Theme, WebResourceLoad, WebResourceResponse, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewPoint, WebViewVector,
 };
 use servo_base::generic_channel::GenericCallback;
 use servo_config::prefs::Preferences;
@@ -188,6 +189,63 @@ fn test_create_webview_http() {
     let host = url.host_str();
     assert!(host.is_some());
     assert_eq!(host.unwrap(), "localhost");
+}
+
+#[test]
+fn test_iframe_location_navigation_request_destination() {
+    const PAGE: &str = "https://example.invalid/";
+    const CHILD: &str = "https://example.invalid/child";
+
+    #[derive(Default)]
+    struct Delegate {
+        requests: RefCell<Vec<(&'static str, bool)>>,
+    }
+
+    impl ServoDelegate for Delegate {
+        fn load_web_resource(&self, load: WebResourceLoad) {
+            load.cancel();
+        }
+    }
+
+    impl WebViewDelegate for Delegate {
+        fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+            let request = load.request();
+            let body = match request.url.as_str() {
+                PAGE => format!(
+                    r#"<!doctype html><iframe srcdoc="<script>location.assign('{CHILD}')</script>"></iframe>"#
+                ),
+                CHILD => "<!doctype html><script>parent.document.title = 'loaded'</script>".into(),
+                _ => return load.cancel(),
+            };
+            self.requests
+                .borrow_mut()
+                .push((request.destination.as_str(), request.is_for_main_frame));
+            let mut response = WebResourceResponse::new(request.url.clone().into_url());
+            response
+                .headers
+                .insert("content-type", "text/html".parse().unwrap());
+            let mut intercepted = load.intercept(response);
+            intercepted.send_body_data(body.into_bytes());
+            intercepted.finish();
+        }
+    }
+
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(Delegate::default());
+    servo_test.servo().set_delegate(delegate.clone());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(PAGE.parse().unwrap())
+        .build();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    servo_test
+        .spin(|| webview.page_title().as_deref() != Some("loaded") && Instant::now() < deadline);
+    assert_eq!(webview.page_title().as_deref(), Some("loaded"));
+    assert_eq!(
+        *delegate.requests.borrow(),
+        [("document", true), ("iframe", false)]
+    );
 }
 
 #[test]
