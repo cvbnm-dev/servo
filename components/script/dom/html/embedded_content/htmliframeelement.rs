@@ -243,6 +243,11 @@ impl HTMLIFrameElement {
         mode: ProcessingMode,
         target_snapshot_params: TargetSnapshotParams,
     ) {
+        // https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching
+        // The target container determines the destination, including for navigations
+        // initiated by a link or Location rather than the iframe's src attribute.
+        load_data.destination = Destination::IFrame;
+
         let document = self.owner_document();
 
         self.blank_dispatch.set(None);
@@ -495,7 +500,6 @@ impl HTMLIFrameElement {
             document.has_trustworthy_ancestor_or_current_origin(),
             self.sandboxing_flag_set(),
         );
-        load_data.destination = Destination::IFrame;
         load_data.policy_container = Some(window.as_global_scope().policy_container());
         load_data.srcdoc = String::from(
             self.upcast::<Element>()
@@ -624,7 +628,6 @@ impl HTMLIFrameElement {
             document.has_trustworthy_ancestor_or_current_origin(),
             self.sandboxing_flag_set(),
         );
-        load_data.destination = Destination::IFrame;
         load_data.policy_container = Some(window.as_global_scope().policy_container());
         if propagate_encoding_to_child_document {
             load_data.container_document_encoding = Some(document.encoding());
@@ -688,7 +691,6 @@ impl HTMLIFrameElement {
             self.sandboxing_flag_set(),
         );
         load_data.is_initial_about_blank = true;
-        load_data.destination = Destination::IFrame;
         load_data.policy_container = Some(window.as_global_scope().policy_container());
 
         // Step 7. Let navigable be a new navigable.
