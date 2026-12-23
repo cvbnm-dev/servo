@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::default::Default;
 use std::ffi::CString;
@@ -350,7 +350,9 @@ pub(crate) struct EventListenerEntry {
     listener: EventListenerType,
     once: bool,
     passive: bool,
-    removed: bool,
+    // Compiling an inline handler can run an error listener which
+    // removes this entry while the compiler still borrows it.
+    removed: Cell<bool>,
 }
 
 impl EventListenerEntry {
@@ -363,7 +365,7 @@ impl EventListenerEntry {
     }
 
     pub(crate) fn removed(&self) -> bool {
-        self.removed
+        self.removed.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
@@ -520,10 +522,10 @@ impl EventTarget {
         };
 
         for (ty, entries) in handlers.iter() {
-            entries
-                .iter()
-                .for_each(|entry| entry.borrow_mut().removed = true);
-            self.notify_listener_removed(ty);
+            for entry in entries.iter() {
+                entry.borrow().removed.set(true);
+                self.notify_listener_removed(ty);
+            }
         }
     }
 
@@ -582,7 +584,7 @@ impl EventTarget {
                         listener.take().expect("Guaranteed above").into(),
                     );
                 } else {
-                    entries.remove(idx).borrow_mut().removed = true;
+                    entries.remove(idx).borrow().removed.set(true);
                     self.notify_listener_removed(&ty);
                 }
             },
@@ -595,7 +597,7 @@ impl EventTarget {
                         ),
                         once: false,
                         passive: self.default_passive_value(&ty),
-                        removed: false,
+                        removed: Cell::new(false),
                     })));
                     self.notify_listener_added(&ty)
                 }
@@ -610,7 +612,7 @@ impl EventTarget {
             let Some(entries) = handlers.get_mut(ty) &&
             let Some(position) = entries.iter().position(|e| *e == *entry)
         {
-            entries.remove(position).borrow_mut().removed = true;
+            entries.remove(position).borrow().removed.set(true);
             self.notify_listener_removed(ty);
         }
     }
@@ -632,11 +634,10 @@ impl EventTarget {
         cx: &mut JSContext,
         ty: &Atom,
     ) -> Option<CommonEventHandler> {
-        let handlers = self.handlers.borrow();
-        handlers
-            .as_ref()?
-            .get(ty)
-            .and_then(|entry| entry.get_inline_listener(cx, self, ty))
+        // No map borrow may span compilation. Reporting a syntax error
+        // can synchronously remove the iframe and clear its Window.
+        rooted!(&in(cx) let listeners = self.get_listeners_for(ty));
+        listeners.get_inline_listener(cx, self, ty)
     }
 
     /// Store the raw uncompiled event handler for on-demand compilation later.
@@ -981,7 +982,7 @@ impl EventTarget {
                 listener: EventListenerType::Additive(listener.to_traced()),
                 once: options.once,
                 passive,
-                removed: false,
+                removed: Cell::new(false),
             })));
             self.notify_listener_added(&ty);
         }
@@ -1013,7 +1014,7 @@ impl EventTarget {
                 .position(|entry| entry.borrow().matches_additive(phase, listener))
             {
                 // Step 2. Set listener’s removed to true and remove listener from eventTarget’s event listener list.
-                entries.remove(position).borrow_mut().removed = true;
+                entries.remove(position).borrow().removed.set(true);
                 self.notify_listener_removed(&ty_atom);
             }
         }
@@ -1022,11 +1023,11 @@ impl EventTarget {
     /// <https://dom.spec.whatwg.org/#get-the-parent>
     pub(crate) fn get_the_parent(&self, event: &Event) -> Option<DomRoot<EventTarget>> {
         if let Some(document) = self.downcast::<Document>() {
-            if event.type_() == atom!("load") || !document.has_browsing_context() {
+            if event.type_() == atom!("load") {
                 return None;
-            } else {
-                return Some(DomRoot::from_ref(document.window().upcast::<EventTarget>()));
             }
+            document.browsing_context()?;
+            return Some(DomRoot::from_ref(document.window().upcast::<EventTarget>()));
         }
 
         if let Some(shadow_root) = self.downcast::<ShadowRoot>() {

@@ -3046,6 +3046,15 @@ impl Document {
             .task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
 
+        // A parent can retain the child Window after its frame is removed.
+        // Clear its registrations here, while destroying the child document,
+        // so even pending invocations in the current dispatch see the removal.
+        if !exited_window.is_top_level() {
+            exited_window
+                .upcast::<EventTarget>()
+                .remove_all_listeners(cx);
+        }
+
         // Step 8. Set document's browsing context to null.
         exited_window.discard_browsing_context();
 

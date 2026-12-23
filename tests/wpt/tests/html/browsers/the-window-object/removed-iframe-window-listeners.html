@@ -1,0 +1,135 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Event listeners on removed iframe windows</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document">
+<link rel="help" href="https://dom.spec.whatwg.org/#interface-document">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function makeFrame(t, parent = document.body) {
+  const frame = parent.ownerDocument.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  parent.append(frame);
+  return frame;
+}
+
+test(t => {
+  const frame = makeFrame(t);
+  const old = frame.contentWindow;
+  const calls = [];
+  old.addEventListener("test", () => calls.push("old"));
+  old.dispatchEvent(new Event("test"));
+  frame.remove();
+  old.dispatchEvent(new Event("test"));
+  assert_array_equals(calls, ["old"]);
+
+  document.body.append(frame);
+  const current = frame.contentWindow;
+  assert_not_equals(current, old);
+  current.addEventListener("test", () => calls.push("current"));
+  old.dispatchEvent(new Event("test"));
+  current.dispatchEvent(new Event("test"));
+  assert_array_equals(calls, ["old", "current"]);
+}, "Removing and reinserting an iframe leaves only the new window's listener active");
+
+test(t => {
+  const frame = makeFrame(t);
+  const child = frame.contentWindow;
+  const calls = [];
+  child.addEventListener("resize", () => {
+    calls.push("start");
+    frame.remove();
+    calls.push("end");
+  });
+  child.addEventListener("resize", () => calls.push("pending"));
+  const handler = () => calls.push("handler");
+  child.onresize = handler;
+  assert_equals(child.onresize, handler);
+  child.dispatchEvent(new Event("resize"));
+  assert_array_equals(calls, ["start", "end"]);
+  assert_equals(child.onresize, null);
+}, "Removal during dispatch lets the current listener finish and removes pending listeners and handlers");
+
+test(t => {
+  const outer = makeFrame(t);
+  const inner = makeFrame(t, outer.contentDocument.body);
+  const sibling = makeFrame(t);
+  const targets = [outer.contentWindow, inner.contentWindow, sibling.contentWindow];
+  const calls = [];
+  targets.forEach((target, index) => target.addEventListener("test", () => calls.push(index)));
+  for (const target of targets) target.dispatchEvent(new Event("test"));
+  outer.remove();
+  for (const target of targets) target.dispatchEvent(new Event("test"));
+  assert_array_equals(calls, [0, 1, 2, 2]);
+}, "Removing an ancestor retires nested window listeners and preserves a sibling");
+
+test(t => {
+  const frame = makeFrame(t);
+  const child = frame.contentWindow;
+  const doc = frame.contentDocument;
+  const calls = [];
+  function probe() {
+    const handler = () => calls.push("window");
+    child.addEventListener("test", handler);
+    doc.body.dispatchEvent(new Event("test", {bubbles: true}));
+    child.removeEventListener("test", handler);
+  }
+  probe();
+  assert_array_equals(calls, ["window"]);
+  frame.remove();
+  probe();
+  assert_array_equals(calls, ["window"]);
+}, "Events on a retained document no longer bubble to a discarded window");
+
+test(t => {
+  const frame = makeFrame(t);
+  const doc = frame.contentDocument;
+  const script = doc.createElement("script");
+  script.textContent = "window.recordCall = event => event.preventDefault()";
+  doc.head.append(script);
+  const target = new EventTarget();
+  const handler = frame.contentWindow.recordCall;
+  const calls = [];
+  target.addEventListener("test", handler);
+  target.addEventListener("test", () => calls.push("active"));
+  assert_false(target.dispatchEvent(new Event("test", {cancelable: true})));
+  frame.remove();
+  assert_true(target.dispatchEvent(new Event("test", {cancelable: true})));
+  assert_array_equals(calls, ["active", "active"]);
+}, "Callbacks from a discarded iframe stop running on an independent event target");
+
+test(t => {
+  const frame = makeFrame(t);
+  const target = new frame.contentWindow.EventTarget();
+  let calls = 0;
+  target.addEventListener("test", () => calls++);
+  target.dispatchEvent(new Event("test"));
+  assert_equals(calls, 1);
+  frame.remove();
+  target.dispatchEvent(new Event("test"));
+  assert_equals(calls, 1);
+}, "A listener from the parent stops running on an inactive child target");
+
+for (const access of ["getter", "dispatch"]) {
+  test(t => {
+    const frame = makeFrame(t);
+    const child = frame.contentWindow;
+    let errors = 0;
+    child.addEventListener("error", event => {
+      event.preventDefault();
+      errors++;
+      frame.remove();
+    });
+    child.document.body.setAttribute("onresize", "invalid source");
+    if (access === "getter") {
+      assert_equals(child.onresize, null);
+    } else {
+      child.dispatchEvent(new Event("resize"));
+    }
+    assert_equals(errors, 1);
+    assert_false(frame.isConnected);
+    assert_equals(child.onresize, null);
+  }, "An error listener can remove the iframe while compiling a window handler via " + access);
+}
+</script>
