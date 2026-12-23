@@ -35,4 +35,22 @@ test(function() {
   var d = parser.parseFromString("bar", "text/html");
   assert_equals(d.defaultView, null);
 }, "Document created with HTML DOMParser");
+
+test(t => {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  document.body.append(frame);
+  assert_not_equals(frame.contentWindow, null);
+  const oldDocument = frame.contentDocument;
+  assert_equals(oldDocument.defaultView, frame.contentWindow);
+
+  frame.remove();
+  assert_equals(oldDocument.defaultView, null);
+
+  document.body.append(frame);
+  assert_not_equals(frame.contentWindow, null);
+  assert_not_equals(frame.contentDocument, oldDocument);
+  assert_equals(frame.contentDocument.defaultView, frame.contentWindow);
+  assert_equals(oldDocument.defaultView, null);
+}, "Removing and reinserting an iframe leaves its old document without a default view");
 </script>
