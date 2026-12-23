@@ -800,6 +800,8 @@ impl Node {
     /// Add a new mutation observer for a given node.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn add_mutation_observer(&self, observer: RegisteredObserver) {
+        // An observer can be constructed in a different window.
+        self.owner_window().set_exists_mut_observer();
         self.ensure_rare_data().mutation_observers.push(observer);
     }
 
@@ -1825,6 +1827,13 @@ impl Node {
 
     pub(crate) fn set_owner_doc(&self, document: &Document) {
         self.owner_doc.set(Some(document));
+        // Registrations follow an adopted node, including observed descendants.
+        if self
+            .registered_mutation_observers()
+            .is_some_and(|observers| !observers.is_empty())
+        {
+            document.window().set_exists_mut_observer();
+        }
     }
 
     pub(crate) fn containing_shadow_root(&self) -> Option<DomRoot<ShadowRoot>> {

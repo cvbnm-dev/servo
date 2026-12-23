@@ -19,12 +19,11 @@ use crate::dom::bindings::codegen::Bindings::MutationObserverBinding::{
     MutationCallback, MutationObserverInit,
 };
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mutationrecord::MutationRecord;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 
@@ -108,7 +107,11 @@ impl MutationObserver {
     ) where
         F: FnOnce() -> Mutation<'a>,
     {
-        if !target.global().as_window().get_exists_mut_observer() {
+        // The target may have been adopted since its JS object was created.
+        if !target
+            .owner_window_unrooted(cx.no_gc())
+            .get_exists_mut_observer()
+        {
             return;
         }
         // Step 1 Let interestedObservers be an empty map.
@@ -251,7 +254,6 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         proto: Option<HandleObject>,
         callback: RootedCallback<MutationCallback>,
     ) -> Fallible<DomRoot<MutationObserver>> {
-        global.set_exists_mut_observer();
         let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
         ScriptThread::mutation_observers().add_mutation_observer(&observer);
         Ok(observer)
