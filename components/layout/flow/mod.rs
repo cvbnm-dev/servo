@@ -1305,6 +1305,7 @@ impl IndependentFormattingContext {
         let ContainingBlockPaddingAndBorder {
             containing_block: containing_block_for_children,
             pbm,
+            inline_sizes,
             block_sizes,
             depends_on_block_constraints,
             tentative_block_size: _,
@@ -1336,24 +1337,20 @@ impl IndependentFormattingContext {
             ),
         );
 
-        let layout = self.layout(
+        let (layout, content_size, _) = self.layout_in_parent_axes(
             layout_context,
             positioning_context,
             &containing_block_for_children,
             containing_block,
             preferred_aspect_ratio,
+            Some(&inline_sizes),
             &lazy_block_size,
         );
-
-        let inline_size = layout
-            .content_inline_size_for_table
-            .unwrap_or(containing_block_for_children.inline_size());
-        let block_size = lazy_block_size.resolve(|| layout.content_block_size);
 
         let ResolvedMargins {
             margin,
             effective_margin_inline_start,
-        } = solve_margins(containing_block, &pbm, inline_size, justify_self);
+        } = solve_margins(containing_block, &pbm, content_size.inline, justify_self);
 
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
@@ -1362,10 +1359,7 @@ impl IndependentFormattingContext {
                     pbm.border.inline_start +
                     effective_margin_inline_start,
             },
-            size: LogicalVec2 {
-                block: block_size,
-                inline: inline_size,
-            },
+            size: content_size,
         };
 
         let block_margins_collapsed_with_children = CollapsedBlockMargins::from_margin(&margin);
@@ -1563,7 +1557,7 @@ impl IndependentFormattingContext {
             // compute the block size, and finally place among floats.
             let inline_size = inline_size_with_no_available_space;
             let lazy_block_size = get_lazy_block_size(inline_size);
-            layout = self.layout(
+            (layout, content_size, _) = self.layout_in_parent_axes(
                 layout_context,
                 positioning_context,
                 &ContainingBlock {
@@ -1579,13 +1573,9 @@ impl IndependentFormattingContext {
                 },
                 containing_block,
                 preferred_aspect_ratio,
+                Some(&content_box_sizes.inline),
                 &lazy_block_size,
             );
-
-            content_size = LogicalVec2 {
-                block: lazy_block_size.resolve(|| layout.content_block_size),
-                inline: layout.content_inline_size_for_table.unwrap_or(inline_size),
-            };
 
             let mut placement = PlacementAmongFloats::new(
                 &sequential_layout_state.floats,
@@ -1644,7 +1634,7 @@ impl IndependentFormattingContext {
                 // placement.
                 let positioning_context_length = positioning_context.len();
                 let lazy_block_size = get_lazy_block_size(proposed_inline_size);
-                layout = self.layout(
+                (layout, content_size, _) = self.layout_in_parent_axes(
                     layout_context,
                     positioning_context,
                     &ContainingBlock {
@@ -1663,23 +1653,17 @@ impl IndependentFormattingContext {
                     },
                     containing_block,
                     preferred_aspect_ratio,
+                    Some(&content_box_sizes.inline),
                     &lazy_block_size,
                 );
 
-                let inline_size = if let Some(inline_size) = layout.content_inline_size_for_table {
-                    // This is a table that ended up being smaller than predicted because of
-                    // collapsed columns. Note we don't backtrack to consider areas that we
-                    // previously thought weren't big enough.
-                    // TODO: Should `minimum_size_of_block.inline` be zero for tables?
-                    debug_assert!(inline_size < proposed_inline_size);
-                    inline_size
-                } else {
-                    proposed_inline_size
-                };
-                content_size = LogicalVec2 {
-                    block: lazy_block_size.resolve(|| layout.content_block_size),
-                    inline: inline_size,
-                };
+                // A table with collapsed columns may be narrower than predicted.
+                // We don't backtrack to try areas that previously looked too small.
+                if is_table && layout.content_inline_size_for_table.is_some() &&
+                    style.writing_mode.is_horizontal() == containing_block_writing_mode.is_horizontal()
+                {
+                    debug_assert!(content_size.inline < proposed_inline_size);
+                }
 
                 // Now we know the block size of this attempted layout of a box with block
                 // size of auto. Try to fit it into our precalculated placement among the
@@ -1775,6 +1759,7 @@ impl IndependentFormattingContext {
 struct ContainingBlockPaddingAndBorder<'a> {
     containing_block: ContainingBlock<'a>,
     pbm: PaddingBorderMargin,
+    inline_sizes: Sizes,
     block_sizes: Sizes,
     depends_on_block_constraints: bool,
     tentative_block_size: SizeConstraint,
@@ -1827,6 +1812,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         return ContainingBlockPaddingAndBorder {
             containing_block: containing_block_for_children,
             pbm: PaddingBorderMargin::zero(),
+            inline_sizes: Sizes::default(),
             block_sizes: Sizes::default(),
             depends_on_block_constraints: false,
             tentative_block_size: SizeConstraint::default(),
@@ -1937,10 +1923,10 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         },
         style,
     };
-    // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
     ContainingBlockPaddingAndBorder {
         containing_block: containing_block_for_children,
         pbm,
+        inline_sizes: content_box_sizes.inline,
         block_sizes: content_box_sizes.block,
         depends_on_block_constraints,
         tentative_block_size,
@@ -2519,8 +2505,6 @@ impl IndependentFormattingContext {
             style,
         };
 
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
-
         let lazy_block_size = LazySize::new(
             &content_box_sizes_and_pbm.content_box_sizes.block,
             LogicalAxis::Block,
@@ -2531,26 +2515,22 @@ impl IndependentFormattingContext {
             compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
         );
 
-        let IndependentFormattingContextLayoutResult {
-            content_inline_size_for_table,
-            content_block_size,
-            fragments,
-            baselines,
-            specific_layout_info,
-            ..
-        } = self.layout(
+        let (layout, logical_content_size, _) = self.layout_in_parent_axes(
             layout_context,
             child_positioning_context,
             &containing_block_for_children,
             containing_block,
             preferred_aspect_ratio,
+            Some(&content_box_sizes_and_pbm.content_box_sizes.inline),
             &lazy_block_size,
         );
 
-        let logical_content_size = LogicalVec2 {
-            inline: content_inline_size_for_table.unwrap_or(inline_size),
-            block: lazy_block_size.resolve(|| content_block_size),
-        };
+        let IndependentFormattingContextLayoutResult {
+            fragments,
+            baselines,
+            specific_layout_info,
+            ..
+        } = layout;
         let logical_rect = LogicalRect {
             start_corner: LogicalVec2::zero(),
             size: logical_content_size,

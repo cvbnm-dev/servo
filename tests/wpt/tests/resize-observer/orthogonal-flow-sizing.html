@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Orthogonal flow sizing in horizontal containing blocks</title>
+<link rel="help" href="https://drafts.csswg.org/css-writing-modes-4/#orthogonal-flows">
+<link rel="help" href="https://drafts.csswg.org/css-writing-modes-4/#orthogonal-auto">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function box(parent, css) {
+  const element = parent.appendChild(document.createElement("div"));
+  element.style.cssText = css;
+  return element;
+}
+
+const fixed = "width: 200px; height: 160px;";
+for (const [description, css, width, height, offset, next, afterFloat] of [
+  ["automatic inline and block sizes", "", 120, 60, 0, 60],
+  ["automatic inline size", "width: 200px", 200, 60, 0, 60],
+  ["automatic block size", "height: 160px", 120, 160, 0, 160],
+  ["flow-root", "display: flow-root", 120, 60, 0, 60],
+  ["relative positioning", fixed + "position: relative", 200, 160, 0, 160],
+  ["absolute positioning", fixed + "position: absolute; left: 8px; top: 10px", 200, 160, 8, 0],
+  ["float", fixed + "float: left", 200, 160, 0, 0],
+  ["preceding float", fixed, 200, 160, 24, 160, true],
+  ["inline-block", fixed + "display: inline-block; vertical-align: top", 200, 160, 0, 160],
+]) {
+  test(t => {
+    const container = box(document.body,
+      "position: relative; width: 320px; height: 220px; line-height: 0");
+    t.add_cleanup(() => container.remove());
+    if (afterFloat) {
+      box(container, "float: left; width: 24px; height: 34px");
+    }
+    const parent = box(container, "writing-mode: vertical-rl;" + css);
+    const child = box(parent, "width: 120px; height: 60px");
+    const sibling = box(container, "height: 1px");
+    const outer = container.getBoundingClientRect();
+    const rect = parent.getBoundingClientRect();
+    const inner = child.getBoundingClientRect();
+    assert_equals(getComputedStyle(parent).writingMode, "vertical-rl");
+    assert_equals(rect.width, width, "physical width");
+    assert_equals(rect.height, height, "physical height");
+    assert_equals(rect.left - outer.left, offset, "left offset in parent flow");
+    assert_equals(inner.right, rect.right, "vertical child starts at right edge");
+    assert_equals(inner.top, rect.top, "vertical child starts at top edge");
+    assert_equals(sibling.getBoundingClientRect().top - outer.top, next,
+      "position of following horizontal sibling");
+  }, "Orthogonal block with " + description);
+}
+
+for (const [description, outerMode, innerMode, css, width, height, empty] of [
+  ["reversed axes", "vertical-lr", "horizontal-tb", "", 120, 60],
+  ["minimum sizes", "horizontal-tb", "vertical-rl", "min-width: 160px; min-height: 84px", 160, 84],
+  ["maximum sizes", "horizontal-tb", "vertical-rl", "max-width: 84px; max-height: 54px", 84, 54],
+  ["empty content", "horizontal-tb", "vertical-rl", "", 0, 0, true],
+]) {
+  test(t => {
+    const host = box(document.body,
+      "display: flow-root; width: 240px; height: 100px; line-height: 0; writing-mode: " + outerMode);
+    t.add_cleanup(() => host.remove());
+    const target = box(host, "writing-mode: " + innerMode + ";" + css);
+    if (!empty) {
+      box(target, "width: 120px; height: 60px");
+    }
+    assert_equals(getComputedStyle(host).writingMode, outerMode);
+    assert_equals(getComputedStyle(target).writingMode, innerMode);
+    for (const h of [100, 200, 100]) {
+      host.style.height = h + "px";
+      const rect = target.getBoundingClientRect();
+      assert_equals(rect.width, width, "width at host height " + h);
+      assert_equals(rect.height, height, "height at host height " + h);
+    }
+  }, "Automatic orthogonal sizing with " + description);
+}
+
+test(t => {
+  const host = box(document.body, "display: flow-root; width: 240px; height: 100px; line-height: 0");
+  t.add_cleanup(() => host.remove());
+  const target = box(host, "writing-mode: vertical-rl; width: 80px");
+  for (let i = 0; i < 2; i++) {
+    box(target, "display: inline-block; width: 10px; height: 70px");
+  }
+  // The minimum inline size is one item, the maximum both items on one line.
+  for (const [available, expected] of [[100, 100], [200, 140], [100, 100]]) {
+    host.style.height = available + "px";
+    const rect = target.getBoundingClientRect();
+    assert_equals(rect.width, 80);
+    assert_equals(rect.height, expected, "inline size with " + available + "px available");
+  }
+}, "An auto inline size follows changes in the containing block's available height");
+</script>

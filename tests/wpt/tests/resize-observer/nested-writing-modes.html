@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Nested writing modes size descendants in the axes of their containing block</title>
+<link rel="help" href="https://drafts.csswg.org/css-writing-modes-4/#orthogonal-flows">
+<link rel="help" href="https://drafts.csswg.org/resize-observer/#calculate-box-size">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function box(parent, css) {
+  const element = parent.appendChild(document.createElement("div"));
+  element.style.cssText = css;
+  return element;
+}
+
+function fixture(t) {
+  const outer = box(document.body, "width: 320px; height: 220px; writing-mode: horizontal-tb");
+  t.add_cleanup(() => outer.remove());
+  return outer;
+}
+
+function checkRect(child, parent, x, y, width, height) {
+  const rect = child.getBoundingClientRect();
+  const origin = parent.getBoundingClientRect();
+  assert_equals(rect.width, width, "physical width");
+  assert_equals(rect.height, height, "physical height");
+  assert_equals(rect.left - origin.left, x, "left offset");
+  assert_equals(rect.top - origin.top, y, "top offset");
+}
+
+for (const [mode, direction, x, y] of [
+  ["vertical-rl", "ltr", 180, 0],
+  ["vertical-rl", "rtl", 180, 80],
+  ["vertical-lr", "ltr", 0, 0],
+  ["vertical-lr", "rtl", 0, 80],
+]) {
+  async_test(t => {
+    const parent = box(fixture(t),
+      "width: 240px; height: 160px; writing-mode: " + mode + "; direction: " + direction);
+    const child = box(parent, "inline-size: 50%; block-size: 25%");
+    assert_equals(getComputedStyle(child).writingMode, mode);
+    checkRect(child, parent, x, y, 60, 80);
+    const observer = new ResizeObserver(t.step_func_done(entries => {
+      const entry = entries[0];
+      assert_equals(entry.target, child);
+      assert_equals(entry.contentRect.width, 60);
+      assert_equals(entry.contentRect.height, 80);
+      assert_equals(entry.contentBoxSize[0].inlineSize, 80);
+      assert_equals(entry.contentBoxSize[0].blockSize, 60);
+    }));
+    t.add_cleanup(() => observer.disconnect());
+    observer.observe(child);
+  }, "Logical percentages in a nested " + mode + " container with direction " + direction);
+}
+
+test(t => {
+  const vertical = box(fixture(t), "width: 240px; height: 160px; writing-mode: vertical-rl");
+  const horizontal = box(vertical,
+    "width: 50%; height: 50%; writing-mode: horizontal-tb; direction: rtl");
+  const child = box(horizontal, "inline-size: 50%; block-size: 25%");
+  checkRect(horizontal, vertical, 120, 0, 120, 80);
+  checkRect(child, horizontal, 60, 0, 60, 20);
+}, "Switching back to horizontal inside a vertical block transposes both percentage bases");
+
+test(t => {
+  const parent = box(fixture(t), "width: 240px; height: 160px; writing-mode: vertical-lr");
+  const child = box(parent, "width: 50%; height: 50%; writing-mode: vertical-rl");
+  const grandchild = box(child, "width: 50%; height: 25%");
+  checkRect(child, parent, 0, 0, 120, 80);
+  checkRect(grandchild, child, 60, 0, 60, 20);
+}, "Opposite vertical block directions preserve the axes of percentage sizes");
+
+test(t => {
+  const parent = box(fixture(t),
+    "width: 252px; height: 144px; writing-mode: vertical-rl; box-sizing: border-box;" +
+    "padding: 8px 20px 12px 28px; border: 2px solid");
+  const child = box(parent, "width: 50%; height: 25%");
+  checkRect(child, parent, 130, 10, 100, 30);
+}, "A vertical border box resolves percentages against its physical content box");
+
+test(t => {
+  const parent = box(fixture(t), "width: 240px; height: 160px");
+  const child = box(parent, "inline-size: 50%; block-size: 25%");
+  checkRect(child, parent, 0, 0, 120, 40);
+  parent.style.writingMode = "vertical-rl";
+  checkRect(child, parent, 180, 0, 60, 80);
+  parent.style.writingMode = "horizontal-tb";
+  checkRect(child, parent, 0, 0, 120, 40);
+}, "A live writing mode change rebuilds the containing block in both directions");
+</script>

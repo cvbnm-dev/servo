@@ -6,6 +6,7 @@ use app_units::Au;
 use atomic_refcell::AtomicRefCell;
 use layout_api::LayoutNode;
 use malloc_size_of_derive::MallocSizeOf;
+use num_traits::Zero;
 use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
 use servo_arc::Arc;
 use style::context::SharedStyleContext;
@@ -23,13 +24,13 @@ use crate::flexbox::FlexContainer;
 use crate::flow::inline::InlineFormattingContext;
 use crate::flow::{BlockFormattingContext, ContentAlignment};
 use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
-use crate::geom::LogicalVec2;
+use crate::geom::{LogicalVec2, PhysicalSize};
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
 use crate::replaced::ReplacedContents;
 use crate::sizing::{
-    self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
-    SizeConstraint,
+    self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
+    SizeConstraint, Sizes,
 };
 use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
 use crate::table::Table;
@@ -527,7 +528,107 @@ impl IndependentFormattingContext {
         }
     }
 
-    pub(crate) fn layout_and_is_cached(
+    /// Flow and positioned layout resolve the outer box in its parent's axes.
+    /// Lay out the contents (and cache them) in their own axes, then return the
+    /// extent along the parent's block axis for placement among siblings.
+    /// <https://drafts.csswg.org/css-writing-modes-4/#orthogonal-flows>
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn layout_in_parent_axes(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        outer: &ContainingBlock,
+        containing_block: &ContainingBlock,
+        preferred_aspect_ratio: Option<AspectRatio>,
+        inline_sizes: Option<&Sizes>,
+        lazy_block_size: &LazySize,
+    ) -> (IndependentFormattingContextLayoutResult, LogicalVec2<Au>, bool) {
+        let style = outer.style;
+        if style.writing_mode.is_horizontal() == containing_block.style.writing_mode.is_horizontal()
+        {
+            let (layout, cached) = self.layout_and_is_cached(
+                layout_context,
+                positioning_context,
+                outer,
+                containing_block,
+                preferred_aspect_ratio,
+                lazy_block_size,
+            );
+            let size = LogicalVec2 {
+                // Tables can become narrower than predicted due to collapsed columns.
+                inline: layout.content_inline_size_for_table.unwrap_or(outer.inline_size()),
+                block: lazy_block_size.resolve(|| layout.content_block_size),
+            };
+            return (layout, size, cached);
+        }
+
+        // An auto block size in normal flow is content-based in the child's
+        // axes. Stretching it to the parent inline size would fill the row
+        // even for an empty vertical block in a horizontal parent.
+        let (block_constraint, child_block_size) = match inline_sizes {
+            Some(sizes) if sizes.preferred.is_initial() &&
+                self.is_block_container() &&
+                preferred_aspect_ratio.is_none() =>
+            {
+                (
+                    sizes.resolve_extrinsic(Size::FitContent, Au::zero(), None),
+                    LazySize::new(
+                        sizes,
+                        LogicalAxis::Block,
+                        Size::FitContent,
+                        Au::zero,
+                        None,
+                        false, /* is_table */
+                        None, /* ratio_dependent_block_size */
+                    ),
+                )
+            },
+            _ => (
+                SizeConstraint::Definite(outer.inline_size()),
+                LazySize::from(outer.inline_size()),
+            ),
+        };
+        let inline_size = outer.block_size().unwrap_or_else(|| {
+            // An indefinite parent block size cannot be the inline constraint
+            // of the child. Fit its intrinsic inline sizes to the available
+            // space, falling back to the initial containing block.
+            lazy_block_size.resolve(|| {
+                let available = containing_block.block_size().unwrap_or_else(|| {
+                    let viewport = layout_context
+                        .style_context
+                        .stylist
+                        .device()
+                        .au_viewport_size();
+                    let size = PhysicalSize::from_untyped(viewport);
+                    LogicalVec2::from_physical_size(&size, style.writing_mode).inline
+                });
+                let space = ConstraintSpace::new(block_constraint, style, preferred_aspect_ratio);
+                self.inline_content_sizes(layout_context, &space)
+                    .sizes
+                    .shrink_to_fit(available)
+            })
+        });
+
+        let children = ContainingBlock {
+            size: ContainingBlockSize::new(inline_size, block_constraint),
+            style,
+        };
+        let (layout, cached) = self.layout_and_is_cached(
+            layout_context,
+            positioning_context,
+            &children,
+            containing_block,
+            preferred_aspect_ratio,
+            &child_block_size,
+        );
+        let size = LogicalVec2 {
+            inline: child_block_size.resolve(|| layout.content_block_size),
+            block: layout.content_inline_size_for_table.unwrap_or(inline_size),
+        };
+        (layout, size, cached)
+    }
+
+    fn layout_and_is_cached(
         &self,
         layout_context: &LayoutContext,
         positioning_context: &mut PositioningContext,

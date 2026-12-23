@@ -561,8 +561,7 @@ slot {
   background: rgba(176, 214, 255, 1.0);
 }
 
-/* Ensure the entire document uses the same writing mode, until we support orthogonal flows. */
-:not(:root, html:root > body:first-of-type),
+/* Keep generated boxes in their originating element's writing mode for now. */
 ::before,
 ::after,
 ::backdrop,

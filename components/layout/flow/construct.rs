@@ -602,12 +602,24 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
         box_slot: BoxSlot<'dom>,
     ) {
         let propagated_data = self.propagated_data;
-        let kind = BlockLevelCreator::new_for_inflow_block_level_element(
-            info,
-            display_inside,
-            contents,
-            propagated_data,
-        );
+        // A change of block flow direction establishes an independent formatting
+        // context. Margins and floats must not cross this boundary.
+        // <https://drafts.csswg.org/css-writing-modes-4/#orthogonal-flows>
+        let kind = if self.info.style.get_inherited_box().writing_mode !=
+            info.style.get_inherited_box().writing_mode
+        {
+            BlockLevelCreator::Independent {
+                display_inside,
+                contents,
+            }
+        } else {
+            BlockLevelCreator::new_for_inflow_block_level_element(
+                info,
+                display_inside,
+                contents,
+                propagated_data,
+            )
+        };
         let job = BlockLevelJob {
             info: info.clone(),
             box_slot,
