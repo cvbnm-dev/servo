@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IntersectionObserver clips each axis of the containing block independently</title>
+<link rel="help" href="https://w3c.github.io/IntersectionObserver/#compute-the-intersection">
+<link rel="help" href="https://drafts.csswg.org/css-overflow/#overflow-properties">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [overflow, width, height] of [
+  ["hidden", 20, 20],
+  ["clip visible", 20, 40],
+  ["visible clip", 40, 20],
+  ["visible", 40, 40],
+]) {
+  promise_test(async t => {
+    const root = document.createElement("div");
+    root.style.cssText = "position: relative; width: 150px; height: 150px";
+    document.body.append(root);
+    t.add_cleanup(() => root.remove());
+
+    const container = root.appendChild(document.createElement("div"));
+    container.style.cssText = "position: relative; width: 100px; height: 100px";
+    container.style.overflow = overflow;
+    const target = container.appendChild(document.createElement("div"));
+    target.style.cssText = "position: absolute; top: 80px; left: 80px; width: 40px; height: 40px";
+
+    const entry = await new Promise(resolve => {
+      const observer = new IntersectionObserver(entries => resolve(entries[0]), {root});
+      t.add_cleanup(() => observer.disconnect());
+      observer.observe(target);
+    });
+    assert_equals(entry.target, target);
+    assert_true(entry.isIntersecting);
+    assert_equals(entry.boundingClientRect.width, 40);
+    assert_equals(entry.boundingClientRect.height, 40);
+    assert_equals(entry.intersectionRect.width, width, "horizontal intersection");
+    assert_equals(entry.intersectionRect.height, height, "vertical intersection");
+    assert_equals(entry.intersectionRatio, width * height / (40 * 40));
+  }, "Containing block with overflow: " + overflow);
+}
+</script>

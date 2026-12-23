@@ -60,7 +60,9 @@ use style::properties::{
     parse_style_attribute,
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
-use style::selector_parser::{RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
+use style::selector_parser::{
+    PseudoElement, RestyleDamage, SelectorImpl, SelectorParser, Snapshot,
+};
 use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
@@ -1074,6 +1076,19 @@ impl Element {
             .borrow()
             .as_ref()
             .map(|data| data.element_data.borrow().styles.primary().clone())
+    }
+
+    /// Read an eager pseudo-element's own style after the caller has flushed style.
+    pub(crate) fn eager_pseudo_style_without_reflow(
+        &self,
+        pseudo: &PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        if !pseudo.is_eager() {
+            return None;
+        }
+        let data = self.style_data.borrow();
+        let styles = &data.as_ref()?.element_data.borrow().styles;
+        styles.pseudos.get(pseudo).cloned()
     }
 
     pub(crate) fn is_styled(&self) -> bool {

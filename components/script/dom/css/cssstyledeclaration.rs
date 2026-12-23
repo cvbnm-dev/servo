@@ -9,13 +9,16 @@ use std::sync::LazyLock;
 use dom_struct::dom_struct;
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
+use layout_api::QueryMsg;
+use rustc_hash::FxHashSet;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_arc::Arc;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
+use style::custom_properties::{ComputedCustomProperties, Name};
 use style::properties::{
-    Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
-    SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
+    Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
+    ShorthandId, SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
 };
 use style::selector_parser::PseudoElement;
 use style::shared_lock::Locked;
@@ -309,6 +312,26 @@ impl CSSStyleDeclaration {
         }
     }
 
+    /// Read a fresh snapshot for the live declaration returned by getComputedStyle().
+    fn computed_custom_properties(&self) -> ComputedCustomProperties {
+        let CSSStyleOwner::Element(element) = &self.owner else {
+            return ComputedCustomProperties::default();
+        };
+        element
+            .upcast::<Node>()
+            .owner_window()
+            .layout_reflow_deprecated(QueryMsg::StyleQuery);
+        // As with style_without_reflow, this only covers styles stored on the
+        // element. Lazy pseudos and unstyled subtrees need a layout query.
+        let style = match &self.pseudo {
+            Some(pseudo) => element.eager_pseudo_style_without_reflow(pseudo),
+            None => element.style_without_reflow(),
+        };
+        style
+            .map(|style| style.custom_properties().clone())
+            .unwrap_or_default()
+    }
+
     fn get_computed_style(&self, no_gc: &NoGC, property: PropertyId) -> DOMString {
         match self.owner {
             CSSStyleOwner::CSSRule(..) => {
@@ -479,6 +502,18 @@ pub(crate) static ENABLED_LONGHAND_PROPERTIES: LazyLock<Vec<LonghandId>> = LazyL
     enabled_longhands
 });
 
+/// <https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle>
+fn custom_property_names(properties: &ComputedCustomProperties) -> impl Iterator<Item = &Name> {
+    // Stylo stores inherited properties in a chain of maps, nearest first.
+    // Even an invalid override shadows a valid value further up the chain.
+    let mut seen = FxHashSet::default();
+    properties
+        .inherited
+        .iter()
+        .chain(properties.non_inherited.iter())
+        .filter_map(move |(name, value)| (seen.insert(name) && value.is_some()).then_some(name))
+}
+
 enum PotentiallyParsedPropertyId {
     Parsed(PropertyId),
     NotParsed(DOMString),
@@ -492,9 +527,9 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         }
 
         if self.readonly {
-            // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            return ENABLED_LONGHAND_PROPERTIES.len() as u32;
+            let properties = self.computed_custom_properties();
+            return (ENABLED_LONGHAND_PROPERTIES.len() + custom_property_names(&properties).count())
+                as u32;
         }
         self.owner.with_block(|pdb| pdb.declarations().len() as u32)
     }
@@ -613,10 +648,14 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             return None;
         }
         if self.readonly {
-            // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            let longhand = ENABLED_LONGHAND_PROPERTIES.get(index as usize)?;
-            return Some(DOMString::from(longhand.name()));
+            let index = index as usize;
+            if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index) {
+                return Some(DOMString::from(longhand.name()));
+            }
+            let properties = self.computed_custom_properties();
+            let name = custom_property_names(&properties)
+                .nth(index - ENABLED_LONGHAND_PROPERTIES.len())?;
+            return Some(DOMString::from(PropertyDeclarationId::Custom(name).name()));
         }
         self.owner.with_block(|pdb| {
             let declaration = pdb.declarations().get(index as usize)?;

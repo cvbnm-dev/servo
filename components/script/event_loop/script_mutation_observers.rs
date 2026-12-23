@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 
+use indexmap::IndexSet;
 use js::context::JSContext;
 use script_bindings::callback::ExceptionHandling;
 use script_bindings::cell::DomRefCell;
@@ -22,18 +23,28 @@ pub(crate) struct ScriptMutationObservers {
     /// Microtask Queue for adding support for mutation observer microtasks
     mutation_observer_microtask_queued: Cell<bool>,
 
-    /// The unit of related similar-origin browsing contexts' list of MutationObserver objects
-    mutation_observers: DomRefCell<Vec<Dom<MutationObserver>>>,
+    /// <https://dom.spec.whatwg.org/#mutation-observer-counter>
+    mutation_observer_counter: Cell<u64>,
+
+    /// <https://dom.spec.whatwg.org/#pending-mutation-observers>
+    #[custom_trace]
+    mutation_observers: DomRefCell<IndexSet<Dom<MutationObserver>>>,
 
     /// <https://dom.spec.whatwg.org/#signal-slot-list>
     signal_slots: DomRefCell<Vec<Dom<HTMLSlotElement>>>,
 }
 
 impl ScriptMutationObservers {
+    pub(crate) fn next_creation_index(&self) -> u64 {
+        let index = self.mutation_observer_counter.get();
+        self.mutation_observer_counter.set(index + 1);
+        index
+    }
+
     pub(crate) fn add_mutation_observer(&self, observer: &MutationObserver) {
         self.mutation_observers
             .borrow_mut()
-            .push(Dom::from_ref(observer));
+            .insert(Dom::from_ref(observer));
     }
 
     /// <https://dom.spec.whatwg.org/#notify-mutation-observers>
@@ -41,15 +52,16 @@ impl ScriptMutationObservers {
         // Step 1. Set the surrounding agent’s mutation observer microtask queued to false.
         self.mutation_observer_microtask_queued.set(false);
 
-        // Step 2. Let notifySet be a clone of the surrounding agent’s pending mutation observers.
-        // Step 3. Empty the surrounding agent’s pending mutation observers.
-        let notify_list = self.take_mutation_observers();
+        // Steps 2–3. Snapshot the pending set in creation order. Mutations
+        // made by callbacks enter a new pending set.
+        let mut notify_list = self.take_mutation_observers();
+        notify_list.sort_unstable_by_key(|observer| observer.creation_index());
 
         // Step 4. Let signalSet be a clone of the surrounding agent’s signal slots.
         // Step 5. Empty the surrounding agent’s signal slots.
         let signal_set: Vec<DomRoot<HTMLSlotElement>> = self.take_signal_slots();
 
-        // Step 6. For each mo of notifySet:
+        // Step 6. For each mo of notifyList:
         for mo in notify_list.iter() {
             let record_queue = mo.record_queue();
 
@@ -63,8 +75,9 @@ impl ScriptMutationObservers {
             // Step 6.2 Empty mo’s record queue.
             record_queue.borrow_mut().clear();
 
-            // TODO Step 6.3 For each node of mo’s node list, remove all transient registered observers
-            // whose observer is mo from node’s registered observer list.
+            // Step 6.3 Remove transient registrations before invoking script,
+            // even when takeRecords() already emptied the queue.
+            mo.remove_transient_observers(None);
 
             // Step 6.4 If records is not empty, then invoke mo’s callback with « records,
             // mo » and "report", and with callback this value mo.
@@ -75,7 +88,7 @@ impl ScriptMutationObservers {
             }
         }
 
-        // Step 6. For each slot of signalSet, fire an event named slotchange,
+        // Step 7. For each slot of signalSet, fire an event named slotchange,
         // with its bubbles attribute set to true, at slot.
         for slot in signal_set {
             slot.upcast::<EventTarget>()

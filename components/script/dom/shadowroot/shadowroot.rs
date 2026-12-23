@@ -214,6 +214,7 @@ impl ShadowRoot {
         owner_node: &Element,
         sheet: Arc<Stylesheet>,
     ) {
+        let document = self.owner_document_unrooted(no_gc);
         let stylesheets = &mut self.author_styles.borrow_mut().stylesheets;
 
         // FIXME(stevennovaryo): This is almost identical with the one in Document::add_stylesheet.
@@ -236,7 +237,7 @@ impl ShadowRoot {
             StylesheetSetRef::Author(stylesheets),
             sheet,
             insertion_point,
-            self.document.style_shared_author_lock(),
+            document.style_shared_author_lock(),
         );
     }
 
@@ -244,6 +245,7 @@ impl ShadowRoot {
     pub(crate) fn append_constructed_stylesheet(&self, cssom_stylesheet: &CSSStyleSheet) {
         debug_assert!(cssom_stylesheet.is_constructed());
 
+        let document = self.owner_document();
         let stylesheets = &mut self.author_styles.borrow_mut().stylesheets;
         let sheet = cssom_stylesheet.style_stylesheet().clone();
 
@@ -252,7 +254,7 @@ impl ShadowRoot {
             StylesheetSetRef::Author(stylesheets),
             sheet,
             None,
-            self.document.style_shared_author_lock(),
+            document.style_shared_author_lock(),
         );
     }
 
@@ -267,14 +269,15 @@ impl ShadowRoot {
     }
 
     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
-        self.document.invalidate_shadow_roots_stylesheets();
+        let document = self.owner_document_unrooted(no_gc);
+        document.invalidate_shadow_roots_stylesheets();
         self.author_styles.borrow_mut().stylesheets.force_dirty();
         // Mark the host element dirty so a reflow will be performed.
         self.Host().upcast::<Node>().dirty(no_gc, NodeDamage::Style);
 
         // Also mark the host element with `RestyleHint::restyle_subtree` so a reflow
         // can traverse into the shadow tree.
-        let mut restyle = self.document.ensure_pending_restyle(&self.Host());
+        let mut restyle = document.ensure_pending_restyle(&self.Host());
         restyle.hint.insert(RestyleHint::restyle_subtree());
     }
 

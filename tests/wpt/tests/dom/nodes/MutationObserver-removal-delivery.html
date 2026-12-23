@@ -1,0 +1,160 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MutationObserver delivery after subtree removal and reentrant mutations</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-remove">
+<link rel="help" href="https://dom.spec.whatwg.org/#move">
+<link rel="help" href="https://dom.spec.whatwg.org/#dom-mutationobserver-observe">
+<link rel="help" href="https://dom.spec.whatwg.org/#notify-mutation-observers">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function observe(t, callback = () => {}) {
+  const observer = new MutationObserver(callback);
+  t.add_cleanup(() => observer.disconnect());
+  return observer;
+}
+
+promise_test(async t => {
+  const root = document.createElement("div");
+  const item = root.appendChild(document.createElement("span"));
+  const batches = [];
+  const observer = observe(t, records => {
+    batches.push(records);
+    if (batches.length === 1) item.title = "during delivery";
+  });
+  observer.observe(root, {childList: true, attributes: true, subtree: true});
+  item.remove();
+  item.title = "before delivery";
+  await Promise.resolve();
+  assert_equals(batches.length, 1);
+  assert_array_equals(batches[0].map(r => r.type), ["childList", "attributes"]);
+  assert_array_equals(Array.from(batches[0][0].removedNodes), [item]);
+  assert_equals(batches[0][1].target, item);
+  assert_equals(batches[0][1].attributeName, "title");
+  assert_array_equals(observer.takeRecords(), []);
+}, "A detached subtree is observed until just before the removal callback");
+
+promise_test(async t => {
+  const root = document.createElement("div");
+  const branch = root.appendChild(document.createElement("span"));
+  const leaf = branch.appendChild(document.createTextNode("old"));
+  let calls = 0;
+  const observer = observe(t, () => ++calls);
+  observer.observe(root, {characterDataOldValue: true, subtree: true});
+  branch.remove();
+  leaf.remove();
+  leaf.data = "first";
+  const records = observer.takeRecords();
+  assert_equals(records.length, 1);
+  assert_equals(records[0].target, leaf);
+  assert_equals(records[0].oldValue, "old");
+  await Promise.resolve();
+  leaf.data = "second";
+  assert_array_equals(observer.takeRecords(), []);
+  assert_equals(calls, 0);
+}, "Nested removals preserve character data options and takeRecords does not prevent cleanup");
+
+promise_test(async t => {
+  const root = document.createElement("div");
+  const item = root.appendChild(document.createElement("span"));
+  let calls = 0;
+  const observer = observe(t, () => ++calls);
+  observer.observe(root, {attributes: true, subtree: true});
+  item.remove();
+  await Promise.resolve();
+  item.title = "late";
+  assert_array_equals(observer.takeRecords(), []);
+  assert_equals(calls, 0);
+}, "Temporary observation expires without a childList subscription or an empty callback");
+
+test(t => {
+  const root = document.createElement("div");
+  const child = root.appendChild(document.createElement("span"));
+  const observer = observe(t);
+  observer.observe(root, {attributeFilter: ["title"], subtree: true});
+  observer.observe(child, {attributeFilter: ["id"]});
+  child.remove();
+  child.title = "first";
+  child.id = "direct";
+  assert_array_equals(observer.takeRecords().map(r => r.attributeName), ["title", "id"]);
+  observer.observe(root, {attributes: true, subtree: true});
+  child.title = "second";
+  child.id = "still-direct";
+  assert_array_equals(observer.takeRecords().map(r => r.attributeName), ["id"]);
+}, "Replacing a source registration removes its copies and preserves a direct registration");
+
+test(t => {
+  const outer = document.createElement("div");
+  const inner = outer.appendChild(document.createElement("div"));
+  const child = inner.appendChild(document.createElement("span"));
+  const observer = observe(t);
+  observer.observe(outer, {attributeFilter: ["title"], subtree: true});
+  observer.observe(inner, {attributeFilter: ["id"], subtree: true});
+  child.remove();
+  observer.observe(inner, {childList: true});
+  child.title = "outer";
+  child.id = "inner";
+  assert_array_equals(observer.takeRecords().map(r => r.attributeName), ["title"]);
+  observer.disconnect();
+  child.title = "after disconnect";
+  assert_array_equals(observer.takeRecords(), []);
+}, "Re-observing one ancestor preserves another source until disconnect");
+
+test(t => {
+  const root = document.createElement("div");
+  const source = root.appendChild(document.createElement("div"));
+  const destination = root.appendChild(document.createElement("div"));
+  const child = source.appendChild(document.createElement("span"));
+  const observer = observe(t);
+  observer.observe(source, {childList: true, attributes: true, subtree: true});
+  destination.moveBefore(child, null);
+  child.title = "moved";
+  const records = observer.takeRecords();
+  assert_array_equals(records.map(r => r.type), ["childList", "attributes"]);
+  assert_equals(records[0].target, source);
+  assert_equals(records[1].target, child);
+}, "A state-preserving move retains temporary observation from the old parent");
+
+for (const createFirst of [true, false]) {
+  promise_test(async t => {
+    const target = document.createElement("div");
+    const sentinel = document.createElement("div");
+    const seen = [];
+    const first = observe(t, records => {
+      seen.push(records.map(r => r.attributeName).join(","));
+      if (seen.length === 1) target.lang = "en";
+    });
+    first.observe(target, {attributes: true});
+    function registerSecond() {
+      observe(t, () => {
+        seen.push("pending:" + first.takeRecords().map(r => r.attributeName).join(","));
+      }).observe(sentinel, {attributes: true});
+    }
+    if (createFirst) registerSecond();
+    target.id = "one";
+    target.title = "two";
+    if (!createFirst) registerSecond();
+    sentinel.id = "ready";
+    await Promise.resolve();
+    assert_array_equals(seen, ["id,title", "pending:lang"]);
+  }, "Each observer runs once per pending set when the second observer is constructed " +
+     (createFirst ? "before" : "after") + " the first mutations");
+}
+
+promise_test(async t => {
+  const target = document.createElement("div");
+  const seen = [];
+  const observer = observe(t, records => {
+    seen.push(records.map(r => r.attributeName).join(","));
+    if (seen.length === 1) target.lang = "en";
+  });
+  observer.observe(target, {attributes: true});
+  target.title = "one";
+  target.id = "two";
+  await Promise.resolve();
+  assert_array_equals(seen, ["title,id"]);
+  await Promise.resolve();
+  assert_array_equals(seen, ["title,id", "lang"]);
+}, "A reentrant mutation gets a fresh notification after the current microtask");
+</script>

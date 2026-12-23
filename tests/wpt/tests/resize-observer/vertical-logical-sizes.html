@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ResizeObserver box sizes follow the target's writing mode</title>
+<link rel="help" href="https://drafts.csswg.org/resize-observer/#calculate-box-size">
+<link rel="help" href="https://drafts.csswg.org/resize-observer/#create-and-populate-a-resizeobserverentry">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const mode of ["horizontal-tb", "vertical-rl", "vertical-lr"]) {
+  // Register the targets together, outside the ResizeObserver delivery loop.
+  async_test(t => {
+    const parent = document.createElement("div");
+    parent.style.writingMode = mode;
+    document.body.append(parent);
+    t.add_cleanup(() => parent.remove());
+    const target = parent.appendChild(document.createElement("div"));
+    target.style.cssText =
+      "width: 120px; height: 60px; box-sizing: content-box; padding: 4px; border: 2px solid";
+    assert_equals(getComputedStyle(target).writingMode, mode, "computed writing mode");
+
+    const observer = new ResizeObserver(t.step_func_done(entries => {
+      const entry = entries[0];
+      const horizontal = mode === "horizontal-tb";
+      assert_equals(entry.target, target);
+      assert_equals(entry.contentRect.width, 120, "physical width");
+      assert_equals(entry.contentRect.height, 60, "physical height");
+      const content = entry.contentBoxSize[0];
+      const border = entry.borderBoxSize[0];
+      assert_equals(content.inlineSize, horizontal ? 120 : 60, "content inline size");
+      assert_equals(content.blockSize, horizontal ? 60 : 120, "content block size");
+      assert_equals(border.inlineSize, horizontal ? 132 : 72, "border inline size");
+      assert_equals(border.blockSize, horizontal ? 72 : 132, "border block size");
+    }));
+    t.add_cleanup(() => observer.disconnect());
+    observer.observe(target);
+  }, "Physical rectangle and logical box sizes with inherited writing-mode: " + mode);
+}
+</script>
