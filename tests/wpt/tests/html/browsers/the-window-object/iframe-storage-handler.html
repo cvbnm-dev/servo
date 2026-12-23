@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Replacing an iframe's storage handler before compilation</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const target of ["window", "body"]) {
+  for (const action of ["read", "replace", "clear"]) {
+    test(t => {
+      const frame = document.createElement("iframe");
+      t.add_cleanup(() => frame.remove());
+      document.body.append(frame);
+      const child = frame.contentWindow;
+      const body = child.document.body;
+      const owner = target === "window" ? child : body;
+      let errors = 0;
+      child.addEventListener("error", event => {
+        event.preventDefault();
+        errors++;
+      });
+      const calls = [];
+      child.addEventListener("storage", () => calls.push("listener"));
+      body.setAttribute("onstorage", "invalid source");
+      assert_equals(errors, 0);
+
+      const handler = action === "replace" ? () => calls.push("handler") : null;
+      if (action === "read") {
+        assert_equals(owner.onstorage, null);
+      } else {
+        owner.onstorage = handler;
+      }
+
+      assert_equals(errors, action === "read" ? 1 : 0);
+      assert_equals(child.onstorage, handler);
+      assert_equals(body.onstorage, handler);
+      const event = new child.StorageEvent("storage");
+      child.dispatchEvent(event);
+      frame.remove();
+      child.dispatchEvent(event);
+      assert_equals(child.onstorage, null);
+      assert_array_equals(calls, handler ? ["listener", "handler"] : ["listener"]);
+      assert_equals(errors, action === "read" ? 1 : 0);
+    }, target + ".onstorage " + action + " before iframe removal");
+  }
+}
+</script>
