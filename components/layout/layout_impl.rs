@@ -50,7 +50,7 @@ use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThr
 use servo_arc::Arc as ServoArc;
 use servo_base::Epoch;
 use servo_base::id::{PipelineId, WebViewId};
-use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
@@ -446,6 +446,20 @@ impl Layout for LayoutThread {
             };
 
             process_box_area_request(self, stacking_context_tree, node, area, inclusion)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_text_range_rects(
+        &self,
+        ranges: &FxHashMap<OpaqueNode, RangeAny<Utf32CodeUnits>>,
+    ) -> FxHashMap<OpaqueNode, CSSPixelRectVec> {
+        with_layout_state(|| {
+            self.stacking_context_tree
+                .borrow()
+                .as_ref()
+                .map(|tree| tree.text_range_rects(ranges))
+                .unwrap_or_default()
         })
     }
 

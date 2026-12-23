@@ -13,9 +13,12 @@ use euclid::Rect;
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSTracer;
 use js::rust::HandleObject;
+use layout_api::{BoxAreaType, QueryMsg};
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::dom::{MutDom, UnrootedDom};
 use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
+use servo_base::text::{AssumeUnder4GB, RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 
@@ -376,45 +379,107 @@ impl Range {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
     fn client_rects(&self, cx: &mut JSContext) -> Vec<Rect<Au, CSSPixel>> {
-        // FIXME: For text nodes that are only partially selected, this should return the client
-        // rect of the selected part, not the whole text node.
         let start = self.start_container();
         let end = self.end_container();
-        // > The getClientRects() method, when invoked, must return an empty DOMRectList
-        // > object if the range is not in the document.
         if !start.is_connected() || !end.is_connected() {
             return vec![];
         }
 
-        // Per the spec, only Text nodes contribute rects when the range is collapsed
-        // (including when the boundary points are identical).
-        if self.collapsed() {
-            if start.is::<CharacterData>() {
-                return start.border_boxes(cx);
-            } else {
-                return vec![];
-            }
-        }
-
-        let document = start.owner_doc();
-        let nodes: Vec<DomRoot<Node>> = {
-            let unrooted_end = end.as_unrooted(cx.no_gc());
-            start
-                .following_nodes_unrooted(
-                    cx.no_gc(),
-                    document.upcast::<Node>(),
-                    ShadowIncluding::No,
-                )
-                .take_while(|node| *node != *end)
-                .chain(iter::once(unrooted_end))
-                .map(|node| node.as_rooted())
-                .collect()
+        // No ancestor of either endpoint contributes an element box. Index those
+        // paths once, stopping the second walk at their first common ancestor.
+        let mut excluded_boxes = FxHashSet::default();
+        let ancestor = if start == end {
+            excluded_boxes.insert(start.to_opaque());
+            start.clone()
+        } else {
+            excluded_boxes.extend(
+                start
+                    .inclusive_ancestors(ShadowIncluding::No)
+                    .map(|node| node.to_opaque()),
+            );
+            end.inclusive_ancestors(ShadowIncluding::No)
+                .find(|node| !excluded_boxes.insert(node.to_opaque()))
+                .expect("Range endpoints must share a root")
         };
 
-        nodes
-            .iter()
-            .flat_map(move |node| node.border_boxes(cx))
-            .collect()
+        // Limit the walk to the selected interval, including both Text endpoints. Other
+        // boundary points lie between children, so the child at the end offset is excluded.
+        let at_boundary = |node: &Node, offset: u32| {
+            node.children().nth(offset as usize).or_else(|| {
+                node.following_nodes(&ancestor, ShadowIncluding::No)
+                    .next_skipping_children()
+            })
+        };
+        let first = if start.is::<Text>() {
+            Some(start.clone())
+        } else {
+            at_boundary(&start, self.start_offset())
+        };
+        let Some(first) = first else {
+            return vec![];
+        };
+        let after = at_boundary(&end, self.end_offset());
+        let following = first.following_nodes(&ancestor, ShadowIncluding::No);
+        let mut ranges = FxHashMap::default();
+        let mut nodes = Vec::new();
+        for node in iter::once(first).chain(following) {
+            if after.as_ref() == Some(&node) {
+                break;
+            }
+            if let Some(text) = node.downcast::<Text>() {
+                let data = text.upcast::<CharacterData>().data();
+                // UTF-16 offsets within a surrogate pair must include the whole character.
+                let from = (node == start)
+                    .then(|| Utf16CodeUnits(self.start_offset()).to_utf32_code_units_in(&data));
+                let to = (node == end).then(|| {
+                    let offset = Utf16CodeUnits(self.end_offset());
+                    let mut scalar = offset.to_utf32_code_units_in(&data);
+                    if scalar.to_utf16_code_units_in(AssumeUnder4GB, &data) < offset {
+                        scalar += Utf32CodeUnits(1);
+                    }
+                    scalar
+                });
+                ranges.insert(node.to_opaque(), RangeAny::new(from, to));
+            } else if !node.is::<Element>() || excluded_boxes.contains(&node.to_opaque()) {
+                continue;
+            }
+            nodes.push(node);
+        }
+        if nodes.is_empty() {
+            return vec![];
+        }
+
+        // Query all text fragments together, then interleave them with the element boxes
+        // in content order, independent of stacking and visual bidi order.
+        let window = start.owner_window();
+        window.layout_reflow(cx, QueryMsg::BoxAreas);
+        let layout = window.layout();
+        let mut text_rects = if ranges.is_empty() {
+            FxHashMap::default()
+        } else {
+            layout.query_text_range_rects(&ranges)
+        };
+        let mut rects = Vec::new();
+        for node in nodes {
+            if node.is::<Text>() {
+                if let Some(text) = text_rects.remove(&node.to_opaque()) {
+                    rects.extend(text);
+                }
+            } else if node
+                .GetParentNode()
+                .is_some_and(|parent| excluded_boxes.contains(&parent.to_opaque()))
+            {
+                // Only the outermost fully selected boxes contribute. Descend through
+                // display:contents elements, which do not generate a box of their own.
+                let boxes =
+                    layout.query_box_areas(node.to_trusted_node_address(), BoxAreaType::Border);
+                if boxes.is_empty() {
+                    excluded_boxes.insert(node.to_opaque());
+                }
+                rects.extend(boxes);
+            }
+        }
+        rects
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>
@@ -1420,8 +1485,12 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
         let bounding_rect = list
-            .into_iter()
-            .fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+            .iter()
+            .copied()
+            .filter(|rect| !rect.is_empty())
+            .reduce(|acc, rect| acc.union(&rect))
+            .or_else(|| list.first().copied())
+            .unwrap_or_else(Rect::zero);
 
         DOMRect::new(
             cx,
