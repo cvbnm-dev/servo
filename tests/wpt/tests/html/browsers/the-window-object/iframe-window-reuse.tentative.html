@@ -1,0 +1,88 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Window reuse across initial iframe loads</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object">
+<link rel="help" href="https://github.com/whatwg/html/issues/3267">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const content = "<p id=loaded>Loaded</p>";
+
+function watchWindow(t, frame, reuse) {
+  const proxy = frame.contentWindow;
+  const original = frame.contentDocument;
+  const constructor = proxy.Array;
+  let calls = 0;
+  proxy.savedProperty = "initial";
+  proxy.addEventListener("probe", () => ++calls);
+  proxy.dispatchEvent(new Event("probe"));
+  assert_equals(calls, 1);
+  frame.onload = t.step_func_done(() => {
+    assert_true(!!frame.contentDocument.getElementById("loaded"));
+    assert_not_equals(frame.contentDocument, original);
+    assert_equals(frame.contentWindow, proxy);
+    assert_equals(proxy.Array === constructor, reuse, "inner window");
+    assert_equals(proxy.savedProperty, reuse ? "initial" : undefined);
+    proxy.addEventListener("probe", () => ++calls);
+    proxy.dispatchEvent(new Event("probe"));
+    assert_equals(calls, reuse ? 3 : 2, "callbacks on the current window");
+  });
+}
+
+function makeFrame(t) {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  return frame;
+}
+
+async_test(t => {
+  const frame = makeFrame(t);
+  frame.srcdoc = content;
+  document.body.append(frame);
+  watchWindow(t, frame, true);
+}, "An initial srcdoc navigation reuses the initial blank window");
+
+for (const src of [null, "about:blank"]) {
+  async_test(t => {
+    const frame = makeFrame(t);
+    if (src !== null) frame.src = src;
+    document.body.append(frame);
+    watchWindow(t, frame, false);
+    frame.srcdoc = content;
+  }, "A later srcdoc replaces the loaded blank window, src = " + src);
+}
+
+async_test(t => {
+  const frame = makeFrame(t);
+  frame.onload = t.step_func(() => {
+    watchWindow(t, frame, false);
+    frame.srcdoc = content;
+  });
+  document.body.append(frame);
+}, "A srcdoc navigation from the initial blank load handler gets a new window");
+
+async_test(t => {
+  const frame = makeFrame(t);
+  document.body.append(frame);
+  frame.remove();
+  frame.srcdoc = content;
+  document.body.append(frame);
+  watchWindow(t, frame, true);
+}, "A previous blank load does not carry over to a reinserted iframe");
+
+async_test(t => {
+  const frame = makeFrame(t);
+  document.body.append(frame);
+  const proxy = frame.contentWindow;
+  const original = frame.contentDocument;
+  const constructor = proxy.Array;
+  proxy.onhashchange = t.step_func_done(() => {
+    assert_equals(frame.contentWindow, proxy);
+    assert_equals(frame.contentDocument, original);
+    assert_equals(proxy.Array, constructor);
+    assert_equals(proxy.location.hash, "#same");
+  });
+  proxy.location.hash = "same";
+}, "A fragment change preserves the loaded blank window and its document");
+</script>

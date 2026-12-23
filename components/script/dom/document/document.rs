@@ -783,6 +783,9 @@ pub(crate) struct Document {
 
     /// <https://html.spec.whatwg.org/multipage/#iframe-load-in-progress>
     iframe_load_in_progress: Cell<bool>,
+    /// The initial blank can still be replaced in history after the iframe
+    /// has fired load, but a later navigation needs a fresh inner window.
+    iframe_load_started: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#mute-iframe-load>
     mute_iframe_load: Cell<bool>,
 
@@ -4539,6 +4542,7 @@ impl Document {
             css_styling_flag: Default::default(),
             accessibility_data: Default::default(),
             iframe_load_in_progress: Default::default(),
+            iframe_load_started: Cell::new(false),
             mute_iframe_load: Default::default(),
             timers: OneshotTimers::new(window.upcast()),
             pipeline_id,
@@ -5548,6 +5552,12 @@ impl Document {
         self.is_initial_about_blank.get()
     }
 
+    /// Keep the initial blank's history behavior separate from window reuse.
+    /// <https://github.com/whatwg/html/issues/3267>
+    pub(crate) fn can_reuse_initial_window(&self) -> bool {
+        self.is_initial_about_blank() && !self.iframe_load_started.get()
+    }
+
     /// <https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots>
     pub(crate) fn allow_declarative_shadow_roots(&self) -> bool {
         self.allow_declarative_shadow_roots.get()
@@ -5747,6 +5757,10 @@ impl Document {
     }
 
     pub(crate) fn set_iframe_load_in_progress(&self, value: bool) {
+        // A load listener can start another navigation before dispatch returns.
+        if value {
+            self.iframe_load_started.set(true);
+        }
         self.iframe_load_in_progress.set(value)
     }
 
@@ -7557,10 +7571,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://w3c.github.io/selection-api/#dom-document-getselection>
     fn GetSelection(&self, cx: &mut JSContext) -> Option<DomRoot<Selection>> {
-        self.browsing_context()?;
-        // Replacing the initial about:blank document can reuse the window.
-        // The original document no longer owns a selection in that context.
-        if self.window_detached() {
+        let context = self.browsing_context()?;
+        // A replaced document can retain a live proxy even when a fresh
+        // inner window was created. Keep its selection for history traversal,
+        // but expose it only while this document owns the active pipeline.
+        if self.window_detached() || context.currently_active() != Some(self.pipeline_id()) {
             return None;
         }
         Some(self.selection.or_init(|| Selection::new(cx, self)))
