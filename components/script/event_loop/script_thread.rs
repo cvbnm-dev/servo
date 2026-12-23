@@ -126,6 +126,7 @@ use webgpu_traits::{WebGPUDevice, WebGPUMsg};
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
+use crate::dom::bindings::codegen::Bindings::PerformanceNavigationTimingBinding::NavigationTimingType;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::conversions::{
     ConversionResult, FromJSValConvertible, StringificationBehavior,
@@ -3739,6 +3740,16 @@ impl ScriptThread {
         //   navigation start time set to navigationParams's response's timing
         //   info's start time.
         document.set_navigation_start(incomplete.navigation_start);
+
+        // Classify the load before the parser publishes the navigation entry. A
+        // navigation to the same URL can be a fresh navigation or a reload.
+        document.set_navigation_type(if incomplete.load_data.reload_navigation {
+            NavigationTimingType::Reload
+        } else if incomplete.load_data.history_navigation {
+            NavigationTimingType::Back_forward
+        } else {
+            NavigationTimingType::Navigate
+        });
 
         let referrer_policy = metadata
             .headers

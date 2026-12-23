@@ -9,6 +9,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::codegen::Bindings::PerformanceNavigationBinding::{
     PerformanceNavigationConstants, PerformanceNavigationMethods,
 };
+use crate::dom::bindings::codegen::Bindings::PerformanceNavigationTimingBinding::NavigationTimingType;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
@@ -34,7 +35,12 @@ impl PerformanceNavigation {
 impl PerformanceNavigationMethods<crate::DomTypeHolder> for PerformanceNavigation {
     /// <https://w3c.github.io/navigation-timing/#dom-performancenavigation-type>
     fn Type(&self) -> u16 {
-        PerformanceNavigationConstants::TYPE_NAVIGATE
+        match self.global().as_window().Document().navigation_type() {
+            NavigationTimingType::Navigate => PerformanceNavigationConstants::TYPE_NAVIGATE,
+            NavigationTimingType::Reload => PerformanceNavigationConstants::TYPE_RELOAD,
+            NavigationTimingType::Back_forward => PerformanceNavigationConstants::TYPE_BACK_FORWARD,
+            NavigationTimingType::Prerender => PerformanceNavigationConstants::TYPE_RESERVED,
+        }
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancenavigation-redirectcount>

@@ -36,7 +36,7 @@ impl PerformanceNavigationTiming {
                 TimingSourceRef::Document(document),
             ),
             document: Dom::from_ref(document),
-            nav_type: NavigationTimingType::Navigate,
+            nav_type: document.navigation_type(),
         }
     }
 

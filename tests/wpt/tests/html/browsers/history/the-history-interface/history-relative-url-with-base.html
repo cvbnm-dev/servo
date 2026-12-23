@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>History state updates resolve URLs against the document base URL</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const method of ["pushState", "replaceState"]) {
+  test(t => {
+    const initial = location.href;
+    const base = document.createElement("base");
+    base.href = "/reader/";
+    t.add_cleanup(() => {
+      base.remove();
+      history.replaceState(null, "", initial);
+    });
+    document.head.appendChild(base);
+    assert_equals(document.baseURI, location.origin + "/reader/");
+
+    history[method](1, "", "next#section");
+    assert_equals(location.href, location.origin + "/reader/next#section");
+    history[method](2, "", "");
+    assert_equals(location.href, location.origin + "/reader/next#section");
+    assert_equals(history.state, 2);
+  }, method + " resolves a relative URL but leaves the URL alone for an empty string");
+}
+</script>
