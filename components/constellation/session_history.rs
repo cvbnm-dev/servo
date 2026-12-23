@@ -17,12 +17,10 @@ use crate::browsingcontext::NewBrowsingContextInfo;
 /// <https://html.spec.whatwg.org/multipage/#joint-session-history>
 #[derive(Debug)]
 pub struct JointSessionHistory {
-    /// Diffs used to traverse to past entries. Oldest entries are at the back,
-    /// the most recent entries are at the front.
+    /// Diffs used to traverse to past entries, with the nearest change at the end.
     pub past: Vec<SessionHistoryDiff>,
 
-    /// Diffs used to traverse to future entries. Oldest entries are at the back,
-    /// the most recent entries are at the front.
+    /// Diffs used to traverse to future entries, with the nearest change at the end.
     pub future: Vec<SessionHistoryDiff>,
 }
 
@@ -56,34 +54,40 @@ impl JointSessionHistory {
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
-        if let Some(SessionHistoryDiff::Pipeline {
-            new_history_state_id,
-            new_url,
-            ..
-        }) = self.past.iter_mut().find(|diff| match diff {
+        // Each traversal stack ends at the current entry. A fragment navigation
+        // also owns an edge, even though it carries only URLs.
+        let same_pipeline = |diff: &&mut SessionHistoryDiff| match diff {
             SessionHistoryDiff::Pipeline {
-                pipeline_reloader: NeedsToReload::No(id),
+                pipeline_reloader, ..
+            }
+            | SessionHistoryDiff::Hash {
+                pipeline_reloader, ..
+            } => pipeline_reloader.alive_pipeline_id() == Some(pipeline_id),
+            SessionHistoryDiff::BrowsingContext { .. } => false,
+        };
+        match self.past.iter_mut().rfind(same_pipeline) {
+            Some(SessionHistoryDiff::Pipeline {
+                new_history_state_id,
+                new_url,
                 ..
-            } => pipeline_id == *id,
-            _ => false,
-        }) {
-            *new_history_state_id = history_state_id;
-            *new_url = url.clone();
+            }) => {
+                *new_history_state_id = history_state_id;
+                *new_url = url.clone();
+            },
+            Some(SessionHistoryDiff::Hash { new_url, .. }) => *new_url = url.clone(),
+            _ => {},
         }
-
-        if let Some(SessionHistoryDiff::Pipeline {
-            old_history_state_id,
-            old_url,
-            ..
-        }) = self.future.iter_mut().find(|diff| match diff {
-            SessionHistoryDiff::Pipeline {
-                pipeline_reloader: NeedsToReload::No(id),
+        match self.future.iter_mut().rfind(same_pipeline) {
+            Some(SessionHistoryDiff::Pipeline {
+                old_history_state_id,
+                old_url,
                 ..
-            } => pipeline_id == *id,
-            _ => false,
-        }) {
-            *old_history_state_id = Some(history_state_id);
-            *old_url = url;
+            }) => {
+                *old_history_state_id = Some(history_state_id);
+                *old_url = url;
+            },
+            Some(SessionHistoryDiff::Hash { old_url, .. }) => *old_url = url,
+            _ => {},
         }
     }
 

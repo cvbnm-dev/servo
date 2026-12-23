@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Replacing a fragment entry updates its URL in both traversal directions</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-replacestate">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  if (document.readyState !== "complete") await new Promise(r => window.addEventListener("load", r, { once: true }));
+  await new Promise(r => t.step_timeout(r, 0));
+  const initial = location.href;
+  t.add_cleanup(() => history.replaceState(null, "", initial));
+
+  async function change(action, expected) {
+    const event = await new Promise(resolve => {
+      window.addEventListener("hashchange", resolve, {once: true});
+      action();
+    });
+    assert_equals(new URL(event.newURL).hash, expected, "hashchange target");
+    assert_equals(location.hash, expected, "active URL fragment");
+  }
+
+  history.pushState(null, "", "#a");
+  await change(() => { location.hash = "b"; }, "#b");
+  await change(() => { location.hash = "c"; }, "#c");
+  history.pushState(null, "", "#d");
+  await change(() => history.go(-2), "#b");
+  history.replaceState(null, "", "#replacement");
+
+  await change(() => history.back(), "#a");
+  await change(() => history.forward(), "#replacement");
+  await change(() => history.forward(), "#c");
+  await change(() => history.back(), "#replacement");
+}, "Returning across fragment navigations restores the replacement URL");
+</script>
