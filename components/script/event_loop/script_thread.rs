@@ -4784,13 +4784,13 @@ fn window_for_replacement(
     let browsing_context = obtain_a_browsing_context(script_window_proxies, id, origin);
 
     // Step 5. Let window be null.
-    // Step 6. If browsingContext's active document's is initial about:blank is true,
-    //   and browsingContext's active document's origin is same origin-domain with
-    //   navigationParams's origin, then set window to browsingContext's active window.
+    // A same-origin-domain navigation can reuse the initial blank's inner
+    // window. For compatibility with browsers, exclude an iframe which
+    // has already dispatched load for that blank document.
     browsing_context
         .and_then(|window_proxy| window_proxy.document())
         .filter(|document| {
-            document.is_initial_about_blank() && document.origin().same_origin_domain(origin)
+            document.can_reuse_initial_window() && document.origin().same_origin_domain(origin)
         })
         .map(|document| DomRoot::from_ref(document.window()))
 }

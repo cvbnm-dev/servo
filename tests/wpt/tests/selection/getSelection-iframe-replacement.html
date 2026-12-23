@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selection ownership across iframe document replacement</title>
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-document-getselection">
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-window-getselection">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function loaded(frame) {
+  return new Promise(resolve => frame.onload = resolve);
+}
+
+for (const timing of ["initial srcdoc", "after blank load", "second srcdoc"]) {
+  for (const initialized of [false, true]) {
+    promise_test(async t => {
+      const frame = document.createElement("iframe");
+      t.add_cleanup(() => frame.remove());
+      const html = "<body><script>window.duringParse = document.getSelection();<\/script>";
+      if (timing === "initial srcdoc") frame.srcdoc = html;
+      if (timing === "second srcdoc") frame.srcdoc = "<p>First</p>";
+      document.body.append(frame);
+      if (timing === "second srcdoc") await loaded(frame);
+      const proxy = frame.contentWindow;
+      const old = frame.contentDocument;
+      if (initialized) {
+        assert_not_equals(old.getSelection(), null);
+        assert_equals(old.getSelection(), proxy.getSelection());
+      }
+      const ready = loaded(frame);
+      if (timing !== "initial srcdoc") frame.srcdoc = html;
+      await ready;
+      const current = frame.contentDocument;
+      assert_not_equals(current, old);
+      assert_equals(frame.contentWindow, proxy);
+      assert_equals(old.getSelection(), null, "retired document");
+      const selection = current.getSelection();
+      assert_not_equals(selection, null, "current document");
+      assert_equals(proxy.getSelection(), selection);
+      assert_equals(proxy.duringParse, selection, "selection during parsing");
+      frame.remove();
+      assert_equals(current.getSelection(), null);
+      assert_equals(old.getSelection(), null);
+    }, timing + ", old selection " + (initialized ? "initialized" : "first read after navigation"));
+  }
+}
+</script>
