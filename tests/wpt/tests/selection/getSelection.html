@@ -83,6 +83,42 @@ test(function() {
 }, "getSelection() on XML document with null defaultView must be null");
 
 
+for (const initialize of [false, true]) {
+    test(t => {
+        const frame = document.createElement("iframe");
+        t.add_cleanup(() => frame.remove());
+        document.body.append(frame);
+        const child = frame.contentWindow;
+        const doc = frame.contentDocument;
+        if (initialize) {
+            assert_not_equals(doc.getSelection(), null);
+            assert_equals(child.getSelection(), doc.getSelection());
+        }
+
+        frame.remove();
+        assert_equals(doc.getSelection(), null);
+        assert_equals(child.getSelection(), null);
+    }, "getSelection() returns null after iframe removal " +
+       (initialize ? "with an existing selection" : "on first access"));
+}
+
+async_test(t => {
+    const frame = document.createElement("iframe");
+    t.add_cleanup(() => frame.remove());
+    document.body.append(frame);
+    const child = frame.contentWindow;
+    const original = frame.contentDocument;
+    assert_not_equals(original.getSelection(), null);
+    frame.onload = t.step_func_done(() => {
+        const current = frame.contentDocument;
+        assert_not_equals(current, original);
+        assert_equals(original.getSelection(), null);
+        assert_not_equals(current.getSelection(), null);
+        assert_equals(child.getSelection(), current.getSelection());
+    });
+    frame.srcdoc = "<p>Replacement</p>";
+}, "Replacing the initial document detaches the old selection but keeps the window proxy live");
+
 // Run a bunch of iframe tests, once immediately after the iframe is appended
 // to the document and once onload.  This makes a difference, because browsers
 // differ (at the time of this writing) in whether they load about:blank in
