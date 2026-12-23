@@ -6940,11 +6940,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-defaultview>
     fn GetDefaultView(&self) -> Option<DomRoot<Window>> {
-        if self.has_browsing_context {
-            Some(DomRoot::from_ref(&*self.window))
-        } else {
-            None
-        }
+        self.browsing_context()?;
+        Some(DomRoot::from_ref(&*self.window))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-cookie>
