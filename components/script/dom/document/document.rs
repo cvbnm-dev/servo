@@ -7548,11 +7548,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://w3c.github.io/selection-api/#dom-document-getselection>
     fn GetSelection(&self, cx: &mut JSContext) -> Option<DomRoot<Selection>> {
-        if self.has_browsing_context {
-            Some(self.selection.or_init(|| Selection::new(cx, self)))
-        } else {
-            None
+        self.browsing_context()?;
+        // Replacing the initial about:blank document can reuse the window.
+        // The original document no longer owns a selection in that context.
+        if self.window_detached() {
+            return None;
         }
+        Some(self.selection.or_init(|| Selection::new(cx, self)))
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#font-face-source>
