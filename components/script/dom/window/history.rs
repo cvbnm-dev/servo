@@ -211,14 +211,14 @@ impl History {
         let serialized_data = structuredclone::write(cx, data, None)?;
 
         // Step 5. Let newURL be document's URL.
-        let new_url: ServoUrl = match url {
+        let new_url: ServoUrl = match url.filter(|value| !value.0.is_empty()) {
             // Step 6. If url is not null or the empty string, then:
             Some(urlstring) => {
                 let document_url = document.url();
 
                 // Step 6.1 Set newURL to the result of encoding-parsing a URL given url,
                 // relative to the relevant settings object of history.
-                let Ok(url) = ServoUrl::parse_with_base(Some(&document_url), &urlstring.0) else {
+                let Ok(url) = document.encoding_parse_a_url(&urlstring.0) else {
                     // Step 6.2 If newURL is failure, then throw a "SecurityError" DOMException.
                     return Err(Error::Security(Some("Invalid target URL".into())));
                 };
