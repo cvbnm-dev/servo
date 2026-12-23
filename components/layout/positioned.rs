@@ -786,7 +786,6 @@ impl IndependentFormattingContext {
             size: ContainingBlockSize::new(inline_size, tentative_block_size),
             style: &style,
         };
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
 
         let mut positioning_context = PositioningContext::default();
         let lazy_block_size = LazySize::new(
@@ -800,29 +799,20 @@ impl IndependentFormattingContext {
         );
 
         let containing_block = &containing_block.into();
-        let (layout, is_cached) = self.layout_and_is_cached(
+        let (layout, content_size, is_cached) = self.layout_in_parent_axes(
             layout_context,
             &mut positioning_context,
             &containing_block_for_children,
             containing_block,
             preferred_aspect_ratio,
+            None, /* positioned inline size resolved by the axis solver */
             &lazy_block_size,
         );
         let IndependentFormattingContextLayoutResult {
-            content_inline_size_for_table,
-            content_block_size,
             fragments,
             specific_layout_info,
             ..
         } = layout;
-
-        let content_size = LogicalVec2 {
-            // Tables can become narrower than predicted due to collapsed columns.
-            inline: content_inline_size_for_table.unwrap_or(inline_size),
-
-            // Now we can properly solve the block size.
-            block: lazy_block_size.resolve(|| content_block_size),
-        };
 
         let inline_margins = inline_axis_solver.solve_margins(content_size.inline);
         let block_margins = block_axis_solver.solve_margins(content_size.block);

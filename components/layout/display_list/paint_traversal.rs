@@ -6,18 +6,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use app_units::Au;
+use layout_api::CSSPixelRectVec;
+use rustc_hash::FxHashMap;
 use servo_base::id::ScrollTreeNodeId;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
+use style::dom::OpaqueNode;
 use style::values::computed::TextDecorationLine;
 
 use crate::display_list::{
     ClipId, ContainerTimingRootChain, ContainerTimingRoots, FragmentTextDecoration,
-    StackingContext, StackingContextFragments, resolve_underline_offset,
+    StackingContext, StackingContextFragments, StackingContextTree, resolve_underline_offset,
 };
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, IFrameFragment, ImageFragment,
     PositioningFragment, Tag, TextFragment,
 };
 use crate::geom::{PhysicalPoint, PhysicalRect};
+use crate::query::transform_au_rectangle;
 use crate::style_ext::ComputedValuesExt;
 
 pub(crate) struct PaintTraversal<'a, Handler: PaintTraversalHandler> {
@@ -567,6 +572,130 @@ pub(crate) trait PaintTraversalHandler {
         _state: &TraversalState,
         _fragment: &BoxFragmentWithStyle<'_>,
     ) {
+    }
+}
+
+struct TextRangeFragment {
+    fragment: Arc<TextFragment>,
+    spatial_id: ScrollTreeNodeId,
+    rect: PhysicalRect<Au>,
+}
+
+impl TextRangeFragment {
+    /// Line breaking can split a single run into slices at every word. Reassemble
+    /// touching slices of that run before transforming their shared rectangle.
+    fn joins(&self, next: &Self) -> bool {
+        let mode = self.fragment.writing_mode();
+        if self.spatial_id != next.spatial_id ||
+            self.fragment.font_key != next.fragment.font_key ||
+            mode != next.fragment.writing_mode() ||
+            self.fragment.character_range_in_dom_node.end !=
+                next.fragment.character_range_in_dom_node.start
+        {
+            return false;
+        }
+        let (a, b) = (self.rect, next.rect);
+        if mode.is_vertical() {
+            a.min_x() == b.min_x() &&
+                a.width() == b.width() &&
+                (a.max_y() == b.min_y() || b.max_y() == a.min_y())
+        } else {
+            a.min_y() == b.min_y() &&
+                a.height() == b.height() &&
+                (a.max_x() == b.min_x() || b.max_x() == a.min_x())
+        }
+    }
+}
+
+/// Text fragments share their containing block's spatial node. Collect them during a
+/// single traversal so each fragment uses its own paint origin, scroll and transform.
+struct TextRangeCollector<'a> {
+    ranges: &'a FxHashMap<OpaqueNode, RangeAny<Utf32CodeUnits>>,
+    rects: FxHashMap<OpaqueNode, Vec<TextRangeFragment>>,
+}
+
+impl PaintTraversalHandler for TextRangeCollector<'_> {
+    type StackingContextState = ();
+
+    fn visit_stacking_context(&mut self, _: &StackingContext) {}
+    fn leave_stacking_context(&mut self, _: &TraversalState, _: ()) {}
+    fn visit_box(&mut self, _: &TraversalState, _: &BoxFragmentWithStyle<'_>) {}
+
+    fn visit_text(
+        &mut self,
+        state: &TraversalState,
+        _: PhysicalRect<Au>,
+        fragment: &Arc<TextFragment>,
+    ) {
+        let Some(tag) = fragment.base.tag else {
+            return;
+        };
+        if !tag.pseudo_element_chain.is_empty() {
+            return;
+        }
+        let Some(&range) = self.ranges.get(&tag.node) else {
+            return;
+        };
+        let Some(rect) = fragment.range_rect(range) else {
+            return;
+        };
+        self.rects
+            .entry(tag.node)
+            .or_default()
+            .push(TextRangeFragment {
+                fragment: fragment.clone(),
+                spatial_id: state.spatial_id,
+                rect: rect.translate(state.origin.to_vector()),
+            });
+    }
+}
+
+impl StackingContextTree {
+    pub(crate) fn text_range_rects(
+        &self,
+        ranges: &FxHashMap<OpaqueNode, RangeAny<Utf32CodeUnits>>,
+    ) -> FxHashMap<OpaqueNode, CSSPixelRectVec> {
+        let mut collector = TextRangeCollector {
+            ranges,
+            rects: FxHashMap::default(),
+        };
+        PaintTraversal::traverse(&self.root_stacking_context, &mut collector);
+        collector
+            .rects
+            .into_iter()
+            .map(|(node, mut fragments)| {
+                fragments.sort_by_key(|part| part.fragment.character_range_in_dom_node.start);
+                // A caret at a run boundary may touch two fragments.
+                let range = ranges[&node];
+                if range.start().is_some() && range.start() == range.end() {
+                    fragments.truncate(1);
+                }
+                fragments.dedup_by(|next, current| {
+                    if !current.joins(next) {
+                        return false;
+                    }
+                    current.rect = current.rect.union(&next.rect);
+                    current.fragment = next.fragment.clone();
+                    true
+                });
+                let scroll_tree = &self.paint_info.scroll_tree;
+                let rects = fragments
+                    .into_iter()
+                    .filter_map(|part| {
+                        // Paint origins are relative to the nearest reference frame,
+                        // whereas query transforms expect document coordinates.
+                        let origin = scroll_tree
+                            .reference_frame_offset(part.spatial_id)
+                            .map(Au::from_f32_px)
+                            .cast_unit();
+                        let transform =
+                            scroll_tree.cumulative_node_to_root_transform(part.spatial_id);
+                        transform_au_rectangle(part.rect.translate(origin.to_vector()), transform)
+                    })
+                    .collect();
+                (node, rects)
+            })
+            .collect()
     }
 }
 

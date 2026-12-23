@@ -16,7 +16,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
-use servo_base::text::Utf32CodeUnits;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style::Zero;
 use style::logical_geometry::WritingMode;
@@ -581,6 +581,95 @@ impl TextFragment {
         Some(current_character)
     }
 
+    /// The logical advance from the start of this fragment to a transformed character
+    /// boundary. A boundary inside a shaping cluster includes the entire typographic unit.
+    fn range_advance(&self, offset: Utf32CodeUnits, round_up: bool) -> Au {
+        let mut remaining = offset - self.character_range_in_dom_node.start;
+        let mut advance = Au::zero();
+        for slice in &self.glyphs {
+            let count = slice.character_count();
+            let width = slice.total_advance() +
+                self.justification_adjustment * slice.total_word_separators() as i32;
+            if remaining >= count {
+                remaining -= count;
+                advance += width;
+                continue;
+            }
+
+            // Glyphs are stored in visual order. For RTL text measure from the other
+            // end of the slice and reverse which cluster edge to use.
+            let (limit, round_up) = if slice.is_rtl() {
+                (count - remaining, !round_up)
+            } else {
+                (remaining, round_up)
+            };
+            let mut characters = Utf32CodeUnits(0);
+            let mut width_before = Au::zero();
+            for glyph in slice.glyphs() {
+                let length = glyph.character_count();
+                // Zero length glyphs belong to the preceding cluster.
+                if length.0 != 0 &&
+                    (characters >= limit || (!round_up && characters + length > limit))
+                {
+                    break;
+                }
+                characters += length;
+                width_before += glyph.advance();
+                if glyph.char_is_word_separator() {
+                    width_before += self.justification_adjustment;
+                }
+            }
+            let logical_width = if slice.is_rtl() {
+                width - width_before
+            } else {
+                width_before
+            };
+            return advance + logical_width;
+        }
+        advance
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
+    pub(crate) fn range_rect(&self, range: RangeAny<Utf32CodeUnits>) -> Option<PhysicalRect<Au>> {
+        if self.is_empty_for_text_cursor {
+            return None;
+        }
+        let selected = self.run_data.map_dom_range_to_transformed_range(range);
+        let fragment = &self.character_range_in_dom_node;
+        let start = selected.start.max(fragment.start);
+        let end = selected.end.min(fragment.end);
+        if start > end || (start == end && !selected.is_empty()) {
+            return None;
+        }
+
+        let rect = self.base.rect();
+        if start == fragment.start && end == fragment.end {
+            return Some(rect);
+        }
+        let writing_mode = self.writing_mode();
+        let size = LogicalVec2::from_physical_size(&rect.size, writing_mode);
+        let from = self.range_advance(start, false);
+        let to = if start == end {
+            from
+        } else {
+            self.range_advance(end, true)
+        };
+        Some(
+            LogicalRect {
+                start_corner: LogicalVec2 {
+                    inline: from,
+                    block: Au::zero(),
+                },
+                size: LogicalVec2 {
+                    inline: to - from,
+                    block: size.block,
+                },
+            }
+            .as_physical(writing_mode, size)
+            .translate(rect.origin.to_vector()),
+        )
+    }
+
     fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {
         let rect = self.base.rect();
         let mut hanging_advance = Au::zero();
@@ -604,7 +693,7 @@ impl TextFragment {
         .translate(rect.origin.to_vector())
     }
 
-    fn writing_mode(&self) -> WritingMode {
+    pub(crate) fn writing_mode(&self) -> WritingMode {
         let mut writing_mode = self.style().writing_mode;
         let is_rtl = self
             .glyphs
