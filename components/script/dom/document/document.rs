@@ -116,6 +116,7 @@ use crate::dom::bindings::codegen::Bindings::NavigatorBinding::Navigator_Binding
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::NodeFilter;
 use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
+use crate::dom::bindings::codegen::Bindings::PerformanceNavigationTimingBinding::NavigationTimingType;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
 use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SetHTMLOptions, SetHTMLUnsafeOptions,
@@ -604,6 +605,10 @@ pub(crate) struct Document {
     #[no_trace]
     #[conditional_malloc_size_of]
     navigation_timing: Rc<NavigationTiming>,
+
+    /// The navigation that created this document. Same-document history changes
+    /// do not replace its navigation timing entry.
+    navigation_type: Cell<NavigationTimingType>,
 
     /// A [`ResourceFetchTiming`] that holds timing information for this [`Document`].
     #[no_trace]
@@ -4487,6 +4492,7 @@ impl Document {
             fired_unload: Cell::new(false),
             responsive_images: Default::default(),
             navigation_timing: Default::default(),
+            navigation_type: Cell::new(NavigationTimingType::Navigate),
             resource_fetch_timing: RefCell::new(None),
             completely_loaded: Cell::new(false),
             script_and_layout_blockers: Cell::new(0),
@@ -4805,6 +4811,14 @@ impl Document {
 
     pub(crate) fn resource_fetch_timing(&self) -> Ref<'_, Option<ResourceFetchTiming>> {
         self.resource_fetch_timing.borrow()
+    }
+
+    pub(crate) fn set_navigation_type(&self, navigation_type: NavigationTimingType) {
+        self.navigation_type.set(navigation_type);
+    }
+
+    pub(crate) fn navigation_type(&self) -> NavigationTimingType {
+        self.navigation_type.get()
     }
 
     pub(crate) fn navigation_timing(&self) -> Rc<NavigationTiming> {

@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Navigation types for a same-URL replacement followed by a reload</title>
+<link rel="help" href="https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-type">
+<link rel="help" href="https://w3c.github.io/navigation-timing/#dom-performancenavigation-type">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const method of ["location.reload()", "history.go(0)"]) {
+  promise_test(async t => {
+    const frame = document.createElement("iframe");
+    t.add_cleanup(() => frame.remove());
+
+    function navigate(action) {
+      return new Promise(resolve => {
+        frame.addEventListener("load", resolve, {once: true});
+        action();
+      });
+    }
+
+    function checkType(expected) {
+      const timing = frame.contentWindow.performance;
+      const entries = timing.getEntriesByType("navigation");
+      assert_equals(entries.length, 1, "one entry for this document");
+      assert_equals(entries[0].type, expected, "navigation entry");
+      return entries[0];
+    }
+
+    frame.src = "/common/blank.html";
+    await navigate(() => document.body.appendChild(frame));
+    const child = frame.contentWindow;
+    const url = child.location.href;
+    const first = checkType("navigate");
+    assert_equals(child.performance.navigation.type, 0, "initial navigation");
+
+    await navigate(() => child.location.replace(url));
+    const replacement = checkType("navigate");
+    assert_not_equals(replacement, first, "replacement created a new entry");
+
+    await navigate(() => {
+      if (method === "location.reload()") {
+        child.location.reload();
+      } else {
+        child.history.go(0);
+      }
+    });
+    assert_equals(child.location.href, url, "same address after reload");
+    const reloaded = checkType("reload");
+    assert_equals(child.performance.navigation.type, 1, "legacy reload type");
+    assert_not_equals(reloaded, replacement, "reload created a new entry");
+    assert_equals(replacement.type, "navigate", "retained entry is unchanged");
+
+    child.history.replaceState(null, "", "#section");
+    assert_equals(checkType("reload"), reloaded,
+                  "same-document update preserves the entry");
+  }, method + " reports a reload, while replacing the same URL reports a navigation");
+}
+</script>
