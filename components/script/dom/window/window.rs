@@ -441,7 +441,8 @@ pub(crate) struct Window {
     /// <https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet>
     paint_worklet: MutNullableDom<Worklet>,
 
-    /// Flag to identify whether mutation observers are present(true)/absent(false)
+    /// Set once a node owned by this window has a mutation observer.
+    /// A false value lets the mutation and style paths skip observer work.
     exists_mut_observer: Cell<bool>,
 
     /// Cross-process access to `Paint`.

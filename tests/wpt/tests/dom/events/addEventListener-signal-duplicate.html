@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Only the original registration controls a duplicate event listener</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#add-an-event-listener">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const capture of [false, true]) {
+  test(() => {
+    const target = new EventTarget();
+    const first = new AbortController();
+    const duplicate = new AbortController();
+    let calls = 0;
+    const handler = () => calls++;
+    target.addEventListener("test", handler, { capture, signal: first.signal });
+    target.addEventListener("test", handler, { capture, once: true, signal: duplicate.signal });
+    target.dispatchEvent(new Event("test"));
+    assert_equals(calls, 1);
+    duplicate.abort();
+    target.dispatchEvent(new Event("test"));
+    assert_equals(calls, 2);
+    first.abort();
+    target.dispatchEvent(new Event("test"));
+    assert_equals(calls, 2);
+  }, "Aborting a duplicate does not remove the original listener, capture = " + capture);
+}
+
+test(() => {
+  const target = new EventTarget();
+  const controller = new AbortController();
+  let calls = 0;
+  const handler = { handleEvent() { calls++; } };
+  target.addEventListener("test", handler);
+  target.addEventListener("test", handler, { signal: controller.signal });
+  controller.abort();
+  target.dispatchEvent(new Event("test"));
+  assert_equals(calls, 1);
+}, "A duplicate cannot attach a signal to a listener without one");
+
+test(() => {
+  const target = new EventTarget();
+  const controller = new AbortController();
+  let calls = 0;
+  const handler = () => calls++;
+  target.addEventListener("test", handler);
+  target.addEventListener("test", handler, { capture: true, signal: controller.signal });
+  target.dispatchEvent(new Event("test"));
+  assert_equals(calls, 2);
+  controller.abort();
+  target.dispatchEvent(new Event("test"));
+  assert_equals(calls, 3);
+}, "Capture and non-capture listeners are independent registrations");
+test(() => {
+  const target = new EventTarget();
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  const handler = () => calls++;
+  target.addEventListener("test", handler, { signal: controller.signal });
+  target.dispatchEvent(new Event("test"));
+  assert_equals(calls, 0);
+  target.addEventListener("test", handler);
+  target.dispatchEvent(new Event("test"));
+  assert_equals(calls, 1);
+}, "An already aborted signal does not install a listener");
+</script>

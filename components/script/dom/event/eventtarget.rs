@@ -933,20 +933,13 @@ impl EventTarget {
         listener: Option<RootedCallback<EventListener>>,
         options: &AddEventListenerOptions,
     ) {
-        if let Some(signal) = options.signal.as_ref() {
-            // Step 2. If listener’s signal is not null and is aborted, then return.
-            if signal.aborted() {
-                return;
-            }
-            // Step 6. If listener’s signal is not null, then add the following abort steps to it:
-            signal.add(&AbortAlgorithm::DomEventListener(
-                RemovableDomEventListener {
-                    event_target: Dom::from_ref(self),
-                    ty: ty.clone().traced(),
-                    listener: listener.as_ref().map(|listener| listener.to_traced()),
-                    options: options.parent.clone(),
-                },
-            ));
+        // Step 2. If listener’s signal is not null and is aborted, then return.
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return;
         }
         // Step 3. If listener’s callback is null, then return.
         let listener = match listener {
@@ -985,6 +978,19 @@ impl EventTarget {
                 removed: Cell::new(false),
             })));
             self.notify_listener_added(&ty);
+
+            // Step 6. A duplicate does not own the existing registration.
+            // Its signal must not remove the listener that was already there.
+            if let Some(signal) = options.signal.as_ref() {
+                signal.add(&AbortAlgorithm::DomEventListener(
+                    RemovableDomEventListener {
+                        event_target: Dom::from_ref(self),
+                        ty: ty.into(),
+                        listener: Some(listener.to_traced()),
+                        options: options.parent.clone(),
+                    },
+                ));
+            }
         }
     }
 

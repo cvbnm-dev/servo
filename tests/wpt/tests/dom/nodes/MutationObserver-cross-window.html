@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Mutation observers across same-origin documents</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#dom-mutationobserver-observe">
+<link rel="help" href="https://dom.spec.whatwg.org/#queue-a-mutation-record">
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-adopt">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function childDocument(t) {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  document.body.append(frame);
+  return frame.contentDocument;
+}
+
+test(t => {
+  const doc = childDocument(t);
+  const observer = new MutationObserver(() => {});
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(doc, { childList: true, subtree: true });
+  const node = doc.createElement("i");
+  doc.body.append(node);
+  const records = observer.takeRecords();
+  assert_equals(records.length, 1);
+  assert_equals(records[0].target, doc.body);
+  assert_array_equals(Array.from(records[0].addedNodes), [node]);
+  observer.disconnect();
+  node.remove();
+  assert_equals(observer.takeRecords().length, 0);
+}, "A parent observer sees changes in a child document without a local observer");
+
+test(t => {
+  const source = childDocument(t);
+  const target = document.createElement("div");
+  const observer = new MutationObserver(() => {});
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(target, { attributes: true, subtree: true });
+  const node = source.createElement("span");
+  target.append(node);
+  node.setAttribute("title", "adopted");
+  const records = observer.takeRecords();
+  assert_equals(records.length, 1);
+  assert_equals(records[0].target, node);
+  assert_equals(records[0].attributeName, "title");
+}, "Subtree observation follows a descendant's current document after adoption");
+
+test(t => {
+  const destination = childDocument(t);
+  const container = document.createElement("div");
+  const observed = container.appendChild(document.createElement("div"));
+  const observer = new MutationObserver(() => {});
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(observed, { childList: true, subtree: true });
+  destination.body.append(container);
+  const holder = destination.createElement("span");
+  observed.append(holder);
+  holder.append("text");
+  const records = observer.takeRecords();
+  assert_equals(records.length, 2);
+  assert_array_equals(records.map(record => record.target), [observed, holder]);
+}, "An observer on a descendant stays registered when its subtree moves to another document");
+
+promise_test(async t => {
+  const doc = childDocument(t);
+  const node = doc.body.appendChild(doc.createTextNode("old"));
+  const seen = [];
+  const observer = new MutationObserver(records => seen.push(...records));
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(node, { characterDataOldValue: true });
+  node.data = "current";
+  await Promise.resolve();
+  assert_equals(seen.length, 1);
+  assert_equals(seen[0].target, node);
+  assert_equals(seen[0].oldValue, "old");
+  assert_equals(observer.takeRecords().length, 0);
+}, "A cross-window observer receives character data through the callback");
+</script>
