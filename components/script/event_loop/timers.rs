@@ -451,7 +451,7 @@ impl OneshotTimers {
 
     /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
     pub(crate) fn fire_timer(&self, cx: &mut JSContext, id: TimerEventId) {
-        // Step 9.2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort these steps.
+        // The scheduler event identifies a batch, which may contain several due timers.
         let expected_id = self.expected_event_id.get();
         if expected_id != id {
             debug!(
@@ -493,6 +493,13 @@ impl OneshotTimers {
             // This check prevents such a situation.
             if !self.global_scope.can_continue_running() {
                 return;
+            }
+            // Steps 9.2 and 9.3. An earlier callback can clear a timer after it was
+            // removed from the queue. Check the ID and unique handle at dispatch.
+            if let RootedOneshotTimerOrJsCallback::Js(task, _) = &timer.callback &&
+                !self.js_timers.is_current(task.handle, timer.data.handle)
+            {
+                continue;
             }
             match &timer.callback {
                 // TODO: https://github.com/servo/servo/issues/40060
@@ -715,6 +722,13 @@ pub(crate) struct JsTimers {
 }
 
 impl JsTimers {
+    fn is_current(&self, id: JsTimerHandle, handle: OneshotTimerHandle) -> bool {
+        self.active_timers
+            .borrow()
+            .get(&id)
+            .is_some_and(|entry| entry.oneshot_handle == handle)
+    }
+
     fn clear(&self) {
         self.active_timers.borrow_mut().clear();
     }
@@ -973,8 +987,7 @@ fn invoke_js_timer(
     global: &GlobalScope,
     timers: &JsTimers,
 ) {
-    // step 9.2 can be ignored, because we proactively prevent execution
-    // of this task when its scheduled execution is canceled.
+    // fire_timer checked the active timer and its unique handle before dispatch.
 
     // prep for step ? in nested set_timeout_or_interval calls
     timers.nesting_level.set(data.nesting_level);
@@ -1027,8 +1040,7 @@ fn invoke_js_timer(
     // Step 9.9. If repeat is true, then perform the timer initialization steps again,
     // given global, handler, timeout, arguments, true, and id.
     //
-    // Since we choose proactively prevent execution (see 4.1 above), we must only
-    // reschedule repeating timers when they were not canceled as part of step 4.2.
+    // A callback can cancel its own interval.
     if data.is_interval == IsInterval::Interval &&
         timers.active_timers.borrow().contains_key(&data.handle)
     {

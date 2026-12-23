@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Clearing a timer from an earlier timer callback</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const repeat of [false, true]) {
+  const kind = repeat ? "interval" : "timeout";
+  async_test(t => {
+    const order = [];
+    let second;
+
+    // All three timers are registered in the same task with zero delay.
+    setTimeout(t.step_func(() => {
+      order.push("first");
+      if (repeat) {
+        clearInterval(second);
+      } else {
+        clearTimeout(second);
+      }
+      setTimeout(t.step_func_done(() => {
+        assert_array_equals(order, ["first", "third"]);
+      }), 0);
+    }), 0);
+
+    const canceled = t.step_func(() => {
+      clearInterval(second);
+      assert_unreached("The cleared timer ran");
+    });
+    second = repeat ? setInterval(canceled, 0) : setTimeout(canceled, 0);
+    setTimeout(t.step_func(() => order.push("third")), 0);
+  }, "An earlier callback can clear a pending " + kind);
+}
+
+async_test(t => {
+  let ticks = 0;
+  const id = setInterval(t.step_func(() => {
+    if (++ticks === 2) {
+      clearInterval(id);
+      t.done();
+    }
+  }), 0);
+}, "An active interval still runs on its next tick");
+</script>
