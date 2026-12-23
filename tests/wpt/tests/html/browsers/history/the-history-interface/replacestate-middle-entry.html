@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Replacing a middle history entry updates both traversal directions</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-replacestate">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const direction of [-1, 1]) {
+  const from = direction === -1 ? "an earlier" : "a later";
+  promise_test(async t => {
+    const initial = location.href;
+    t.add_cleanup(() => history.replaceState(null, "", initial));
+
+    async function traverse(delta, expected) {
+      const event = await new Promise(resolve => {
+        window.addEventListener("popstate", resolve, {once: true});
+        history.go(delta);
+      });
+      assert_equals(event.state, expected, "popstate state");
+      assert_equals(history.state, expected, "active history state");
+      assert_equals(location.hash, "#" + expected, "active URL fragment");
+    }
+
+    for (const name of ["a", "b", "c", "d"]) {
+      history.pushState(name, "", "#" + name);
+    }
+    await traverse(-2, "b");
+    const length = history.length;
+    history.replaceState("replacement", "", "#replacement");
+    assert_equals(history.length, length, "replacement preserves length");
+
+    await traverse(direction, direction === -1 ? "a" : "c");
+    await traverse(-direction, "replacement");
+  }, "Returning from " + from + " entry restores the replacement URL and state");
+}
+</script>
