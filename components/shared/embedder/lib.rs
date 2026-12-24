@@ -699,8 +699,20 @@ pub enum GamepadHapticEffectType {
     DualRumble(DualRumbleEffectParams),
 }
 
+/// Pre-request CSP result for this one script, stylesheet or data request.
+/// Every other destination stays `Unavailable`. This is not a grant of
+/// network access or a response-policy decision.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum PolicyDecision {
+    #[default]
+    Unavailable,
+    Denied,
+    Allowed,
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct WebResourceRequest {
+    pub policy: PolicyDecision,
     #[serde(
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"

@@ -26,11 +26,13 @@ impl RequestInterceptor {
         &self,
         request: &mut Request,
         response: &mut Option<Response>,
+        policy: embedder_traits::PolicyDecision,
         timing_info: &ResourceFetchTimingContainer,
     ) {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let is_for_main_frame = matches!(request.destination, Destination::Document);
         let web_resource_request = WebResourceRequest {
+            policy,
             method: request.method.clone(),
             url: request.url(),
             headers: request.headers.clone(),

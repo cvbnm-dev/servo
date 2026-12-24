@@ -1254,6 +1254,7 @@ mod test {
         use crate::responders::ServoErrorChannel;
 
         let web_resource_request = || WebResourceRequest {
+            policy: Default::default(),
             method: Method::GET,
             headers: HeaderMap::default(),
             url: Url::parse("https://example.com")
