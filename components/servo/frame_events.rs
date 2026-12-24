@@ -39,6 +39,9 @@ pub struct Document {
 pub enum Initiator {
     Window(Document),
     Worker(Worker, Document),
+    /// The scheduling document is known and is no longer active. It names
+    /// no document, so nothing can be granted to its successor by mistake.
+    Retired,
     Unknown,
 }
 
@@ -446,9 +449,12 @@ impl Observer {
         }
     }
 
-    pub(crate) fn requested(&mut self, key: Interception) {
+    /// Returns the number the events use for this hop, so an embedder can
+    /// join the load it is about to decide to the `Requested` event that
+    /// names its initiator. That event can arrive after the load.
+    pub(crate) fn requested(&mut self, key: Interception) -> Option<Resource> {
         if self.sequence == LIMIT {
-            return;
+            return None;
         }
         // A redirect can reach this queue before the first hop has been
         // attributed. Keep the chain identity through both waiting and binding.
@@ -486,9 +492,14 @@ impl Observer {
                 resource,
                 replies: Vec::new(),
             });
-            return;
+            return Some(resource);
         }
         self.bind(key, resource);
+        Some(resource)
+    }
+
+    fn inactive(&self, pipeline: PipelineId) -> bool {
+        self.retired.contains(&pipeline) || self.documents.contains_key(&pipeline)
     }
 
     fn bind(&mut self, key: Interception, resource: Resource) {
@@ -505,7 +516,12 @@ impl Observer {
             }),
             RequestOrigin::Unknown => None,
         }
-        .unwrap_or(Initiator::Unknown);
+        .unwrap_or(match owner {
+            RequestOrigin::Window(p) | RequestOrigin::Worker(p, _) if self.inactive(p) => {
+                Initiator::Retired
+            },
+            _ => Initiator::Unknown,
+        });
         let target = key
             .pipeline
             .filter(|_| key.navigation)
@@ -515,7 +531,8 @@ impl Observer {
             initiator,
             target,
         });
-        let invalid = (initiator == Initiator::Unknown && target.is_none())
+        let unowned = matches!(initiator, Initiator::Unknown | Initiator::Retired);
+        let invalid = (unowned && target.is_none())
             || (key.navigation && target.is_none())
             || match prior {
                 None => resource.hop != 0,
@@ -898,6 +915,58 @@ mod tests {
             [
                 Event::Result(_, Outcome::Discarded),
                 Event::Result(_, Outcome::Cancelled)
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_load_is_numbered_like_its_events_and_a_retired_owner_is_named() {
+        let mut o = visit(245);
+        let key = request(&o, RequestOrigin::Window(pipeline(245)));
+        let bound = o.requested(key).unwrap();
+        assert!(matches!(kinds(&mut o).as_slice(),
+            [Event::Requested{resource,initiator:Initiator::Window(_),..}] if *resource == bound));
+        // The owner is not yet known, so the load is numbered before its event.
+        let early = request(&o, RequestOrigin::Window(pipeline(246)));
+        let queued = o.requested(early).unwrap();
+        assert_eq!(kinds(&mut o), [Event::Waiting(queued)]);
+        o.update(FrameChange::Started(context(245), pipeline(246), None));
+        o.update(FrameChange::Activated(context(245), pipeline(246)));
+        assert!(kinds(&mut o).iter().any(|e| matches!(e,
+            Event::Requested{resource,initiator:Initiator::Window(d),..}
+                if *resource == queued && Some(*d) == o.current(pipeline(246)))));
+        // The first document was replaced. Its late request names nobody.
+        o.update(FrameChange::Retired(context(245), pipeline(245)));
+        kinds(&mut o);
+        let late = request(&o, RequestOrigin::Window(pipeline(245)));
+        let refused = o.requested(late).unwrap();
+        assert_eq!(
+            kinds(&mut o),
+            [
+                Event::Requested {
+                    resource: refused,
+                    initiator: Initiator::Retired,
+                    target: None
+                },
+                Event::Result(refused, Outcome::Discarded),
+            ]
+        );
+        let worker = WorkerId(RequestId::default().0);
+        let orphan = request(&o, RequestOrigin::Worker(pipeline(245), worker));
+        let refused = o.requested(orphan).unwrap();
+        assert!(matches!(kinds(&mut o).as_slice(),
+            [Event::Requested{resource,initiator:Initiator::Retired,..}, Event::Result(_, Outcome::Discarded)]
+                if *resource == refused));
+        let nobody = request(&o, RequestOrigin::Unknown);
+        o.requested(nobody);
+        assert!(matches!(
+            kinds(&mut o).as_slice(),
+            [
+                Event::Requested {
+                    initiator: Initiator::Unknown,
+                    ..
+                },
+                Event::Result(_, Outcome::Discarded)
             ]
         ));
     }
