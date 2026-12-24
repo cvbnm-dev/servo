@@ -12,6 +12,7 @@ use encoding_rs::{Encoding, UTF_8};
 use headers::{ContentType, HeaderMapExt};
 use html5ever::{LocalName, Prefix, local_name};
 use http::Method;
+use embedder_traits::navigation_observation::{Step, record};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use mime::{self, Mime};
@@ -767,6 +768,7 @@ impl HTMLFormElement {
         submit_method_flag: SubmittedFrom,
         submitter: FormSubmitterElement,
     ) {
+        record(Step::Form);
         // Step 1. If form cannot navigate, then return.
         if self.upcast::<Element>().cannot_navigate() {
             return;
@@ -804,6 +806,7 @@ impl HTMLFormElement {
             // concluded that there were invalid fields and probably informed the
             // user of this):
             if !submitter.no_validate(self) && self.interactive_validation(cx).is_err() {
+                record(Step::Invalid);
                 self.firing_submission_events.set(false);
                 return;
             }
@@ -838,6 +841,7 @@ impl HTMLFormElement {
             self.firing_submission_events.set(false);
             // Step 5.8
             if event.DefaultPrevented() {
+                record(Step::Prevented);
                 return;
             }
             // Step 5.9
@@ -1112,6 +1116,7 @@ impl HTMLFormElement {
         target: &Window,
         history_handling: NavigationHistoryBehavior,
     ) {
+        record(Step::Planned);
         // 1. Let referrerPolicy be the empty string.
         // 2. If the form element's link types include the noreferrer keyword,
         //    then set referrerPolicy to "no-referrer".
@@ -1168,12 +1173,14 @@ impl HTMLFormElement {
             // Note: we implement the equivalent by incrementing the counter above,
             // and checking it here.
             if planned_navigation != form.root().planned_navigation.get() {
+                record(Step::Superseded);
                 return;
             }
 
             // Note: we also check if the navigation has been cancelled,
             // see https://github.com/whatwg/html/issues/11562
             if ongoing_navigation != window.root().ongoing_navigation() {
+                record(Step::Superseded);
                 return;
             }
 

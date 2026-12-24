@@ -84,6 +84,12 @@ pub enum Event {
         parent: Option<Document>,
     },
     InitialBlank(Document),
+    /// A script asked the embedder to navigate an existing window. Either
+    /// document can be unknown. This cannot establish approval or a load.
+    NavigationIntent {
+        initiator: Option<Document>,
+        target: Option<Document>,
+    },
     Started(Navigation),
     Cancelled(Navigation),
     Activated(Navigation, Document),
@@ -280,6 +286,12 @@ impl Observer {
             return;
         }
         match change {
+            FrameChange::NavigationIntent(creator, target) => {
+                self.emit(Event::NavigationIntent {
+                    initiator: creator.and_then(|id| self.current(id)),
+                    target: self.current(target),
+                });
+            },
             FrameChange::Started(context, pipeline, parent) => {
                 if self.retired.contains(&pipeline) {
                     return;

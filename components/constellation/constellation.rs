@@ -108,6 +108,7 @@ use devtools_traits::{
 };
 #[cfg(feature = "multiprocess")]
 use embedder_traits::resources::ResourceBytes;
+use embedder_traits::navigation_observation::{Step, record};
 use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
@@ -1820,6 +1821,7 @@ where
                 history_handling,
                 target_snapshot_params,
             ) => {
+                record(Step::Received);
                 self.schedule_navigation(
                     webview_id,
                     source_pipeline_id,
@@ -4274,6 +4276,7 @@ where
     ) {
         match self.pending_approval_navigations.entry(source_id) {
             Entry::Occupied(_) => {
+                record(Step::Pending);
                 return warn!(
                     "{}: Tried to schedule a navigation while one is already pending",
                     source_id
@@ -4294,6 +4297,12 @@ where
             // cares about a navigation that follows it.
             self.handle_allow_navigation_response(source_id, true);
         } else {
+            // The sending pipeline belongs to the target window. A different
+            // document can have initiated the action. No new pipeline exists yet.
+            self.observe_frame(
+                webview_id,
+                FrameChange::NavigationIntent(load_data.creator_pipeline_id, source_id),
+            );
             // Allow the embedder to handle the url itself
             self.constellation_to_embedder_proxy.send(
                 ConstellationToEmbedderMsg::AllowNavigationRequest(

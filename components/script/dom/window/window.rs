@@ -24,6 +24,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Sender, unbounded};
 use cssparser::SourceLocation;
 use dom_struct::dom_struct;
+use embedder_traits::navigation_observation::{Step, record};
 use embedder_traits::user_contents::{UserContentManagerId, UserScript};
 use embedder_traits::{
     AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
@@ -1526,6 +1527,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         target: DOMString,
         features: DOMString,
     ) -> Fallible<Option<DomRoot<WindowProxy>>> {
+        record(Step::Open);
         self.window_proxy().open(cx, url, target, features)
     }
 
@@ -1972,6 +1974,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         &self,
         callback: RootedCallback<FrameRequestCallback>,
     ) -> Fallible<u32> {
+        embedder_traits::navigation_observation::Effect::Rendering.record();
         Ok(self
             .Document()
             .request_animation_frame(AnimationFrameCallback::FrameRequestCallback {
@@ -2083,6 +2086,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         element: &Element,
         pseudo: Option<DOMString>,
     ) -> DomRoot<CSSStyleDeclaration> {
+        embedder_traits::navigation_observation::Effect::Rendering.record();
         // Step 2: Let obj be elt.
         // We don't store CSSStyleOwner directly because it stores a `Dom` which must be
         // rooted. This avoids the rooting the value temporarily.
@@ -2367,6 +2371,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         input: RequestOrUSVString,
         init: &RequestInit,
     ) -> RootedPromise {
+        record(Step::Fetch);
         fetch::Fetch(self.upcast(), input, init, realm)
     }
 
@@ -2576,6 +2581,7 @@ impl Window {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
+        embedder_traits::navigation_observation::Effect::Message.record();
         // Step 1-2, 6-8.
         let data = structuredclone::write(cx, message, Some(transfer))?;
 

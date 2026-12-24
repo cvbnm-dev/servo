@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use deny_public_fields::DenyPublicFields;
+use embedder_traits::navigation_observation::{Timer, Work, timer, work};
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
@@ -814,6 +815,12 @@ impl Default for JsTimers {
     }
 }
 
+fn window_job(global: &GlobalScope, kind: Work) {
+    if let Some(window) = global.downcast::<Window>() {
+        work(window.is_top_level(), kind);
+    }
+}
+
 impl JsTimers {
     /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
     #[allow(clippy::too_many_arguments)]
@@ -910,6 +917,10 @@ impl JsTimers {
         task.duration = timeout.max(Duration::ZERO);
 
         self.initialize_and_schedule(global, callback, task);
+        window_job(global, match is_interval {
+            IsInterval::Interval => Work::Interval,
+            IsInterval::NonInterval => Work::Timeout,
+        });
 
         // Step 15. Return id.
         Ok(new_handle)
@@ -920,6 +931,8 @@ impl JsTimers {
 
         if let Some(entry) = active_timers.remove(&JsTimerHandle(handle)) {
             global.unschedule_callback(entry.oneshot_handle);
+            timer(Timer::Cleared);
+            window_job(global, Work::Clear);
         }
     }
 
@@ -962,6 +975,7 @@ impl JsTimers {
         // Step 13. Set uniqueHandle to the result of running steps after a timeout given global,
         // "setTimeout/setInterval", timeout, and completionStep.
         let oneshot_handle = global.schedule_js_callback(callback, task, duration);
+        timer(Timer::Scheduled);
 
         // Step 14. Set global's map of setTimeout and setInterval IDs[id] to uniqueHandle.
         let entry = active_timers
@@ -987,6 +1001,21 @@ fn invoke_js_timer(
     global: &GlobalScope,
     timers: &JsTimers,
 ) {
+    use embedder_traits::script_observation::{Event, after_return};
+    after_return(Event::Timer);
+    timer(Timer::Invoked);
+    window_job(global, match data.is_interval {
+        IsInterval::Interval => Work::IntervalFire,
+        IsInterval::NonInterval => Work::TimeoutFire,
+    });
+    use embedder_traits::window_job_observation::{Callback, note_callback};
+    let observed = global.is::<Window>() && embedder_traits::frame_observation::removals() != 0;
+    if observed {
+        note_callback(Callback::Timer);
+        if matches!(&callback, RootedInternalTimerCallback::StringTimerCallback(..)) {
+            note_callback(Callback::StringTimer);
+        }
+    }
     // fire_timer checked the active timer and its unique handle before dispatch.
 
     // prep for step ? in nested set_timeout_or_interval calls
@@ -1030,7 +1059,25 @@ fn invoke_js_timer(
         RootedInternalTimerCallback::FunctionTimerCallback(ref function, ref arguments) => {
             let arguments = collect_heap_args(arguments);
             rooted!(&in(cx) let mut value: JSVal);
-            let _ = function.Call_(cx, global, arguments, value.handle_mut(), Report);
+            let call = || function.Call_(cx, global, arguments, value.handle_mut(), Report);
+            let result = if let Some(window) = global.downcast::<Window>() {
+                embedder_traits::navigation_observation::window_timer(
+                    window.is_top_level(), data.is_interval == IsInterval::Interval, call,
+                )
+            } else {
+                call()
+            };
+            window_job(global, if result.is_ok() { Work::Returned } else { Work::Failed });
+            if result.is_err() {
+                timer(Timer::Threw);
+            }
+            if observed {
+                note_callback(if result.is_ok() {
+                    Callback::TimerCallSucceeded
+                } else {
+                    Callback::TimerCallFailed
+                });
+            }
         },
     };
 
@@ -1045,6 +1092,7 @@ fn invoke_js_timer(
         timers.active_timers.borrow().contains_key(&data.handle)
     {
         timers.initialize_and_schedule(global, callback, data);
+        window_job(global, Work::Rearm);
     }
 }
 

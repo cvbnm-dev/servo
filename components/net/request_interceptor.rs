@@ -33,6 +33,8 @@ impl RequestInterceptor {
         let is_for_main_frame = matches!(request.destination, Destination::Document);
         let web_resource_request = WebResourceRequest {
             policy,
+            internal_data_image: request.is_internal_request == net_traits::request::InternalRequest::Yes &&
+                request.destination == Destination::Image && request.url().scheme() == "data",
             method: request.method.clone(),
             url: request.url(),
             headers: request.headers.clone(),

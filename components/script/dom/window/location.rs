@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use embedder_traits::navigation_observation::{Step, record};
 use js::context::JSContext;
 use net_traits::request::Referrer;
 use script_bindings::dom::MutNullableDom;
@@ -344,6 +345,7 @@ impl Location {
 impl LocationMethods<crate::DomTypeHolder> for Location {
     /// <https://html.spec.whatwg.org/multipage/#dom-location-assign>
     fn Assign(&self, cx: &mut JSContext, url: USVString) -> ErrorResult {
+        record(Step::Assign);
         self.setter_common(cx, |_copy_url| {
             // Step 3: Let urlRecord be the result of encoding-parsing a URL given url, relative to the entry settings object. If that failed,
             // throw a "SyntaxError" DOMException.
@@ -358,6 +360,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-reload>
     fn Reload(&self, cx: &mut JSContext) -> ErrorResult {
+        record(Step::Reload);
         let window = self.window.same_origin_window()?;
         let url = self.get_url_if_same_origin()?;
         self.navigate(
@@ -372,6 +375,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-replace>
     fn Replace(&self, cx: &mut JSContext, url: USVString) -> ErrorResult {
+        record(Step::Replace);
         // TODO: This should eventually support cross-origin operation.
         let window = self.window.same_origin_window()?;
 
@@ -481,6 +485,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-href>
     fn SetHref(&self, cx: &mut JSContext, value: USVString) -> ErrorResult {
+        record(Step::Href);
         let window = self.window.same_origin_window()?;
 
         // Step 1. If this's relevant Document is null, then return.

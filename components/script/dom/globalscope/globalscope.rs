@@ -2552,6 +2552,12 @@ impl GlobalScope {
         error_info: ErrorInfo,
         value: HandleValue,
     ) {
+        if self.is::<Window>() {
+            use embedder_traits::script_observation::{Event, record};
+            record(Event::WindowError);
+            use embedder_traits::window_job_observation::{Callback, note_callback};
+            note_callback(Callback::WindowError);
+        }
         self.send_to_embedder(EmbedderMsg::ShowConsoleApiMessage(
             self.webview_id(),
             ConsoleLogLevel::Error,

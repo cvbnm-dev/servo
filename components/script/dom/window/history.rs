@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 
 use dom_struct::dom_struct;
+use embedder_traits::navigation_observation::{Step, record};
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue, UndefinedValue};
@@ -71,6 +72,7 @@ impl History {
 
 impl History {
     fn traverse_history(&self, direction: TraversalDirection) -> ErrorResult {
+        record(Step::Traverse);
         if !self.window.Document().is_fully_active() {
             return Err(Error::Security(Some("Document is not fully active".into())));
         }
@@ -196,6 +198,9 @@ impl History {
         url: Option<USVString>,
         push_or_replace: PushOrReplace,
     ) -> ErrorResult {
+        use embedder_traits::navigation_observation::{Work, work};
+        work(self.window.is_top_level(), Work::History);
+        record(Step::State);
         // Step 1
         let document = self.window.Document();
 
@@ -278,6 +283,10 @@ impl History {
 
         // Step 10
         document.set_url(new_url);
+        record(match push_or_replace {
+            PushOrReplace::Push => Step::Pushed,
+            PushOrReplace::Replace => Step::Replaced,
+        });
 
         // Step 11
         rooted!(&in(cx) let mut state = UndefinedValue());
@@ -289,11 +298,16 @@ impl History {
         )
         .is_err()
         {
+            work(self.window.is_top_level(), Work::ReadError);
             warn!("Error reading structuredclone data");
         }
 
         // Step 12
         self.state.set(state.get());
+        work(self.window.is_top_level(), match push_or_replace {
+            PushOrReplace::Push => Work::PushDone,
+            PushOrReplace::Replace => Work::ReplaceDone,
+        });
 
         // TODO: Step 13 Update Document's latest entry to current entry
         // https://github.com/servo/servo/issues/19158
@@ -379,6 +393,7 @@ impl HistoryMethods<crate::DomTypeHolder> for History {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-history-go>
     fn Go(&self, cx: &mut JSContext, delta: i32) -> ErrorResult {
+        record(Step::Go);
         let direction = match delta.cmp(&0) {
             Ordering::Greater => TraversalDirection::Forward(delta as usize),
             Ordering::Less => TraversalDirection::Back(-delta as usize),

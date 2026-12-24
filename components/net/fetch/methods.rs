@@ -545,6 +545,13 @@ pub async fn main_fetch(
         }
 
         if check_result == csp::CheckResult::Blocked {
+            use embedder_traits::script_observation::{Event, after_return};
+            if matches!(
+                csp_request.destination,
+                csp::Destination::Script | csp::Destination::None
+            ) {
+                after_return(Event::PolicyRefusal);
+            }
             warn!("Request blocked by CSP");
             response = Some(Response::network_error(NetworkError::ContentSecurityPolicy))
         }

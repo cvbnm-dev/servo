@@ -1255,6 +1255,7 @@ mod test {
 
         let web_resource_request = || WebResourceRequest {
             policy: Default::default(),
+            internal_data_image: false,
             method: Method::GET,
             headers: HeaderMap::default(),
             url: Url::parse("https://example.com")
