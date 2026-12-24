@@ -243,6 +243,7 @@ pub struct WebResourceLoad {
     pub request: WebResourceRequest,
     pub(crate) responder: AutomaticResponder<WebResourceResponseMsg>,
     pub(crate) error_sender: ServoErrorSender,
+    pub(crate) resource: Option<crate::frame_events::Resource>,
 }
 
 impl WebResourceLoad {
@@ -258,7 +259,14 @@ impl WebResourceLoad {
                 WebResourceResponseMsg::DoNotIntercept,
             ),
             error_sender,
+            resource: None,
         }
+    }
+
+    /// The number this load has in the frame events of an observed
+    /// [`WebView`]. `None` when nothing observed it, which is not permission.
+    pub fn resource(&self) -> Option<crate::frame_events::Resource> {
+        self.resource
     }
 
     /// The [`WebResourceRequest`] associated with this [`WebResourceLoad`].
@@ -1246,6 +1254,7 @@ mod test {
         use crate::responders::ServoErrorChannel;
 
         let web_resource_request = || WebResourceRequest {
+            policy: Default::default(),
             method: Method::GET,
             headers: HeaderMap::default(),
             url: Url::parse("https://example.com")

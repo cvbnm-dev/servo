@@ -487,19 +487,21 @@ impl ServoInner {
                 response_sender,
                 observed,
             ) => {
+                let mut resource = None;
                 if let Some(key) = observed
                     && let Some(view) = webview_id.and_then(|id| self.get_webview_handle(id))
                 {
-                    view.observe(|observer| observer.requested(key));
+                    view.observe(|observer| resource = observer.requested(key));
                 }
                 if let Some(webview) =
                     webview_id.and_then(|webview_id| self.get_webview_handle(webview_id))
                 {
-                    let web_resource_load = WebResourceLoad::new(
+                    let mut web_resource_load = WebResourceLoad::new(
                         web_resource_request,
                         response_sender,
                         self.servo_errors.sender(),
                     );
+                    web_resource_load.resource = resource;
                     webview
                         .delegate()
                         .load_web_resource(webview, web_resource_load);

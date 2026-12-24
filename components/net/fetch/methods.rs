@@ -483,6 +483,8 @@ pub async fn main_fetch(
             insecure_requests_policy
         );
     }
+    use embedder_traits::PolicyDecision;
+    let mut policy = PolicyDecision::Unavailable;
     if let Some(csp_request) = csp_request.as_ref() {
         // Step 7. If should request be blocked due to a bad port, should fetching request be blocked
         // as mixed content, or should request be blocked by Content Security Policy returns blocked,
@@ -508,6 +510,38 @@ pub async fn main_fetch(
 
         if !violations.is_empty() {
             target.process_csp_violations(request, violations);
+        }
+
+        // A parser flag matters to a script alone. A fetch never has one.
+        let known = match csp_request.destination {
+            csp::Destination::Script => {
+                Some(csp_request.parser_metadata != csp::ParserMetadata::None)
+            },
+            csp::Destination::Style | csp::Destination::None => Some(true),
+            _ => None,
+        };
+        if let Some(known) = known {
+            let enforced = request
+                .policy_container
+                .policy_container()
+                .and_then(|container| container.csp_list.as_ref())
+                .is_some_and(|list| {
+                    list.0.iter().any(|policy| {
+                        policy.disposition == csp::PolicyDisposition::Enforce &&
+                            !policy.directive_set.is_empty()
+                    })
+                });
+            if check_result == csp::CheckResult::Blocked {
+                policy = PolicyDecision::Denied;
+            } else if enforced &&
+                !request.origin.is_opaque() &&
+                csp_request.origin == csp_request.url.origin() &&
+                csp_request.url == csp_request.current_url &&
+                csp_request.redirect_count == 0 &&
+                known
+            {
+                policy = PolicyDecision::Allowed;
+            }
         }
 
         if check_result == csp::CheckResult::Blocked {
@@ -561,12 +595,21 @@ pub async fn main_fetch(
     let current_scheme = current_url.scheme();
 
     // Intercept the request and maybe override the response.
-    context
-        .request_interceptor
-        .lock()
-        .await
-        .intercept_request(request, &mut response, &fetch_params.timing_info)
-        .await;
+    // Keep existing errors final. Never let an interceptor replace a denial.
+    if response.is_none() && policy != PolicyDecision::Denied {
+        if !csp_request
+            .as_ref()
+            .is_some_and(|checked| checked.current_url == current_url.as_url().clone())
+        {
+            policy = PolicyDecision::Unavailable;
+        }
+        context
+            .request_interceptor
+            .lock()
+            .await
+            .intercept_request(request, &mut response, policy, &fetch_params.timing_info)
+            .await;
+    }
 
     let mut response = match response {
         Some(response) => response,
