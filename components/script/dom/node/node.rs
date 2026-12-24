@@ -1720,6 +1720,7 @@ impl Node {
         no_gc: &NoGC,
         selectors: DOMString,
     ) -> Fallible<Option<DomRoot<Element>>> {
+        embedder_traits::navigation_observation::Effect::Lookup.record();
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
         let document = self.owner_document();
@@ -1749,6 +1750,7 @@ impl Node {
         cx: &mut JSContext,
         selectors: DOMString,
     ) -> Fallible<DomRoot<NodeList>> {
+        embedder_traits::navigation_observation::Effect::Lookup.record();
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
         // > a selectors string selectors against this.
         let document = self.owner_document();
@@ -4109,6 +4111,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
     /// <https://dom.spec.whatwg.org/#dom-node-textcontent>
     fn GetTextContent(&self) -> Option<DOMString> {
+        embedder_traits::navigation_observation::Effect::Read.record();
         match self.type_id() {
             NodeTypeId::DocumentFragment(_) | NodeTypeId::Element(..) => {
                 let content =

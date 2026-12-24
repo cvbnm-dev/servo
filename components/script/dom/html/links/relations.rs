@@ -5,6 +5,7 @@
 //! Defines shared hyperlink behaviour for `<link>`, `<a>`, `<area>` and `<form>` elements.
 
 use html5ever::local_name;
+use embedder_traits::navigation_observation::{Step, record};
 use js::context::JSContext;
 use malloc_size_of::malloc_size_of_is_0;
 use net_traits::request::Referrer;
@@ -392,6 +393,7 @@ pub(crate) fn follow_hyperlink(
     relations: LinkRelations,
     hyperlink_suffix: Option<String>,
 ) {
+    record(Step::Follow);
     // Step 1: If subject cannot navigate, then return.
     if subject.cannot_navigate() {
         return;

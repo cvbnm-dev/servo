@@ -525,6 +525,7 @@ impl HTMLIFrameElement {
         //
         // Note that this also includes the empty string
         if element.has_attribute(&local_name!("srcdoc")) {
+            embedder_traits::script_observation::note_frame_source(false);
             // Step 1.1. Set element's current navigation was lazy loaded boolean to false.
             self.current_navigation_was_lazy_loaded.set(false);
             // Step 1.2. If the will lazy load element steps given element return true, then:
@@ -560,6 +561,7 @@ impl HTMLIFrameElement {
             return;
         };
 
+        embedder_traits::script_observation::note_frame_source(url.matches_about_blank());
         // Step 2.3. If url matches about:blank and initialInsertion is true, then:
         if url.matches_about_blank() && mode == ProcessingMode::FirstTime {
             // Step 2.3.1. Run the iframe load event steps given element.
@@ -900,6 +902,8 @@ impl HTMLIFrameElement {
         if self.GetContentDocument().is_some_and(|doc| doc.url().matches_about_blank()) {
             self.blank_dispatch.set(Some(true));
         }
+        use embedder_traits::navigation_observation::{Work, work};
+        work(self.owner_window().is_top_level(), Work::FrameLoad);
         embedder_traits::frame_observation::record(embedder_traits::frame_observation::Event::Load);
         self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
         // A handler may navigate, detach, or reinsert this same element.
@@ -1339,6 +1343,8 @@ impl VirtualMethods for HTMLIFrameElement {
 
         if self.browsing_context_id.get().is_some() {
             use embedder_traits::frame_observation::{Event, record};
+            use embedder_traits::navigation_observation::{Work, work};
+            work(self.owner_window().is_top_level(), Work::FrameRemoval);
             record(Event::Removed);
             // Only the detached subtree root has lost its parent at this point.
             let direct = self.upcast::<Node>().get_parent_node_unrooted(cx.no_gc()).is_none();

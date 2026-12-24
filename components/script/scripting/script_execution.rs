@@ -248,7 +248,11 @@ impl GlobalScope {
 
         // Step 2. Check if we can run script with settings. If this returns "do not run", then
         // return NormalCompletion(empty).
+        use embedder_traits::navigation_observation::{Work, work};
+        use embedder_traits::script_observation::{Event, record as count_event};
+        let external = self.is::<Window>() && script.options.contains(ScriptOptions::External);
         if !self.can_run_script() {
+            if external { count_event(Event::Skipped); }
             return Ok(());
         }
 
@@ -262,20 +266,28 @@ impl GlobalScope {
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
             // Step 5. Let evaluationStatus be null.
             let mut result = false;
+            let mut entered = false;
 
             // Step 6. If script's error to rethrow is not null, then set evaluationStatus
             // to ThrowCompletion(script's error to rethrow).
             if let Some(error) = script.error_to_rethrow() {
+                if external { count_event(Event::CompileError); }
                 JS_SetPendingException(cx, error, ExceptionStackBehavior::Capture);
             } else if let Some(record) = script.record() {
                 // Step 7. Otherwise, set evaluationStatus to ScriptEvaluation(script's record).
                 rooted!(&in(cx) let mut fallback_value = UndefinedValue());
                 let return_value = return_value.unwrap_or_else(|| fallback_value.handle_mut());
+                if external {
+                    entered = true;
+                    count_event(Event::Entered);
+                    work(self.as_window().is_top_level(), Work::ScriptStart);
+                }
                 result = unsafe { JS_ExecuteScript(cx, record, return_value) };
             }
 
             // Step 8. If evaluationStatus is an abrupt completion, then:
             if JS_IsExceptionPending(cx) {
+                if entered { count_event(Event::Threw); }
                 warn!("Error evaluating script");
 
                 match (
@@ -318,6 +330,12 @@ impl GlobalScope {
             maybe_resume_unwind();
 
             // Step 10. If evaluationStatus is a normal completion, then return evaluationStatus.
+            if entered {
+                count_event(if result { Event::Returned } else { Event::Aborted });
+                if result {
+                    work(self.as_window().is_top_level(), Work::ScriptReturn);
+                }
+            }
             if result {
                 return Ok(());
             }

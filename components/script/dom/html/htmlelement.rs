@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
+use embedder_traits::navigation_observation::{Step, record};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::{QueryMsg, ScrollContainerQueryFlags, ScrollContainerResponse};
@@ -1466,6 +1467,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-click>
     fn Click(&self, cx: &mut JSContext) {
+        record(Step::Click);
         // 1. If this element is a form control that is disabled, then return.
         if self.is_form_element_disabled(cx.no_gc()) {
             return;

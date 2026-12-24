@@ -9,6 +9,8 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+use embedder_traits::navigation_observation::{Work, work};
+
 use js::context::JSContext;
 use js::glue::{CreateJobQueue, DeleteJobQueue, JobQueueTraps, RustJobQueue};
 use js::jsapi::{
@@ -179,6 +181,10 @@ pub(crate) struct UserMicrotask {
 
 impl MicrotaskRunnable for UserMicrotask {
     fn handler(&self, cx: &mut JSContext) {
+        use crate::dom::bindings::inheritance::Castable;
+        if let Some(window) = self.global.downcast::<crate::dom::window::Window>() {
+            work(window.is_top_level(), Work::Microtask);
+        }
         let mut realm = enter_auto_realm(cx, &*self.global);
         let cx = &mut realm;
         let _ = self
@@ -287,6 +293,7 @@ pub(crate) fn job_queue_microtask_checkpoint(
                 if global_scope.is::<crate::dom::window::Window>() {
                     use embedder_traits::window_job_observation::{Event, record};
                     record(Event::Microtask);
+                    work(global_scope.as_window().is_top_level(), Work::JsJob);
                 }
                 let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
             };

@@ -300,6 +300,7 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
+        embedder_traits::navigation_observation::Effect::Message.record();
         if self.detached.get() {
             return Ok(());
         }

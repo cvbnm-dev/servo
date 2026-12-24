@@ -25,6 +25,7 @@ use data_url::mime::Mime;
 #[cfg(feature = "devtools")]
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
+use embedder_traits::navigation_observation::{Step, record};
 use embedder_traits::{
     AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
     Theme,
@@ -6027,6 +6028,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hasfocus>
     fn HasFocus(&self) -> bool {
+        embedder_traits::navigation_observation::Effect::Lifecycle.record();
         // <https://html.spec.whatwg.org/multipage/#has-focus-steps>
         //
         // > The has focus steps, given a `Document` object `target`, are as
@@ -6174,6 +6176,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         cx: &mut JSContext,
         qualified_name: DOMString,
     ) -> DomRoot<HTMLCollection> {
+        embedder_traits::navigation_observation::Effect::Lookup.record();
         let qualified_name = LocalName::from(qualified_name);
         if let Some(entry) = self.tag_map.borrow_mut().get(&qualified_name) {
             return DomRoot::from_ref(entry);
@@ -6217,6 +6220,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         cx: &mut JSContext,
         classes: DOMString,
     ) -> DomRoot<HTMLCollection> {
+        embedder_traits::navigation_observation::Effect::Lookup.record();
         let class_atoms: Vec<Atom> = split_html_space_chars(&classes.str())
             .map(Atom::from)
             .collect();
@@ -6241,6 +6245,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         cx: &js::context::JSContext,
         id: DOMString,
     ) -> Option<DomRoot<Element>> {
+        embedder_traits::navigation_observation::Effect::Lookup.record();
         self.get_element_by_id(cx, &Atom::from(id))
     }
 
@@ -6972,6 +6977,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-readystate>
     fn ReadyState(&self) -> DocumentReadyState {
+        embedder_traits::navigation_observation::Effect::Lifecycle.record();
         self.ready_state.get()
     }
 
@@ -7274,6 +7280,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         _unused1: Option<DOMString>,
         _unused2: Option<DOMString>,
     ) -> Fallible<DomRoot<Document>> {
+        record(Step::Rewrite);
         // Step 1. If document is an XML document, then throw an "InvalidStateError" DOMException.
         if !self.is_html_document() {
             return Err(Error::InvalidState(Some(
@@ -7603,11 +7610,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hidden>
     fn Hidden(&self) -> bool {
+        embedder_traits::navigation_observation::Effect::Lifecycle.record();
         self.visibility_state.get() == DocumentVisibilityState::Hidden
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-visibilitystate>
     fn VisibilityState(&self) -> DocumentVisibilityState {
+        embedder_traits::navigation_observation::Effect::Lifecycle.record();
         self.visibility_state.get()
     }
 

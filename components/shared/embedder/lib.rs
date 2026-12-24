@@ -713,6 +713,8 @@ pub enum PolicyDecision {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct WebResourceRequest {
     pub policy: PolicyDecision,
+    /// Diagnostic provenance only. Never use this field to allow a request.
+    pub internal_data_image: bool,
     #[serde(
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
@@ -1380,4 +1382,196 @@ pub trait WakeLockDelegate: Send + Sync {
     /// the resource to sleep. Called when the aggregate lock count transitions
     /// from N to 0.
     fn release(&self, type_: WakeLockType) -> Result<(), Box<dyn std::error::Error>>;
+}
+
+/// A single measured, single-WebView visit per process. Only record the
+/// order of these engine steps, never arguments, user data or URLs.
+pub mod navigation_observation {
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Copy, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Step {
+        Click, Follow, Form, Invalid, Prevented, Planned, Superseded,
+        Assign, Replace, Href, Reload, Go, State, Pushed, Replaced, Open, Rewrite,
+        Fetch, Send, Top, Child, Fragment, Dispatch, Received, Pending, Traverse, Truncated,
+    }
+
+    #[derive(Clone, Copy, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Work {
+        History, PushDone, ReplaceDone, ReadError, FrameLoad, FrameRemoval,
+        ScriptStart, ScriptReturn, Microtask, JsJob,
+        Timeout, Interval, Rearm, Clear, TimeoutFire, IntervalFire,
+        Returned, Failed, Truncated,
+    }
+
+    type Entry = (u8, bool, Work);
+
+    // Retain only the elapsed whole second, whether the observed window
+    // is top level, and the engine operation. Keep navigation capacity
+    // independent of frequent callbacks and microtasks.
+    pub fn work(top: bool, kind: Work) {
+        if let Some(visit) = VISIT.get() {
+            let mut visit = visit.lock().unwrap();
+            let kind = match visit.activity.len() {
+                0..128 => kind,
+                128 => Work::Truncated,
+                _ => return,
+            };
+            let second = visit.started.elapsed().as_secs().min(20) as u8;
+            visit.activity.push((second, top, kind));
+        }
+    }
+
+    // Keep only categories reached on this script thread during a window
+    // function timer. Never retain arguments, return values or node identities.
+    pub enum Effect {
+        Lifecycle = 1,
+        Lookup = 2,
+        Read = 4,
+        Mutation = 8,
+        Rendering = 16,
+        Message = 32,
+        Clock = 64,
+        Navigation = 128,
+    }
+
+    thread_local! {
+        static EFFECTS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+
+    impl Effect {
+        pub fn record(self) {
+            if let Some(mask) = EFFECTS.get() {
+                EFFECTS.set(Some(mask | self as u8));
+            }
+        }
+    }
+
+    // Restore an outer call even if a nested event loop unwinds.
+    struct Restore(Option<u8>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EFFECTS.set(self.0);
+        }
+    }
+
+    type Call = (bool, bool, u8);
+
+    pub fn window_timer<T>(top: bool, interval: bool, call: impl FnOnce() -> T) -> T {
+        let Some(visit) = VISIT.get() else {
+            return call();
+        };
+        let _restore = Restore(EFFECTS.replace(Some(0)));
+        let result = call();
+        let mut visit = visit.lock().unwrap();
+        match visit.calls.len() {
+            0..64 => visit.calls.push(Some((top, interval, EFFECTS.get().unwrap_or_default()))),
+            64 => visit.calls.push(None),
+            _ => {},
+        }
+        result
+    }
+
+    pub enum Timer {
+        Scheduled, Invoked, Cleared, Threw,
+    }
+
+    struct Visit {
+        steps: Vec<Step>,
+        timers: [u16; 4],
+        started: std::time::Instant,
+        activity: Vec<Entry>,
+        calls: Vec<Option<Call>>,
+    }
+
+    static VISIT: OnceLock<Mutex<Visit>> = OnceLock::new();
+
+    pub fn enable() {
+        VISIT.get_or_init(|| Mutex::new(Visit {
+            started: std::time::Instant::now(),
+            steps: Vec::new(),
+            timers: [0; 4],
+            activity: Vec::new(),
+            calls: Vec::new(),
+        }));
+    }
+
+    pub fn record(step: Step) {
+        if matches!(step, Step::Top | Step::Child) {
+            Effect::Navigation.record();
+        }
+        if let Some(visit) = VISIT.get() {
+            let mut visit = visit.lock().unwrap();
+            match visit.steps.len() {
+                0..64 => visit.steps.push(step),
+                64 => visit.steps.push(Step::Truncated),
+                _ => {},
+            }
+        }
+    }
+
+    pub fn timer(event: Timer) {
+        if let Some(visit) = VISIT.get() {
+            let mut visit = visit.lock().unwrap();
+            let count = &mut visit.timers[event as usize];
+            *count = count.saturating_add(1);
+        }
+    }
+
+    pub fn snapshot() -> (Vec<Step>, [u16; 4], Vec<Entry>, Vec<Option<Call>>) {
+        let visit = VISIT.get().unwrap().lock().unwrap();
+        (visit.steps.clone(), visit.timers, visit.activity.clone(), visit.calls.clone())
+    }
+}
+
+/// Aggregate only. One offscreen visit per process, with no shared profile.
+pub mod script_observation {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static CONTROL_KINDS: AtomicU32 = AtomicU32::new(0);
+
+    // Process-wide presence only. Never use these hints to authorize input.
+    pub fn note_control(name: &str) {
+        let bit = match name {
+            "button" => 1,
+            "input" => 2,
+            "iframe" => 4,
+            "textarea" | "select" => 8,
+            _ => return,
+        };
+        CONTROL_KINDS.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    pub fn note_frame_source(blank: bool) {
+        CONTROL_KINDS.fetch_or(if blank { 16 } else { 32 }, Ordering::Relaxed);
+    }
+
+    pub fn controls() -> u32 {
+        CONTROL_KINDS.load(Ordering::Relaxed)
+    }
+
+    static COUNTS: [AtomicU32; 12] = [const { AtomicU32::new(0) }; 12];
+
+    pub enum Event {
+        Skipped, CompileError, Entered, Returned, Threw, Aborted, WindowError,
+        Timer, PolicyRefusal, LocalCancellation, Navigation, InternalImageCancellation,
+    }
+
+    pub fn record(event: Event) {
+        COUNTS[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Temporal correlation only. Later events need not belong to that script.
+    pub fn after_return(event: Event) {
+        if COUNTS[Event::Returned as usize].load(Ordering::Relaxed) != 0 {
+            record(event);
+        }
+    }
+
+    pub fn snapshot() -> [u32; 12] {
+        std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed))
+    }
 }

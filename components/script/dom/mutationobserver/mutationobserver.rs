@@ -206,6 +206,7 @@ impl MutationObserver {
     ) where
         F: FnOnce() -> Mutation<'a>,
     {
+        embedder_traits::navigation_observation::Effect::Mutation.record();
         // The target may have been adopted since its JS object was created.
         if !target
             .owner_window_unrooted(cx.no_gc())

@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
+use embedder_traits::navigation_observation::{Step, record};
 use embedder_traits::ViewportDetails;
 use embedder_traits::user_contents::UserContentManagerId;
 use http::header;
@@ -401,6 +402,7 @@ pub(crate) fn navigate(
     // Step 4 and 5
     let pipeline_id = window.pipeline_id();
     let window_proxy = window.window_proxy();
+    record(if window_proxy.parent().is_some() { Step::Child } else { Step::Top });
     if let Some(active) = window_proxy.currently_active() &&
         pipeline_id == active &&
         document.is_prompting_or_unloading()
@@ -455,6 +457,7 @@ pub(crate) fn navigate(
     {
         // Step 14.1. Navigate to a fragment given navigable, url, historyHandling,
         // userInvolvement, sourceElement, navigationAPIState, and navigationId.
+        record(Step::Fragment);
         navigate_to_fragment(cx, window, &load_data.url, history_handling);
         // Step 14.2. Return.
         return;
@@ -503,6 +506,7 @@ pub(crate) fn navigate(
             let target_window = target_window.root();
             let initiator_window = initiator_window.root();
             if ScriptThread::navigate_to_javascript_url(cx, initiator_window.upcast(), target_window.upcast(), &mut load_data, None, None) {
+                record(Step::Dispatch);
                 target_window
                     .as_global_scope()
                     .script_to_constellation_chan()
@@ -566,6 +570,7 @@ pub(crate) fn navigate(
     // given navigable, "navigate", sourceSnapshotParams, targetSnapshotParams,
     // userInvolvement, navigationId, navigationParams, cspNavigationType,
     // with allowPOST set to true and completionSteps set to the following step:
+    record(Step::Dispatch);
     window.send_to_constellation(ScriptToConstellationMessage::LoadUrl(
         load_data,
         history_handling,

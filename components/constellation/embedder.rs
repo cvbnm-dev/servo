@@ -13,6 +13,7 @@ use servo_url::ServoUrl;
 /// Changes ordered by the owner of the browsing context tree. Libservo maps
 /// the engine identifiers into a distinct set for each observed WebView.
 pub enum FrameChange {
+    NavigationIntent(Option<PipelineId>, PipelineId),
     Started(BrowsingContextId, PipelineId, Option<PipelineId>),
     InitialBlank(BrowsingContextId, PipelineId, PipelineId),
     Activated(BrowsingContextId, PipelineId),
