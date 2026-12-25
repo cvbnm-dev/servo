@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Resolved transform matrices use CSS pixels under zoom</title>
+<link rel="help" href="https://drafts.csswg.org/css-viewport/#zoom-om">
+<link rel="help" href="https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t) {
+  const host = document.createElement("div");
+  host.style.zoom = "2";
+  const box = document.createElement("div");
+  box.style.cssText = "width:80px; height:40px; zoom:1.5";
+  host.append(box);
+  document.body.append(host);
+  t.add_cleanup(() => host.remove());
+  assert_equals(box.getBoundingClientRect().width, 240);
+  return box;
+}
+
+test(t => {
+  const box = fixture(t);
+  const style = getComputedStyle(box);
+  box.style.transform = "translate(12px, -4px) scale(2)";
+  assert_equals(style.transform, "matrix(2, 0, 0, 2, 12, -4)");
+  box.parentNode.style.zoom = "0.5";
+  assert_equals(style.transform, "matrix(2, 0, 0, 2, 12, -4)");
+  box.style.transform = "none";
+  assert_equals(style.transform, "none");
+}, "Translations use local lengths and scale stays dimensionless after zoom changes");
+
+test(t => {
+  const box = fixture(t);
+  box.style.transform = "translate(calc(25% + 7px), 50%)";
+  assert_equals(getComputedStyle(box).transform, "matrix(1, 0, 0, 1, 27, 20)");
+}, "Percentage translations resolve against the local reference box");
+
+test(t => {
+  const box = fixture(t);
+  box.style.transform = "matrix(1, 0, 0, 1, 13, -5) translate(7px, 6px)";
+  assert_equals(getComputedStyle(box).transform, "matrix(1, 0, 0, 1, 20, 1)");
+}, "An authored matrix keeps its numeric entries when combined with a length");
+
+test(t => {
+  const box = fixture(t);
+  box.style.transform = "translate3d(4px, 8px, 12px)";
+  assert_equals(getComputedStyle(box).transform,
+                "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 4, 8, 12, 1)");
+}, "Three-dimensional translations resolve in local CSS pixels");
+
+test(t => {
+  const box = fixture(t);
+  box.style.transform = "perspective(100px)";
+  const matrix = new DOMMatrixReadOnly(getComputedStyle(box).transform);
+  assert_approx_equals(matrix.m34, -0.01, 0.000001);
+}, "Perspective divides by the local distance");
+</script>

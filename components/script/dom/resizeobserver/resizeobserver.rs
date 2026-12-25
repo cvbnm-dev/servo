@@ -8,15 +8,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use app_units::Au;
 use dom_struct::dom_struct;
 use euclid::Rect;
-use euclid::num::Zero;
 use html5ever::ns;
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::BoxAreaType;
+use layout_api::{BoxAreaType, PhysicalSides};
 use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use style::logical_geometry::WritingMode;
+use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
+use style::values::computed::LengthPercentage;
 
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::ResizeObserverBinding::{
@@ -228,16 +229,18 @@ fn create_and_populate_a_resizeobserverentry(
         // Step 7.1. Set this.contentRect.top to target.padding top.
         // Step 7.2. Set this.contentRect.left to target.padding left.
         let padding = target.upcast::<Node>().padding().unwrap_or_default();
-        (padding.top, padding.left)
+        let delta = padding_delta(target, &padding);
+        (
+            padding.top.to_f64_px() + delta.top,
+            padding.left.to_f64_px() + delta.left,
+        )
     } else {
         // Step 8. If target is an SVG element without an associated CSS layout box do these steps:
         // Step 8.1. Set this.contentRect.top and this.contentRect.left to 0.
-        (Au::zero(), Au::zero())
+        (0.0, 0.0)
     };
 
-    let writing_mode = target
-        .style_without_reflow()
-        .map_or_else(WritingMode::empty, |style| style.writing_mode);
+    let (writing_mode, zoom) = observation_axes_and_zoom(target);
     let (width, height) = if writing_mode.is_horizontal() {
         (content_box_size.inline_size, content_box_size.block_size)
     } else {
@@ -249,8 +252,8 @@ fn create_and_populate_a_resizeobserverentry(
         cx,
         window.upcast(),
         None,
-        padding_left.to_f64_px(),
-        padding_top.to_f64_px(),
+        padding_left / zoom,
+        padding_top / zoom,
         width,
         height,
     );
@@ -397,6 +400,45 @@ fn calculate_depth_for_node(no_gc: &NoGC, target: &Element) -> ResizeObservation
     ResizeObservationDepth(depth)
 }
 
+/// <https://drafts.csswg.org/css-viewport/#zoom-om>
+/// Retain fractional CSS pixels after dividing by the effective zoom. As in
+/// Stylo's Zoom::unzoom, skip division if nested zoom factors underflow.
+fn observation_axes_and_zoom(target: &Element) -> (WritingMode, f64) {
+    let Some(style) = target.style_without_reflow() else {
+        return (WritingMode::empty(), 1.0);
+    };
+    let zoom = f64::from(style.effective_zoom.value());
+    (style.writing_mode, if zoom == 0.0 { 1.0 } else { zoom })
+}
+
+/// Absolute padding can land between app units after zoom. Recover only
+/// the fractional part that layout rounded away. Percentages and overridden
+/// values (e.g. collapsed table padding) keep their used layout sizes.
+fn padding_delta(target: &Element, used: &PhysicalSides<Au>) -> PhysicalSides<f64> {
+    let Some(style) = target.style_without_reflow() else {
+        return PhysicalSides::zero();
+    };
+    if style.effective_zoom.is_one() {
+        return PhysicalSides::zero();
+    }
+    let delta = |length: &LengthPercentage, actual: Au| {
+        if let Some(px) = length.to_length().map(|length| length.px()) &&
+            Au::from_f32_px(px) == actual
+        {
+            f64::from(px) - actual.to_f64_px()
+        } else {
+            0.0
+        }
+    };
+    let padding = style.get_padding();
+    PhysicalSides::new(
+        delta(&padding.padding_top.0, used.top),
+        delta(&padding.padding_right.0, used.right),
+        delta(&padding.padding_bottom.0, used.bottom),
+        delta(&padding.padding_left.0, used.left),
+    )
+}
+
 /// <https://drafts.csswg.org/resize-observer/#calculate-box-size>
 ///
 /// The dimensions of the returned `ResizeObserverSizeImpl` depend on the type of box being
@@ -407,6 +449,7 @@ fn calculate_box_size(
     target: &Element,
     observed_box: &ResizeObserverBoxOptions,
 ) -> ResizeObserverSizeImpl {
+    let (writing_mode, zoom) = observation_axes_and_zoom(target);
     let (width, height) = match observed_box {
         ResizeObserverBoxOptions::Content_box => {
             // Note: only taking first fragment,
@@ -434,6 +477,7 @@ fn calculate_box_size(
             )
         },
         ResizeObserverBoxOptions::Device_pixel_content_box => {
+            // Device pixels include CSS zoom. Snap the original layout edges.
             let device_pixel_ratio = target.owner_window().device_pixel_ratio().get() as f64;
             let content_box = target
                 .owner_window()
@@ -449,9 +493,32 @@ fn calculate_box_size(
         },
     };
 
-    let writing_mode = target
-        .style_without_reflow()
-        .map_or_else(WritingMode::empty, |style| style.writing_mode);
+    // Correct the opposite edge in layout coordinates before dividing once.
+    // Stable CSS sizes must compare equal across zoom changes in is_active.
+    let (width, height) = if zoom == 1.0 ||
+        *observed_box == ResizeObserverBoxOptions::Device_pixel_content_box
+    {
+        (width, height)
+    } else {
+        let sizing = target.style_without_reflow().map(|s| s.get_position().box_sizing);
+        let sign = match (observed_box, sizing) {
+            (ResizeObserverBoxOptions::Content_box, Some(BoxSizing::BorderBox)) => -1.0,
+            (ResizeObserverBoxOptions::Border_box, Some(BoxSizing::ContentBox)) => 1.0,
+            _ => 0.0,
+        };
+        if sign != 0.0 &&
+            let Some(padding) = target.upcast::<Node>().padding()
+        {
+            let delta = padding_delta(target, &padding);
+            (
+                (width + sign * (delta.left + delta.right)).max(0.0) / zoom,
+                (height + sign * (delta.top + delta.bottom)).max(0.0) / zoom,
+            )
+        } else {
+            (width / zoom, height / zoom)
+        }
+    };
+
     let (inline_size, block_size) = if writing_mode.is_horizontal() {
         (width, height)
     } else {
