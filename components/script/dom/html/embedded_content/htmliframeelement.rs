@@ -1129,6 +1129,12 @@ impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
         Some(document)
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-media-getsvgdocument>
+    fn GetSVGDocument(&self) -> Option<DomRoot<Document>> {
+        self.GetContentDocument()
+            .filter(|doc| doc.is_svg_document())
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#attr-iframe-referrerpolicy>
     fn ReferrerPolicy(&self) -> DOMString {
         reflect_referrer_policy_attribute(self.upcast::<Element>())
@@ -1151,6 +1157,11 @@ impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
     make_getter!(Height, "height");
     // <https://html.spec.whatwg.org/multipage/#dom-dim-height>
     make_dimension_setter!(SetHeight, "height");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-scrolling
+    make_getter!(Scrolling, "scrolling");
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-scrolling
+    make_setter!(SetScrolling, "scrolling");
 
     // https://html.spec.whatwg.org/multipage/#other-elements,-attributes-and-apis:attr-iframe-frameborder
     make_getter!(FrameBorder, "frameborder");

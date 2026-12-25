@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Idle callback dispatch, cancellation and deadlines</title>
+<link rel="help" href="https://w3c.github.io/requestidlecallback/">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const log = [];
+  await new Promise(resolve => {
+    const never = requestIdleCallback(t.unreached_func("cancelled before dispatch"));
+    cancelIdleCallback(never);
+    cancelIdleCallback(never);
+    const first = requestIdleCallback(t.step_func(deadline => {
+      assert_true(deadline instanceof IdleDeadline);
+      assert_false(deadline.didTimeout);
+      const remaining = deadline.timeRemaining();
+      assert_between_inclusive(remaining, 0, 50);
+      assert_less_than_equal(deadline.timeRemaining(), remaining);
+      log.push("first");
+      cancelIdleCallback(cancelled);
+      queueMicrotask(() => log.push("microtask"));
+      requestIdleCallback(() => {
+        log.push("nested");
+        resolve();
+      });
+    }), {timeout: 0});
+    const cancelled = requestIdleCallback(t.unreached_func("cancelled during dispatch"));
+    const last = requestIdleCallback(() => log.push("last"));
+    assert_not_equals(first, cancelled);
+    assert_not_equals(last, first);
+    log.push("registered");
+  });
+  assert_array_equals(log, ["registered", "first", "microtask", "last", "nested"]);
+}, "Idle callbacks run asynchronously, in order, with a fresh task for each callback");
+
+promise_test(async t => {
+  const calls = [];
+  await new Promise(resolve => {
+    const cancelled = requestIdleCallback(t.unreached_func("cancelled timeout"), {timeout: 1});
+    cancelIdleCallback(cancelled);
+    requestIdleCallback(t.step_func(deadline => {
+      calls.push("timeout");
+      assert_true(deadline.didTimeout);
+      assert_equals(deadline.timeRemaining(), 0);
+      requestIdleCallback(() => resolve());
+    }), {timeout: 1});
+    // Prevent an idle opportunity until both timeout deadlines have passed.
+    const start = performance.now();
+    while (performance.now() - start < 10) {}
+  });
+  assert_array_equals(calls, ["timeout"]);
+}, "The timeout wins when there is no idle opportunity and removes the idle request");
+
+promise_test(async t => {
+  const frame = document.createElement("iframe");
+  document.body.append(frame);
+  const child = frame.contentWindow;
+  child.requestIdleCallback(t.unreached_func("discarded frame"), {timeout: 1});
+  frame.remove();
+  await new Promise(resolve => requestIdleCallback(resolve));
+}, "An idle callback from a discarded window does not run");
+</script>

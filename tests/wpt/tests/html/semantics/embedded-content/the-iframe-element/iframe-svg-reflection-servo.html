@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Iframe scrolling reflection and SVG documents</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/embedded-content-other.html#dom-media-getsvgdocument">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/obsolete.html#dom-iframe-scrolling">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(() => {
+  const frame = document.createElement("iframe");
+  assert_equals(frame.scrolling, "");
+  frame.setAttribute("scrolling", "YeS");
+  assert_equals(frame.scrolling, "YeS");
+  frame.scrolling = "unrecognized";
+  assert_equals(frame.getAttribute("scrolling"), "unrecognized");
+  frame.removeAttribute("scrolling");
+  assert_equals(frame.scrolling, "");
+}, "scrolling reflects the DOMString verbatim");
+
+test(t => {
+  const frame = document.createElement("iframe");
+  assert_equals(frame.getSVGDocument(), null);
+  t.add_cleanup(() => frame.remove());
+  document.body.append(frame);
+  assert_not_equals(frame.contentDocument, null);
+  assert_equals(frame.getSVGDocument(), null);
+}, "A detached iframe and its initial HTML document have no SVG document");
+
+const svg = '<svg xmlns="http://www.w3.org/2000/svg"><title>Fixture</title></svg>';
+
+function blobURL(t, type) {
+  const url = URL.createObjectURL(new Blob([svg], { type }));
+  t.add_cleanup(() => URL.revokeObjectURL(url));
+  return url;
+}
+
+async function loadFrame(t, url) {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  const loaded = new Promise(resolve => frame.onload = resolve);
+  frame.src = url;
+  document.body.append(frame);
+  await loaded;
+  return frame;
+}
+
+promise_test(async t => {
+  const frame = await loadFrame(t, blobURL(t, "image/svg+xml;charset=utf-8"));
+  const doc = frame.getSVGDocument();
+  assert_not_equals(doc, null);
+  assert_equals(doc, frame.contentDocument);
+  assert_equals(doc.contentType, "image/svg+xml");
+  assert_equals(doc.documentElement.namespaceURI, "http://www.w3.org/2000/svg");
+  assert_equals(doc.documentElement.localName, "svg");
+  const replaced = new Promise(resolve => frame.onload = resolve);
+  frame.srcdoc = "<svg></svg>";
+  await replaced;
+  assert_not_equals(frame.contentDocument, doc);
+  assert_equals(frame.getSVGDocument(), null);
+}, "The SVG document follows navigation, including replacement by HTML with inline SVG");
+
+promise_test(async t => {
+  const frame = await loadFrame(t, blobURL(t, "application/xml"));
+  assert_equals(frame.contentDocument.documentElement.localName, "svg");
+  assert_equals(frame.getSVGDocument(), null);
+}, "An SVG root in a generic XML resource does not make it an SVG document");
+
+promise_test(async t => {
+  const frame = await loadFrame(t, "data:image/svg+xml," + encodeURIComponent(svg));
+  assert_equals(frame.contentDocument, null);
+  assert_equals(frame.getSVGDocument(), null);
+}, "An opaque-origin SVG document is inaccessible");
+</script>

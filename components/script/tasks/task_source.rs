@@ -45,6 +45,10 @@ pub(crate) enum TaskSourceName {
     Rendering,
     MediaElement,
     WebSocket,
+    /// <https://www.w3.org/TR/requestidlecallback/#idle-task-source>
+    Idle,
+    /// <https://wicg.github.io/scheduling-apis/#scheduler-task-source>
+    Scheduler,
     Timer,
     /// <https://www.w3.org/TR/gamepad/#dfn-gamepad-task-source>
     Gamepad,
@@ -84,6 +88,7 @@ impl From<TaskSourceName> for ScriptThreadEventCategory {
             TaskSourceName::Rendering => ScriptThreadEventCategory::Rendering,
             TaskSourceName::MediaElement => ScriptThreadEventCategory::ScriptEvent,
             TaskSourceName::WebSocket => ScriptThreadEventCategory::WebSocketEvent,
+            TaskSourceName::Idle | TaskSourceName::Scheduler => ScriptThreadEventCategory::ScriptEvent,
             TaskSourceName::Timer => ScriptThreadEventCategory::TimerEvent,
             TaskSourceName::Gamepad => ScriptThreadEventCategory::InputEvent,
             TaskSourceName::IntersectionObserver => ScriptThreadEventCategory::ScriptEvent,

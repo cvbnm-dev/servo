@@ -182,3 +182,15 @@ dictionary DeferredRequestInit : RequestInit {
 partial interface Window {
   [NewObject, SecureContext, Throws] FetchLaterResult fetchLater(RequestInfo input, optional DeferredRequestInit init = {});
 };
+
+// https://w3c.github.io/requestidlecallback/#extensions-to-the-window-interface
+partial interface Window {
+  unsigned long requestIdleCallback(IdleRequestCallback callback, optional IdleRequestOptions options = {});
+  undefined cancelIdleCallback(unsigned long handle);
+};
+
+dictionary IdleRequestOptions {
+  unsigned long timeout = 0;
+};
+
+callback IdleRequestCallback = undefined (IdleDeadline deadline);

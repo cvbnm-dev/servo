@@ -1138,6 +1138,11 @@ impl Document {
         self.content_type.matches(APPLICATION, "xhtml+xml")
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-media-getsvgdocument>
+    pub(crate) fn is_svg_document(&self) -> bool {
+        !self.is_html_document && self.content_type.matches("image", "svg+xml")
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#fully-active>
     pub(crate) fn is_fully_active(&self) -> bool {
         // > A Document d is said to be fully active when d is the active document of a
@@ -3050,6 +3055,7 @@ impl Document {
 
         // Step 7. Remove any tasks whose document is document from any task queue
         // (without running those tasks).
+        exited_window.as_global_scope().clear_scheduler_tasks();
         exited_window
             .as_global_scope()
             .task_manager()
@@ -4576,6 +4582,7 @@ impl Document {
         // <https://html.spec.whatwg.org/multipage/#destroy-a-document>. Eventually
         // document replacement should call `Document::destroy` via step 20 in
         // "unload" <https://html.spec.whatwg.org/multipage/#unload-a-document>.
+        self.owner_global().clear_scheduler_tasks();
         self.task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
     }

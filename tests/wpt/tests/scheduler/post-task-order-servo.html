@@ -1,0 +1,109 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prioritized task scheduling, cancellation and lifetime</title>
+<link rel="help" href="https://wicg.github.io/scheduling-apis/#dom-scheduler-posttask">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async () => {
+  const order = [];
+  const add = (name, priority) => scheduler.postTask(() => {
+    order.push(name);
+    queueMicrotask(() => order.push(name + '-microtask'));
+    return name;
+  }, {priority});
+  const posted = [
+    add('background', 'background'),
+    add('default'),
+    add('blocking', 'user-blocking'),
+    add('visible', 'user-visible')
+  ];
+  assert_array_equals(order, []);
+  assert_array_equals(await Promise.all(posted), ['background', 'default', 'blocking', 'visible']);
+  assert_array_equals(order, [
+    'blocking', 'blocking-microtask', 'default', 'default-microtask',
+    'visible', 'visible-microtask', 'background', 'background-microtask'
+  ]);
+}, 'A task is asynchronous and priority precedes FIFO, with a microtask checkpoint between tasks');
+
+promise_test(async () => {
+  const order = [];
+  let nested;
+  const first = scheduler.postTask(() => {
+    order.push('first');
+    nested = scheduler.postTask(() => order.push('nested'), {priority: 'user-blocking'});
+  });
+  const second = scheduler.postTask(() => order.push('second'));
+  await Promise.all([first, second]);
+  await nested;
+  assert_array_equals(order, ['first', 'nested', 'second']);
+}, 'The next turn selects from tasks runnable after the last callback');
+
+promise_test(async t => {
+  const reason = {message: 'callback failed'};
+  await promise_rejects_exactly(t, reason, scheduler.postTask(() => { throw reason; }));
+  assert_equals(await scheduler.postTask(() => Promise.resolve(42)), 42);
+  await promise_rejects_exactly(t, reason, scheduler.postTask(() => Promise.reject(reason)));
+}, 'The result adopts returned promises and rejects with the exact thrown value');
+
+promise_test(async t => {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const reason = {message: 'stop'};
+  const forbidden = t.unreached_func('An aborted task must not run');
+  const queued = scheduler.postTask(forbidden, {signal});
+  const delayed = scheduler.postTask(forbidden, {signal, delay: 1});
+  controller.abort(reason);
+  const aborted = scheduler.postTask(forbidden, {signal});
+  await Promise.all([queued, delayed, aborted].map(p => promise_rejects_exactly(t, reason, p)));
+  await scheduler.postTask(() => {}, {delay: 1});
+}, 'The signal aborts ready, delayed and subsequently posted work with the same reason');
+
+promise_test(async t => {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const reason = 'cancel pending';
+  const first = scheduler.postTask(() => {
+    controller.abort(reason);
+    return Promise.resolve(9);
+  }, {signal});
+  const second = scheduler.postTask(t.unreached_func('Later task must not run'), {signal});
+  const rejected = promise_rejects_exactly(t, reason, second);
+  assert_equals(await first, 9);
+  await rejected;
+}, 'An abort during a task leaves its return value alone and cancels the other task');
+
+promise_test(async t => {
+  const start = performance.now();
+  await scheduler.postTask(() => {}, {delay: 20});
+  assert_greater_than_equal(performance.now() - start, 19);
+  await promise_rejects_js(t, TypeError, scheduler.postTask(() => {}, {delay: -1}));
+}, 'A positive delay defers work and a negative delay is outside the allowed range');
+
+promise_test(async t => {
+  const iframe = document.createElement('iframe');
+  t.add_cleanup(() => iframe.remove());
+  document.body.append(iframe);
+  const other = iframe.contentWindow.scheduler;
+  const order = [];
+  await Promise.all([
+    scheduler.postTask(() => order.push('outer-1')),
+    other.postTask(() => order.push('inner')),
+    scheduler.postTask(() => order.push('outer-2')),
+    other.postTask(() => order.push('blocking'), {priority: 'user-blocking'})
+  ]);
+  assert_array_equals(order, ['blocking', 'outer-1', 'inner', 'outer-2']);
+}, 'Priorities and FIFO order span schedulers sharing a Window event loop');
+
+promise_test(async t => {
+  const iframe = document.createElement('iframe');
+  document.body.append(iframe);
+  const other = iframe.contentWindow.scheduler;
+  assert_true(other !== scheduler);
+  assert_equals(other, iframe.contentWindow.scheduler);
+  other.postTask(t.unreached_func('Destroyed frame must not run a queued callback'));
+  iframe.remove();
+  await scheduler.postTask(() => {}, {priority: 'background'});
+}, 'Each Window has a separate scheduler and removing its frame drops queued work');
+</script>
