@@ -1,0 +1,114 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Layout and paint containment change the containing block and isolate descendants</title>
+<link rel="help" href="https://drafts.csswg.org/css-contain-2/#containment-layout">
+<link rel="help" href="https://drafts.csswg.org/css-contain-2/#containment-paint">
+<link rel="help" href="https://drafts.csswg.org/css-will-change/#valdef-will-change-custom-ident">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function mount(t) {
+  const box = document.createElement("div");
+  box.style.cssText = "margin-left: 41px; width: 100px";
+  document.body.append(box);
+  t.add_cleanup(() => box.remove());
+  return box;
+}
+
+for (const declaration of ["contain: layout", "contain: paint", "contain: content",
+                           "contain: strict", "will-change: contain"]) {
+  test(t => {
+    const box = mount(t);
+    const fixed = document.createElement("div");
+    fixed.style.cssText = "position:fixed; left:7px; top:3px";
+    const absolute = document.createElement("div");
+    absolute.style.cssText = "position:absolute; left:17px; top:5px";
+    box.append(fixed, absolute);
+    assert_equals(fixed.offsetParent, null);
+    box.style.cssText += "; " + declaration;
+    assert_equals(fixed.offsetParent, box);
+    assert_equals(absolute.offsetParent, box);
+    const origin = box.getBoundingClientRect().left;
+    assert_equals(fixed.getBoundingClientRect().left, origin + 7);
+    assert_equals(absolute.getBoundingClientRect().left, origin + 17);
+    box.style.cssText = "";
+    assert_equals(fixed.offsetParent, null);
+    assert_equals(fixed.getBoundingClientRect().left, 7);
+  }, declaration + " establishes and releases fixed and absolute containing blocks");
+}
+
+for (const value of ["layout", "paint"]) {
+  test(t => {
+    const box = mount(t);
+    const float = document.createElement("div");
+    float.style.cssText = "float:left; width:20px; height:37px";
+    box.append(float);
+    assert_equals(box.offsetHeight, 0);
+    box.style.setProperty("contain", value);
+    assert_equals(box.offsetHeight, 37);
+    box.style.removeProperty("contain");
+    assert_equals(box.offsetHeight, 0);
+  }, value + " containment isolates floats during a style change");
+
+  test(t => {
+    const box = mount(t);
+    const fixed = document.createElement("div");
+    fixed.style.position = "fixed";
+    box.append(fixed);
+    box.style.setProperty("contain", value);
+    box.style.display = "inline";
+    assert_equals(fixed.offsetParent, null);
+    box.style.display = "inline-block";
+    assert_equals(fixed.offsetParent, box);
+  }, value + " containment skips non-atomic inline boxes");
+}
+
+test(t => {
+  const outer = mount(t);
+  outer.style.overflow = "auto";
+  const box = document.createElement("div");
+  const child = document.createElement("div");
+  child.style.cssText = "width:210px; height:20px";
+  outer.append(box);
+  box.append(child);
+  assert_equals(outer.scrollWidth, 210);
+  box.style.cssText = "contain:layout";
+  assert_equals(outer.scrollWidth, 100);
+  box.style.cssText = "contain:paint";
+  assert_equals(outer.scrollWidth, 100);
+  assert_equals(getComputedStyle(box).overflowX, "visible");
+  box.scrollLeft = 30;
+  assert_equals(box.scrollLeft, 0);
+  box.style.overflow = "auto";
+  box.scrollLeft = 30;
+  assert_equals(box.scrollLeft, 30);
+}, "Paint containment clips overflow without forcing or disabling scrolling");
+test(t => {
+  const flex = mount(t);
+  flex.style.cssText = "display:flex; align-items:baseline";
+  const empty = document.createElement("div");
+  empty.style.cssText = "width:50px; height:100px; line-height:20px";
+  const text = empty.cloneNode();
+  text.textContent = "X";
+  flex.append(empty, text);
+  assert_greater_than(text.offsetTop, empty.offsetTop);
+  text.style.contain = "layout";
+  assert_equals(text.offsetTop, empty.offsetTop);
+  text.style.contain = "none";
+  assert_greater_than(text.offsetTop, empty.offsetTop);
+}, "Layout containment prevents flex items exporting a content baseline");
+
+test(t => {
+  const box = mount(t);
+  box.style.cssText = "position:absolute; top:0; left:0; width:40px; height:40px";
+  const child = document.createElement("div");
+  child.style.cssText = "width:80px; height:40px; background:green";
+  box.append(child);
+  box.style.contain = "layout";
+  assert_equals(document.elementFromPoint(60, 20), child);
+  box.style.contain = "paint";
+  assert_equals(document.elementFromPoint(20, 20), child);
+  assert_not_equals(document.elementFromPoint(60, 20), child);
+}, "Paint containment clips descendant hit testing while layout containment leaves ink visible");
+</script>

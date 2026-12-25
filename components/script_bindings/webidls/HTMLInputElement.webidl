@@ -118,7 +118,7 @@ HTMLInputElement includes PopoverTargetAttributes;
 
 // https://html.spec.whatwg.org/multipage/#HTMLInputElement-partial
 partial interface HTMLInputElement {
-  //         attribute DOMString align;
+  [CEReactions] attribute DOMString align;
   [CEReactions] attribute DOMString useMap;
   [CEReactions] attribute unsigned long hspace;
   [CEReactions] attribute unsigned long vspace;

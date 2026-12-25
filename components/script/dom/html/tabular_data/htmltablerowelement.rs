@@ -79,6 +79,19 @@ impl HTMLTableRowElement {
 }
 
 impl HTMLTableRowElementMethods<crate::DomTypeHolder> for HTMLTableRowElement {
+    // https://html.spec.whatwg.org/multipage/#htmltablerowelement
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    make_getter!(Ch, "char");
+    make_setter!(SetCh, "char");
+
+    make_getter!(ChOff, "charoff");
+    make_setter!(SetChOff, "charoff");
+
+    make_getter!(VAlign, "valign");
+    make_setter!(SetVAlign, "valign");
+
     // https://html.spec.whatwg.org/multipage/#dom-tr-bgcolor
     make_getter!(BgColor, "bgcolor");
 

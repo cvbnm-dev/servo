@@ -659,7 +659,12 @@ impl<'a> BoxFragmentWithStyle<'a> {
     pub(crate) fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {
         let style = self.style();
         let mut overflow = self.border_rect();
-        if !style.establishes_scroll_container(self.base.flags) {
+        // Descendant overflow of a layout containment box is ink overflow
+        // for its parent, even when it remains visible.
+        // <https://drafts.csswg.org/css-contain-2/#containment-layout>
+        if !style.establishes_scroll_container(self.base.flags) &&
+            !style.has_layout_containment(self.base.flags)
+        {
             // https://www.w3.org/TR/css-overflow-3/#scrollable
             // Only include the scrollable overflow of a child box if it has overflow: visible.
             let scrollable_overflow = self.scrollable_overflow();

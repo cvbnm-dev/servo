@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline offset origins and fragmented border box dimensions</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetleft">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const display of ["inline", "inline-block", "block"]) {
+  test(t => {
+    const parent = document.createElement("span");
+    parent.style.cssText = "position: relative; border: solid; border-width: 7px 2px 3px 11px; padding: 4px";
+    const child = document.createElement("i");
+    child.style.cssText = "position: absolute; left: 5px; top: 9px; width: 1px; height: 1px";
+    parent.append("anchor", child);
+    document.body.append(parent);
+    t.add_cleanup(() => parent.remove());
+
+    function check(value) {
+      parent.style.display = value;
+      assert_equals(child.offsetParent, parent);
+      // See offsetTopLeft-inline-offsetParent.html for the inline exception.
+      assert_equals(child.offsetLeft, value === "inline" ? 16 : 5, value + " left");
+      assert_equals(child.offsetTop, value === "inline" ? 16 : 9, value + " top");
+    }
+    check(display);
+    if (display === "inline") {
+      check("inline-block");
+      check("inline");
+    }
+  }, "Asymmetric borders on a positioned " + display + " offset parent");
+}
+
+for (const mode of ["horizontal-tb", "vertical-rl", "vertical-lr"]) {
+  test(t => {
+    const parent = document.createElement("div");
+    parent.style.cssText = "position: relative; width: 200px; height: 200px; font: 16px/32px monospace";
+    parent.style.writingMode = mode;
+    parent.innerHTML = '<i style="display:inline-block;inline-size:20px"></i>' +
+        '<span><i style="display:inline-block;inline-size:10px"></i><br>' +
+        '<i style="display:inline-block;inline-size:75px"></i></span>';
+    document.body.append(parent);
+    t.add_cleanup(() => parent.remove());
+    assert_equals(getComputedStyle(parent).getPropertyValue("writing-mode"), mode, "writing mode applied");
+    const span = parent.querySelector("span");
+    const boxes = span.getClientRects();
+    assert_equals(boxes.length, 2);
+    const origin = parent.getBoundingClientRect();
+    const width = Math.round(Math.max(boxes[0].right, boxes[1].right) - Math.min(boxes[0].left, boxes[1].left));
+    const height = Math.round(Math.max(boxes[0].bottom, boxes[1].bottom) - Math.min(boxes[0].top, boxes[1].top));
+    parent.style.transform = "scale(2)";
+    assert_equals(span.offsetLeft, Math.round(boxes[0].left - origin.left));
+    assert_equals(span.offsetTop, Math.round(boxes[0].top - origin.top));
+    assert_equals(span.offsetWidth, width);
+    assert_equals(span.offsetHeight, height);
+  }, mode + " offsets use the first fragment origin and the untransformed bounds of both fragments");
+}
+</script>

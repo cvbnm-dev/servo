@@ -596,12 +596,14 @@ impl OffsetParentFragments {
 }
 /// <https://www.w3.org/TR/2016/WD-cssom-view-1-20160317/#dom-htmlelement-offsetparent>
 #[expect(unsafe_code)]
-fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFragments> {
+fn offset_parent_fragments(
+    node: ServoLayoutNode<'_>,
+    fragment: &Fragment,
+) -> Option<OffsetParentFragments> {
     // 1. If any of the following holds true return null and terminate this algorithm:
     //  * The element does not have an associated CSS layout box.
     //  * The element is the root element.
     //  * The element is the HTML body element.
-    let fragment = node.fragments_for_pseudo(None).first().cloned()?;
     let flags = fragment.base()?.flags;
     if flags.intersects(
         FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
@@ -654,25 +656,39 @@ pub fn process_offset_parent_query(
     scroll_tree: &ScrollTree,
     node: ServoLayoutNode<'_>,
 ) -> Option<OffsetParentResponse> {
-    // Only consider the first fragment of the node found as per a
-    // possible interpretation of the specification: "[...] return the
-    // y-coordinate of the top border edge of the first CSS layout box
-    // associated with the element [...]"
-    //
-    // FIXME: Browsers implement this all differently (e.g., [1]) -
-    // Firefox does returns the union of all layout elements of some
-    // sort. Chrome returns the first fragment for a block element (the
-    // same as ours) or the union of all associated fragments in the
-    // first containing block fragment for an inline element. We could
-    // implement Chrome's behavior, but our fragment tree currently
-    // provides insufficient information.
-    //
-    // [1]: https://github.com/w3c/csswg-drafts/issues/4541
-    // > 1. If the element is the HTML body element or does not have any associated CSS
-    //      layout box return zero and terminate this algorithm.
-    let fragment = node.fragments_for_pseudo(None).first().cloned()?;
+    // Borrow the fragment slice once, including for long wrapped inlines.
+    node.with_fragments(|fragments| {
+        offset_parent_response_for_fragments(layout_thread, scroll_tree, node, fragments)
+    })?
+}
+
+fn offset_parent_response_for_fragments(
+    layout_thread: &LayoutThread,
+    scroll_tree: &ScrollTree,
+    node: ServoLayoutNode<'_>,
+    fragments: &[Fragment],
+) -> Option<OffsetParentResponse> {
+    // offsetLeft and offsetTop refer to the first fragment. Keep that origin
+    // even when another line starts farther to the left or above it.
+    let (fragment, remaining) = fragments.split_first()?;
     let mut border_box =
         fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())?;
+
+    // offsetWidth and offsetHeight span all untransformed border boxes.
+    // Include zero-width line fragments, which Rect::union would skip.
+    // Scroll and transform offsets do not enter these layout coordinates.
+    // <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth>
+    if !remaining.is_empty() {
+        let mut bounds = border_box.to_box2d();
+        for rect in remaining.iter().filter_map(|fragment| {
+            fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())
+        }) {
+            bounds.min = bounds.min.min(rect.min());
+            bounds.max = bounds.max.max(rect.max());
+        }
+        border_box.size = bounds.size();
+    }
+
     let cumulative_sticky_offsets = fragment.spatial_tree_node().map(|node_id| {
         scroll_tree
             .cumulative_sticky_offsets(node_id)
@@ -687,7 +703,7 @@ pub fn process_offset_parent_query(
     //     border edge of the first CSS layout box associated with the element, relative to
     //     the initial containing block origin, ignoring any transforms that apply to the
     //     element and its ancestors, and terminate this algorithm.
-    let Some(offset_parent_fragment) = offset_parent_fragments(node) else {
+    let Some(offset_parent_fragment) = offset_parent_fragments(node, fragment) else {
         return Some(OffsetParentResponse {
             document_origin,
             node_address: None,
@@ -702,14 +718,14 @@ pub fn process_offset_parent_query(
         .contains(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT) &&
         parent_fragment.style().get_box().position == Position::Static;
 
-    // For `offsetLeft`:
+    // For `offsetTop`:
     // 3. Return the result of subtracting the y-coordinate of the top padding edge of the
     //    first CSS layout box associated with the offsetParent of the element from the
     //    y-coordinate of the top border edge of the first CSS layout box associated with the
     //    element, relative to the initial containing block origin, ignoring any transforms
     //    that apply to the element and its ancestors.
     //
-    // We generalize this for `offsetRight` as described in the specification.
+    // We generalize this for `offsetLeft` as described in the specification.
     //
     // The spec (https://www.w3.org/TR/cssom-view-1/#extensions-to-the-htmlelement-interface)
     // says that offsetTop/offsetLeft are always relative to the padding box of the offsetParent.
@@ -730,6 +746,14 @@ pub fn process_offset_parent_query(
                 layout_thread.into(),
             )
         }
+    } else if parent_fragment.with_style().is_inline_box() {
+        // CSSOM View describes a padding edge, but for non-atomic inlines
+        // offsetTopLeft-inline-offsetParent.html uses the first border edge.
+        // This matches clientLeft and clientTop being zero for inline boxes.
+        parent_fragment.offset_by_cumulative_content_offset(
+            &parent_fragment.border_rect(),
+            layout_thread.into(),
+        )
     } else {
         parent_fragment.offset_by_cumulative_content_offset(
             &parent_fragment.padding_rect(),

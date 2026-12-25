@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Size containment isolates intrinsic contributions while retaining child layout</title>
+<link rel="help" href="https://drafts.csswg.org/css-contain-2/#containment-size">
+<link rel="help" href="https://drafts.csswg.org/css-contain-3/#containment-inline-size">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const display of ["block", "inline-block", "flex"]) {
+  for (const mode of ["horizontal-tb", "vertical-rl"]) {
+    test(t => {
+      const wrapper = document.createElement("div");
+      wrapper.style.writingMode = mode;
+      const outer = document.createElement("div");
+      outer.style.cssText = "display:" + display + "; inline-size:max-content; padding:3px; border:2px solid";
+      const child = document.createElement("div");
+      child.style.cssText = "inline-size:80px;block-size:30px;flex:none";
+      wrapper.append(outer);
+      outer.append(child);
+      document.body.append(wrapper);
+      t.add_cleanup(() => wrapper.remove());
+      assert_equals(getComputedStyle(outer).getPropertyValue("writing-mode"), mode, "writing mode applied");
+      const inline = mode === "horizontal-tb" ? "offsetWidth" : "offsetHeight";
+      const block = mode === "horizontal-tb" ? "offsetHeight" : "offsetWidth";
+      function check(value, width, height) {
+        outer.style.contain = value;
+        assert_equals(outer[inline], width + 10, value + " inline");
+        assert_equals(outer[block], height + 10, value + " block");
+        assert_equals(child[inline], 80, value + " child inline");
+        assert_equals(child[block], 30, value + " child block");
+      }
+      check("none", 80, 30);
+      check("inline-size", 0, 30);
+      check("size", 0, 0);
+      check("strict", 0, 0);
+      check("content", 80, 30);
+      outer.style.minBlockSize = "17px";
+      check("size", 0, 17);
+      outer.style.inlineSize = "44px";
+      outer.style.blockSize = "22px";
+      check("strict", 44, 22);
+    }, display + " in " + mode + " contains only the requested intrinsic axes");
+  }
+}
+
+test(t => {
+  const canvas = document.createElement("canvas");
+  canvas.style.cssText = "display:block; contain:size; width:43px; height:27px";
+  document.body.append(canvas);
+  t.add_cleanup(() => canvas.remove());
+  assert_equals(canvas.offsetWidth, 43);
+  assert_equals(canvas.offsetHeight, 27);
+}, "Explicit replaced dimensions survive size containment");
+</script>
