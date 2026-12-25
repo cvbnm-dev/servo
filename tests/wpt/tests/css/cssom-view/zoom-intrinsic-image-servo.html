@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Effective zoom scales natural image dimensions exactly once</title>
+<link rel="help" href="https://drafts.csswg.org/css-viewport/#zoom-property">
+<link rel="help" href="https://drafts.csswg.org/css-images/#natural-dimensions">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div style="zoom: 2"><img style="display:block; zoom: 150%" src="/images/green.png"></div>
+<script>
+setup({explicit_done: true});
+window.onload = () => {
+  const image = document.querySelector("img");
+  test(() => {
+    assert_equals(image.naturalWidth, 100);
+    assert_equals(image.naturalHeight, 50);
+    assert_equals(image.getBoundingClientRect().width, 300);
+    assert_equals(image.getBoundingClientRect().height, 150);
+    assert_equals(image.offsetWidth, 100);
+    assert_equals(image.offsetHeight, 50);
+  }, "Auto sizes follow inherited and local zoom, while intrinsic metadata stays unscaled");
+
+  test(() => {
+    image.style.width = "28px";
+    assert_equals(image.getBoundingClientRect().width, 84);
+    assert_equals(image.getBoundingClientRect().height, 42);
+    image.style.height = "19px";
+    assert_equals(image.getBoundingClientRect().height, 57);
+    image.style.width = "auto";
+    assert_equals(image.getBoundingClientRect().width, 114);
+  }, "An explicit size and aspect-ratio transfer are already in zoomed units");
+
+  test(() => {
+    image.style.cssText = "display:block; zoom:25%";
+    assert_equals(image.getBoundingClientRect().width, 50);
+    assert_equals(image.getBoundingClientRect().height, 25);
+    image.parentElement.style.zoom = "1";
+    assert_equals(image.getBoundingClientRect().width, 25);
+    assert_equals(image.getBoundingClientRect().height, 12.5);
+  }, "Changing the ancestor and image zoom recomputes the auto dimensions");
+  done();
+};
+</script>

@@ -67,7 +67,7 @@ use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::{CssRuleType, UrlExtraData};
-use style::values::computed::{Overflow, UserSelect};
+use style::values::computed::{Overflow, UserSelect, Zoom};
 use style::values::generics::NonNegative;
 use style::values::generics::position::PreferredRatio;
 use style::values::generics::ratio::Ratio;
@@ -649,6 +649,14 @@ impl Element {
 
     pub(crate) fn has_overflow(&self, cx: &mut JSContext) -> bool {
         self.ScrollHeight(cx) > self.ClientHeight(cx) || self.ScrollWidth(cx) > self.ClientWidth(cx)
+    }
+
+    /// Scroll offsets in layout include effective zoom. Convert only at the
+    /// CSSOM boundary, leaving viewport and scrollIntoView positions intact.
+    /// Call after the box checks have flushed style.
+    fn effective_zoom_without_reflow(&self) -> Zoom {
+        self.style_without_reflow()
+            .map_or(Zoom::ONE, |style| style.effective_zoom)
     }
 
     /// Whether or not this element has a scrolling box according to
@@ -2977,7 +2985,8 @@ impl Element {
         // the behavior dictionary member of options. Let scrollPromise be the Promise
         // returned from this step.
         // TODO: Implement the promise and smooth scroll behavior.
-        window.scroll_an_element(cx, self, x, y, behavior);
+        let zoom = self.effective_zoom_without_reflow();
+        window.scroll_an_element(cx, self, zoom.zoom(x), zoom.zoom(y), behavior);
 
         // Step 12. Return scrollPromise.
         // TODO: Implement the promise and smooth scroll behavior.
@@ -3803,7 +3812,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the y-coordinate of the scrolling area at the alignment point
         // with the top of the padding edge of the element.
         let point = window.scroll_offset_query(cx, node);
-        point.y as f64
+        self.effective_zoom_without_reflow().unzoom(point.y) as f64
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -3867,8 +3876,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 11. Scroll the element to scrollLeft,y, with the scroll behavior being
         // "auto".
-        let element_scroll_left = self.ScrollLeft(cx) as f32;
-        window.scroll_an_element(cx, self, element_scroll_left, y, behavior);
+        let x = window.scroll_offset_query(cx, node).x;
+        let y = self.effective_zoom_without_reflow().zoom(y);
+        window.scroll_an_element(cx, self, x, y, behavior);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -3920,7 +3930,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the x-coordinate of the scrolling area at the alignment point
         // with the left of the padding edge of the element.
         let point = window.scroll_offset_query(cx, node);
-        point.x as f64
+        self.effective_zoom_without_reflow().unzoom(point.x) as f64
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -3983,8 +3993,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 11. Scroll the element to x,scrollTop, with the scroll behavior being
         // "auto".
-        let element_scroll_top = self.ScrollTop(cx) as f32;
-        window.scroll_an_element(cx, self, x, element_scroll_top, behavior);
+        let y = window.scroll_offset_query(cx, node).y;
+        let x = self.effective_zoom_without_reflow().zoom(x);
+        window.scroll_an_element(cx, self, x, y, behavior);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>
@@ -5691,7 +5702,7 @@ impl Element {
             return rect;
         }
 
-        let mut rect = self.upcast::<Node>().client_rect(cx);
+        let mut rect = doc.window().client_rect_query(cx, self.upcast(), true);
         let in_quirks_mode = doc.quirks_mode() == QuirksMode::Quirks;
 
         if (in_quirks_mode && doc.GetBody().as_deref() == self.downcast::<HTMLElement>()) ||

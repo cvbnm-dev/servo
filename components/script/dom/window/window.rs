@@ -2772,7 +2772,7 @@ impl Window {
         // the x-coordinate x of the viewport scrolling area with the left of the viewport
         // and aligning the y-coordinate y of the viewport scrolling area with the top of
         // the viewport.
-        let scrolling_area = self.scrolling_area_query(cx, None).to_f32();
+        let scrolling_area = self.scrolling_area_query(cx, None, false).to_f32();
         let x = xfinite.clamp(
             0.0f32.min(scrolling_area.min_x()),
             0.0f32.max(scrolling_area.max_x() - viewport.width),
@@ -3349,11 +3349,16 @@ impl Window {
             .query_box_areas(node.to_trusted_node_address(), area)
     }
 
-    pub(crate) fn client_rect_query(&self, cx: &mut JSContext, node: &Node) -> Rect<i32, CSSPixel> {
+    pub(crate) fn client_rect_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        unzoom: bool,
+    ) -> Rect<i32, CSSPixel> {
         self.layout_reflow(cx, QueryMsg::ClientRectQuery);
         self.layout
             .borrow()
-            .query_client_rect(node.to_trusted_node_address())
+            .query_client_rect(node.to_trusted_node_address(), unzoom)
     }
 
     pub(crate) fn current_css_zoom_query(&self, cx: &mut JSContext, node: &Node) -> f32 {
@@ -3376,11 +3381,12 @@ impl Window {
         &self,
         cx: &mut JSContext,
         node: Option<&Node>,
+        unzoom: bool,
     ) -> Rect<i32, CSSPixel> {
         self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
         self.layout
             .borrow()
-            .query_scrolling_area(node.map(Node::to_trusted_node_address))
+            .query_scrolling_area(node.map(Node::to_trusted_node_address), unzoom)
     }
 
     pub(crate) fn scroll_offset_query(

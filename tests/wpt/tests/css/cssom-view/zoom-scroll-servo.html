@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS zoom converts element scroll positions at the CSSOM boundary</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scroll">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrollleft">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrolltop">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [ancestor, local] of [[1, 2], [2, 1.5], [1, 0.5]]) {
+  test(t => {
+    const host = document.createElement("div");
+    const box = document.createElement("div");
+    const child = document.createElement("div");
+    host.style.zoom = ancestor;
+    box.style.cssText = "width:100px; height:80px; overflow:hidden; zoom:" + local;
+    child.style.cssText = "width:300px; height:240px";
+    box.append(child);
+    host.append(box);
+    document.body.append(host);
+    t.add_cleanup(() => host.remove());
+
+    const scale = ancestor * local;
+    const origin = child.getBoundingClientRect();
+    function check(x, y, operation) {
+      const rect = child.getBoundingClientRect();
+      assert_equals(origin.left - rect.left, x * scale, operation + " viewport x");
+      assert_equals(origin.top - rect.top, y * scale, operation + " viewport y");
+      assert_equals(box.scrollLeft, x, operation + " local x");
+      assert_equals(box.scrollTop, y, operation + " local y");
+    }
+
+    box.scrollTo(12, 24);
+    check(12, 24, "scrollTo");
+    box.scrollBy({left: 8, top: -4});
+    check(20, 20, "scrollBy");
+    box.scrollTop = 44;
+    check(20, 44, "scrollTop");
+    box.scrollLeft = 34;
+    check(34, 44, "scrollLeft");
+    box.scroll({top: 14});
+    check(34, 14, "scroll");
+    box.scrollTo(1000, 1000);
+    check(200, 160, "clamped scrollTo");
+  }, "Element scroll positions at ancestor zoom " + ancestor + " and local zoom " + local);
+}
+</script>

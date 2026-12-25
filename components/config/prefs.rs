@@ -40,12 +40,14 @@ pub fn add_observer(observer: Box<dyn PreferencesObserver>) {
 /// Update the values of the global preferences for the current process. This also notifies the
 /// observers previously added using [`add_observer`].
 pub fn set(preferences: Preferences) {
-    // Stylo defaults containment to off. Initialize it even when Servo starts
+    // Stylo defaults zoom and containment to off. Initialize both when Servo starts
     // with unchanged default preferences.
     stylo_static_prefs::set_pref!(
         "layout.css.contain.enabled",
         preferences.layout_css_contain_enabled
     );
+
+    stylo_static_prefs::set_pref!("layout.css.zoom.enabled", preferences.layout_css_zoom_enabled);
 
     // Get list of changes, returning early if the preferences haven't changed.
     let changed = preferences.diff(&PREFERENCES.read().unwrap());
@@ -346,6 +348,7 @@ pub struct Preferences {
     pub layout_css_webkit_text_fill_color_enabled: bool,
     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
     pub layout_css_writing_mode_enabled: bool,
+    pub layout_css_zoom_enabled: bool,
     pub layout_style_sharing_cache_enabled: bool,
     pub layout_threads: u64,
     /// The minimum number of parallelizable jobs required before turning on parallelism
@@ -606,6 +609,7 @@ impl Preferences {
             layout_css_font_variations_enabled: false,
             layout_css_webkit_text_fill_color_enabled: false,
             layout_css_writing_mode_enabled: false,
+            layout_css_zoom_enabled: true,
             layout_style_sharing_cache_enabled: true,
             // TODO(mrobinson): This should likely be based on the number of processors.
             layout_threads: 3,

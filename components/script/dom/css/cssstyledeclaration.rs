@@ -703,5 +703,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-_camel_cased_attribute
+    // Match the explicit zoom attribute until Stylo generates its accessor.
+    css_properties!([Zoom, SetZoom, PropertyId::NonCustom(LonghandId::Zoom.into())],);
     style::css_properties_accessors!(css_properties);
 }
