@@ -58,6 +58,19 @@ impl HTMLTableColElement {
 }
 
 impl HTMLTableColElementMethods<crate::DomTypeHolder> for HTMLTableColElement {
+    // https://html.spec.whatwg.org/multipage/#htmltablecolelement
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    make_getter!(Ch, "char");
+    make_setter!(SetCh, "char");
+
+    make_getter!(ChOff, "charoff");
+    make_setter!(SetChOff, "charoff");
+
+    make_getter!(VAlign, "valign");
+    make_setter!(SetVAlign, "valign");
+
     // <https://html.spec.whatwg.org/multipage/#attr-col-span>
     make_uint_getter!(Span, "span", 1);
     // <https://html.spec.whatwg.org/multipage/#attr-col-span>

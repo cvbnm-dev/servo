@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Legacy attributes reflect on table, form, list and embedded elements</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/obsolete.html#other-elements,-attributes-and-apis">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+function reflectString(tag, property, attribute = property.toLowerCase()) {
+  test(() => {
+    const element = document.createElement(tag);
+    assert_equals(element[property], "");
+    element.setAttribute(attribute, "MiXeD");
+    assert_equals(element[property], "MiXeD");
+    element[property] = " custom ";
+    assert_equals(element.getAttribute(attribute), " custom ");
+    if (attribute !== property.toLowerCase()) {
+      assert_false(element.hasAttribute(property));
+    }
+    element[property] = null;
+    assert_equals(element.getAttribute(attribute), "null");
+    element.removeAttribute(attribute);
+    assert_equals(element[property], "");
+  }, tag + "." + property + " reflects " + attribute + " as a string");
+}
+
+for (const tag of ["caption", "input", "legend"]) {
+  reflectString(tag, "align");
+}
+for (const tag of ["col", "colgroup", "tr", "thead", "tbody", "tfoot"]) {
+  reflectString(tag, "align");
+  reflectString(tag, "ch", "char");
+  reflectString(tag, "chOff", "charoff");
+  reflectString(tag, "vAlign");
+}
+reflectString("br", "clear");
+for (const property of ["name", "value", "type", "valueType"]) {
+  reflectString("param", property);
+}
+
+for (const tag of ["dl", "dir"]) {
+  test(() => {
+    const list = document.createElement(tag);
+    assert_false(list.compact);
+    list.setAttribute("compact", "false");
+    assert_true(list.compact);
+    list.compact = false;
+    assert_false(list.hasAttribute("compact"));
+    list.compact = true;
+    assert_equals(list.getAttribute("compact"), "");
+    list.removeAttribute("compact");
+    assert_false(list.compact);
+  }, tag + ".compact reflects attribute presence");
+}
+</script>

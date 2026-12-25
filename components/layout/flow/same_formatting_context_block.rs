@@ -350,7 +350,13 @@ impl SameFormattingContextBlock {
             automatic_block_size,
             Au::zero,
             block_stretch_size,
-            || content_block_size.into(),
+            || {
+                if self.base.contains_block_size() {
+                    Au::zero().into()
+                } else {
+                    content_block_size.into()
+                }
+            },
             false, /* is_table */
             || {
                 compute_ratio_dependent_block_size(

@@ -40,6 +40,13 @@ pub fn add_observer(observer: Box<dyn PreferencesObserver>) {
 /// Update the values of the global preferences for the current process. This also notifies the
 /// observers previously added using [`add_observer`].
 pub fn set(preferences: Preferences) {
+    // Stylo defaults containment to off. Initialize it even when Servo starts
+    // with unchanged default preferences.
+    stylo_static_prefs::set_pref!(
+        "layout.css.contain.enabled",
+        preferences.layout_css_contain_enabled
+    );
+
     // Get list of changes, returning early if the preferences haven't changed.
     let changed = preferences.diff(&PREFERENCES.read().unwrap());
     if changed.is_empty() {
@@ -330,6 +337,8 @@ pub struct Preferences {
     pub layout_css_backdrop_filter_enabled: bool,
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
+    /// Enable CSS containment parsing and layout and paint containment.
+    pub layout_css_contain_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
     pub layout_css_ellipse_corners_enabled: bool,
     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
@@ -591,6 +600,7 @@ impl Preferences {
             layout_css_aspect_ratio_enabled: false,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
+            layout_css_contain_enabled: true,
             layout_css_container_queries_enabled: false,
             layout_css_ellipse_corners_enabled: false,
             layout_css_font_variations_enabled: false,

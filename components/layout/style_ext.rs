@@ -355,6 +355,9 @@ pub(crate) trait ComputedValuesExt {
     fn z_index_applies(&self, fragment_flags: FragmentFlags) -> bool;
     fn effective_z_index(&self, fragment_flags: FragmentFlags) -> i32;
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
+    fn allows_layout_and_paint_containment(&self, fragment_flags: FragmentFlags) -> bool;
+    fn has_layout_containment(&self, fragment_flags: FragmentFlags) -> bool;
+    fn containment_establishes_containing_block(&self, fragment_flags: FragmentFlags) -> bool;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
@@ -636,17 +639,65 @@ impl ComputedValuesExt for ComputedValues {
         }
     }
 
+    /// <https://drafts.csswg.org/css-contain-2/#containment-layout>
+    /// <https://drafts.csswg.org/css-contain-2/#containment-paint>
+    /// A non-atomic inline or internal table box other than a cell is excluded.
+    fn allows_layout_and_paint_containment(&self, fragment_flags: FragmentFlags) -> bool {
+        !self.is_inline_box(fragment_flags) &&
+            !matches!(
+                self.get_box().display.inside(),
+                stylo::DisplayInside::TableColumn |
+                    stylo::DisplayInside::TableColumnGroup |
+                    stylo::DisplayInside::TableRow |
+                    stylo::DisplayInside::TableRowGroup |
+                    stylo::DisplayInside::TableHeaderGroup |
+                    stylo::DisplayInside::TableFooterGroup
+            )
+    }
+
+    fn has_layout_containment(&self, fragment_flags: FragmentFlags) -> bool {
+        self.get_box().contain.contains(stylo::Contain::LAYOUT) &&
+            self.allows_layout_and_paint_containment(fragment_flags)
+    }
+
+    /// Will-change anticipates the stacking context and containing block,
+    /// but does not apply the clip or isolate floats.
+    fn containment_establishes_containing_block(&self, fragment_flags: FragmentFlags) -> bool {
+        (self
+            .get_box()
+            .contain
+            .intersects(stylo::Contain::LAYOUT | stylo::Contain::PAINT) ||
+            self
+                .get_will_change()
+                .bits
+                .contains(WillChangeBits::CONTAIN)) &&
+            self.allows_layout_and_paint_containment(fragment_flags)
+    }
+
     /// Get the effective overflow of this box. The property only applies to block containers,
     /// flex containers, and grid containers. And some box types only accept a few values.
     /// <https://www.w3.org/TR/css-overflow-3/#overflow-control>
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow {
         // https://www.w3.org/TR/css-overflow-3/#overflow-propagation
         // The element from which the value is propagated must then have a used overflow value of visible.
-        if fragment_flags.contains(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT) {
-            return AxesOverflow::default();
-        }
+        let mut overflow =
+            if fragment_flags.contains(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT) {
+                AxesOverflow::default()
+            } else {
+                AxesOverflow::from(self)
+            };
 
-        let mut overflow = AxesOverflow::from(self);
+        // Contained paint clips at the overflow clip edge without making the
+        // box scrollable. Keep any existing scroll container intact.
+        if self.get_box().contain.contains(stylo::Contain::PAINT) &&
+            self.allows_layout_and_paint_containment(fragment_flags) &&
+            !overflow.establishes_scroll_container()
+        {
+            return AxesOverflow {
+                x: Overflow::Clip,
+                y: Overflow::Clip,
+            };
+        }
 
         // From <https://www.w3.org/TR/css-overflow-4/#overflow-control>:
         // "On replaced elements, the used values of all computed values other than visible is clip."
@@ -721,11 +772,13 @@ impl ComputedValuesExt for ComputedValues {
         //    used value of the contain property, such as content-visibility:
         //    hidden.
         //
-        // TODO: Support `mask-image`, `mask-border-source`, and `contain`.
+        // TODO: Support `mask-image` and `mask-border-source`.
         let effects = self.get_effects();
         let overflow = self.effective_overflow(fragment_flags);
         if !matches!(overflow.x, Overflow::Visible | Overflow::Clip) ||
             !matches!(overflow.y, Overflow::Visible | Overflow::Clip) ||
+            (self.get_box().contain.contains(stylo::Contain::PAINT) &&
+                self.allows_layout_and_paint_containment(fragment_flags)) ||
             effects.opacity < 1.0 ||
             !effects.filter.0.is_empty() ||
             !effects.clip.is_auto() ||
@@ -745,8 +798,17 @@ impl ComputedValuesExt for ComputedValues {
     ///
     /// NOTE: This should be kept in sync with the checks in `impl
     /// TElement::compute_layout_damage` for `ServoLayoutElement` in
-    /// `components/script/layout_dom/element.rs`.
+    /// `components/script/layout_dom/servo_dangerous_style_element.rs`.
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool {
+        if self
+            .get_box()
+            .contain
+            .intersects(stylo::Contain::LAYOUT | stylo::Contain::PAINT) &&
+            self.allows_layout_and_paint_containment(fragment_flags)
+        {
+            return true;
+        }
+
         if self.establishes_scroll_container(fragment_flags) {
             return true;
         }
@@ -790,6 +852,10 @@ impl ComputedValuesExt for ComputedValues {
 
     /// Returns true if this fragment establishes a new stacking context and false otherwise.
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool {
+        if self.containment_establishes_containing_block(fragment_flags) {
+            return true;
+        }
+
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would create a stacking context on the element,
         // > specifying that property in will-change must create a stacking context on the element.
@@ -947,6 +1013,10 @@ impl ComputedValuesExt for ComputedValues {
         &self,
         fragment_flags: FragmentFlags,
     ) -> bool {
+        if self.containment_establishes_containing_block(fragment_flags) {
+            return true;
+        }
+
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would cause the element to generate a
         // > containing block for fixed positioned elements, specifying that property in will-change

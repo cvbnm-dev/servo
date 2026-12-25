@@ -16,6 +16,7 @@ use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::specified::align::AlignFlags;
+use style::values::specified::box_::{Contain, DisplayInside};
 use style_traits::CSSPixel;
 
 use crate::containing_block::{
@@ -27,11 +28,12 @@ use crate::flow::CollapsibleWithParentStartMargin;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
     BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, Fragment, FragmentChildren,
-    FragmentStatus, SpecificLayoutInfo, WithLogicalRect,
+    FragmentFlags, FragmentStatus, SpecificLayoutInfo, WithLogicalRect,
 };
 use crate::geom::{LogicalRect, LogicalSides1D};
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
+use crate::style_ext::ComputedValuesExt;
 use crate::traversal::ElementDamageSet;
 
 /// A box tree node that handles containing information about style and the original DOM
@@ -94,6 +96,26 @@ impl LayoutBoxBase {
         self.subtree_size.load(Ordering::Relaxed)
     }
 
+    /// Flow and flex boxes with size containment are sized as if empty.
+    /// Replaced boxes have separate natural size rules and an empty grid
+    /// can still have explicit tracks.
+    /// <https://drafts.csswg.org/css-contain-2/#containment-size>
+    fn contains_size_axis(&self, axis: Contain) -> bool {
+        let box_style = self.style.get_box();
+        let flags = self.base_fragment_info.flags;
+        box_style.contain.contains(axis) &&
+            !flags.intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET) &&
+            !self.style.is_inline_box(flags) &&
+            matches!(
+                box_style.display.inside(),
+                DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex
+            )
+    }
+
+    pub(crate) fn contains_block_size(&self) -> bool {
+        self.contains_size_axis(Contain::BLOCK_SIZE)
+    }
+
     /// Get the inline content sizes of a box tree node that extends this [`LayoutBoxBase`], fetch
     /// the result from a cache when possible.
     pub(crate) fn inline_content_sizes(
@@ -102,6 +124,13 @@ impl LayoutBoxBase {
         constraint_space: &ConstraintSpace,
         layout_box: &impl ComputeInlineContentSizes,
     ) -> InlineContentSizesResult {
+        if self.contains_size_axis(Contain::INLINE_SIZE) {
+            return InlineContentSizesResult {
+                sizes: Au(0).into(),
+                depends_on_block_constraints: false,
+            };
+        }
+
         let mut cache = self.cached_inline_content_size.borrow_mut();
         if let Some(cached_inline_content_size) = cache.as_ref() {
             let (previous_cb_maybe_quirky_block_size, had_quirky_block_size, result) =

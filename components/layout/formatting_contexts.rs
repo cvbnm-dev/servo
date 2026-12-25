@@ -653,7 +653,13 @@ impl IndependentFormattingContext {
             required = ?containing_block_for_children.size,
         );
         let mut child_positioning_context = PositioningContext::default();
-        let result = self.layout_without_caching(
+        // Resolve against empty content before alignment or flex layout can
+        // use the child sizes. LazySize still honors explicit sizes and limits.
+        let contains_block_size = self.base.contains_block_size();
+        if contains_block_size {
+            lazy_block_size.resolve(Au::zero);
+        }
+        let mut result = self.layout_without_caching(
             layout_context,
             &mut child_positioning_context,
             containing_block_for_children,
@@ -661,6 +667,18 @@ impl IndependentFormattingContext {
             preferred_aspect_ratio,
             lazy_block_size,
         );
+        if contains_block_size {
+            result.content_block_size = Au::zero();
+        }
+        // A layout containment box exports no content baseline. Its parent
+        // synthesizes one from the box instead, even on a cache hit.
+        // <https://drafts.csswg.org/css-contain-2/#containment-layout>
+        if self
+            .style()
+            .has_layout_containment(self.base_fragment_info().flags)
+        {
+            result.baselines = Default::default();
+        }
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
             &child_positioning_context,

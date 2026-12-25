@@ -64,6 +64,19 @@ impl HTMLTableSectionElement {
 }
 
 impl HTMLTableSectionElementMethods<crate::DomTypeHolder> for HTMLTableSectionElement {
+    // https://html.spec.whatwg.org/multipage/#htmltablesectionelement
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    make_getter!(Ch, "char");
+    make_setter!(SetCh, "char");
+
+    make_getter!(ChOff, "charoff");
+    make_setter!(SetChOff, "charoff");
+
+    make_getter!(VAlign, "valign");
+    make_setter!(SetVAlign, "valign");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-tbody-rows>
     fn Rows(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         HTMLCollection::new_with_filter_fn(
