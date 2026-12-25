@@ -39,6 +39,10 @@ pub(crate) struct HTMLObjectElement {
 }
 
 impl HTMLObjectElement {
+    pub(crate) fn represents_image(&self) -> bool {
+        self.image.borrow().is_some()
+    }
+
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,

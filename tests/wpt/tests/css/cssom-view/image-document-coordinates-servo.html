@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Image coordinates use the untransformed border box in document space</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#extensions-to-the-htmlimageelement-interface">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const image = new Image(25, 18);
+  image.style.cssText = "position:absolute; left:31px; top:47px";
+  assert_array_equals([image.x, image.y], [0, 0]);
+  document.body.append(image);
+  t.add_cleanup(() => image.remove());
+  assert_array_equals([image.x, image.y], [31, 47]);
+  image.style.position = "fixed";
+  assert_equals(image.offsetParent, null);
+  assert_array_equals([image.x, image.y], [31, 47]);
+  image.style.display = "none";
+  assert_array_equals([image.x, image.y], [0, 0]);
+}, "The image reports zero when detached or without a layout box");
+
+test(t => {
+  const parent = document.createElement("div");
+  parent.style.cssText = "position:absolute; left:23px; top:29px; border:3px solid; transform:translate(7px, 11px)";
+  const image = new Image(25, 18);
+  image.style.cssText = "position:absolute; left:13px; top:17px; border:2px solid; transform:translate(19px, 21px)";
+  parent.append(image);
+  document.body.append(parent);
+  t.add_cleanup(() => parent.remove());
+  assert_array_equals([image.offsetLeft, image.offsetTop], [13, 17]);
+  assert_array_equals([image.x, image.y], [39, 49]);
+  parent.style.left = "43px";
+  assert_equals(image.x, 59);
+}, "The image uses the document origin, including ancestor borders and ignoring transforms");
+
+test(t => {
+  const image = new Image(25, 18);
+  image.style.cssText = "position:absolute; left:150vw; top:150vh";
+  document.body.append(image);
+  t.add_cleanup(() => { window.scrollTo(0, 0); image.remove(); });
+  const position = [image.x, image.y];
+  assert_array_equals(position, [Math.round(innerWidth * 1.5), Math.round(innerHeight * 1.5)]);
+  window.scrollTo(10, 15);
+  assert_array_equals([window.scrollX, window.scrollY], [10, 15]);
+  assert_array_equals([image.x, image.y], position);
+}, "Scrolling the viewport leaves the image's document coordinates unchanged");
+
+for (const position of ["absolute", "fixed"]) {
+  test(t => {
+    const container = document.createElement("div");
+    container.style.cssText = "transform:translate(30px,40px);border:3px solid";
+    const wrapper = document.createElement("div");
+    const image = new Image(5, 5);
+    image.style.cssText = "left:5px;top:7px;position:" + position;
+    wrapper.append(image);
+    container.append(wrapper);
+    document.body.append(container);
+    t.add_cleanup(() => container.remove());
+    assert_equals(image.offsetParent, container);
+    assert_array_equals([image.offsetLeft, image.offsetTop], [5, 7]);
+    wrapper.style.position = "relative";
+    assert_equals(image.offsetParent, position === "fixed" ? container : wrapper);
+    container.style.transform = "none";
+    assert_equals(image.offsetParent, position === "fixed" ? null : wrapper);
+  }, position + " image tracks changes to its containing block");
+}
+</script>

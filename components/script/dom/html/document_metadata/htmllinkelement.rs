@@ -76,6 +76,7 @@ pub(crate) struct HTMLLinkElement {
     htmlelement: HTMLElement,
     /// The relations as specified by the "rel" attribute
     rel_list: MutNullableDom<DOMTokenList>,
+    sizes: MutNullableDom<DOMTokenList>,
 
     /// The link relations as they are used in practice.
     ///
@@ -124,6 +125,7 @@ impl HTMLLinkElement {
         HTMLLinkElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             rel_list: Default::default(),
+            sizes: Default::default(),
             relations: Cell::new(LinkRelations::empty()),
             parser_inserted: Cell::new(creator.is_parser_created()),
             stylesheet: DomRefCell::new(None),
@@ -451,7 +453,9 @@ impl VirtualMethods for HTMLLinkElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match name {
-            &local_name!("rel") => AttrValue::from_serialized_tokenlist(value.into()),
+            &local_name!("rel") | &local_name!("sizes") => {
+                AttrValue::from_serialized_tokenlist(value.into())
+            },
             _ => self
                 .super_type()
                 .unwrap()
@@ -1152,6 +1156,12 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-link-imagesrcset
     make_url_setter!(SetImageSrcset, "imagesrcset");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-link-sizes>
+    fn Sizes(&self, cx: &mut js::context::JSContext) -> DomRoot<DOMTokenList> {
+        self.sizes
+            .or_init(|| DOMTokenList::new(cx, self.upcast(), &local_name!("sizes"), None))
+    }
 
     // https://html.spec.whatwg.org/multipage/#dom-link-imagesizes
     make_getter!(ImageSizes, "imagesizes");

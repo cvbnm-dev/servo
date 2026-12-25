@@ -68,6 +68,7 @@ use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmlframesetelement::HTMLFrameSetElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
+use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
@@ -1173,6 +1174,33 @@ impl HTMLElement {
 }
 
 impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-draggable>
+    fn Draggable(&self) -> bool {
+        let value = self.element.get_string_attribute(&local_name!("draggable"));
+        if value.str().eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if value.str().eq_ignore_ascii_case("false") {
+            return false;
+        }
+        match self.element.local_name() {
+            &local_name!("img") => true,
+            &local_name!("a") => self.element.has_attribute(&local_name!("href")),
+            _ => self
+                .downcast::<HTMLObjectElement>()
+                .is_some_and(HTMLObjectElement::represents_image),
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-draggable>
+    fn SetDraggable(&self, cx: &mut JSContext, value: bool) {
+        self.element.set_string_attribute(
+            cx,
+            &local_name!("draggable"),
+            DOMString::from_static(if value { "true" } else { "false" }),
+        );
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
     fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
         self.style_decl.or_init(|| {

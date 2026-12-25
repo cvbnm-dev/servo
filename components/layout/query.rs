@@ -601,7 +601,6 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
     //  * The element does not have an associated CSS layout box.
     //  * The element is the root element.
     //  * The element is the HTML body element.
-    //  * The element’s computed value of the position property is fixed.
     let fragment = node.fragments_for_pseudo(None).first().cloned()?;
     let flags = fragment.base()?.flags;
     if flags.intersects(
@@ -610,19 +609,12 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    if fragment
+    // A fixed element has no offset parent only when its containing block
+    // is the viewport. Skip positioned ancestors that do not contain it.
+    let fixed = fragment
         .retrieve_box_fragment()
-        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
-    {
-        return None;
-    }
+        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed);
 
-    // 2.  Return the nearest ancestor element of the element for which at least one of
-    //     the following is true and terminate this algorithm if such an ancestor is found:
-    //  * The computed value of the position property is not static.
-    //  * It is the HTML body element.
-    //  * The computed value of the position property of the element is static and the
-    //    ancestor is one of the following HTML elements: td, th, or table.
     let mut maybe_parent_node = unsafe { node.dangerous_dom_parent() };
     while let Some(parent_node) = maybe_parent_node {
         maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
@@ -632,24 +624,22 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
                 continue;
             };
 
-            let grandparent_fragment =
-                maybe_parent_node.and_then(|node| node.fragments_for_pseudo(None).first().cloned());
-
-            if parent_fragment.style().get_box().position != Position::Static {
-                return Some(OffsetParentFragments {
-                    parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
-                });
-            }
-
             let flags = parent_fragment.base.flags;
-            if flags.intersects(
-                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
-                    FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
-            ) {
+            let style = parent_fragment.style();
+            let is_offset_parent = if fixed {
+                style.establishes_containing_block_for_all_descendants(flags)
+            } else {
+                style.establishes_containing_block_for_absolute_descendants(flags) ||
+                    flags.intersects(
+                        FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
+                            FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
+                    )
+            };
+            if is_offset_parent {
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
+                    grandparent: maybe_parent_node
+                        .and_then(|node| node.fragments_for_pseudo(None).first().cloned()),
                 });
             }
         }
@@ -691,12 +681,15 @@ pub fn process_offset_parent_query(
     });
     border_box = border_box.translate(cumulative_sticky_offsets.unwrap_or_default());
 
+    let document_origin = border_box.origin;
+
     // 2.  If the offsetParent of the element is null return the x-coordinate of the left
     //     border edge of the first CSS layout box associated with the element, relative to
     //     the initial containing block origin, ignoring any transforms that apply to the
     //     element and its ancestors, and terminate this algorithm.
     let Some(offset_parent_fragment) = offset_parent_fragments(node) else {
         return Some(OffsetParentResponse {
+            document_origin,
             node_address: None,
             rect: border_box,
         });
@@ -758,6 +751,7 @@ pub fn process_offset_parent_query(
     border_box = border_box.translate(-parent_offset_rect.origin.to_vector());
 
     Some(OffsetParentResponse {
+        document_origin,
         node_address: parent_fragment.base.tag.map(|tag| tag.node.into()),
         rect: border_box,
     })
