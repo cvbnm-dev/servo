@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS zoom and element client and scroll dimensions</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-clientwidth">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function mount(t) {
+  const parent = document.createElement("div");
+  const box = document.createElement("div");
+  parent.append(box);
+  document.body.append(parent);
+  t.add_cleanup(() => parent.remove());
+  return box;
+}
+
+test(t => {
+  const box = mount(t);
+  box.style.cssText = "box-sizing:content-box; width:44px; height:20px; padding:4px 2px; border:solid; border-width:2px 4px";
+  box.parentNode.style.zoom = 2;
+  box.style.zoom = 2;
+  for (const factor of [4, 2, 1]) {
+    assert_equals(box.getBoundingClientRect().width, 56 * factor);
+    assert_array_equals([box.clientLeft, box.clientTop, box.clientWidth, box.clientHeight],
+                        [4, 2, 48, 28]);
+    if (factor === 4) box.parentNode.style.zoom = 1;
+    if (factor === 2) box.style.zoom = 1;
+  }
+}, "Nested zoom scales the rendered box and leaves client borders and padding in local CSS pixels");
+
+test(t => {
+  const box = mount(t);
+  box.style.cssText = "width:50px; height:40px; overflow:hidden; zoom:2";
+  const child = document.createElement("div");
+  child.style.cssText = "width:90px; height:70px; zoom:3";
+  box.append(child);
+  assert_array_equals([box.scrollWidth, box.scrollHeight], [270, 210]);
+  child.style.zoom = 1;
+  assert_array_equals([box.scrollWidth, box.scrollHeight], [90, 70]);
+  box.style.zoom = 0.5;
+  assert_array_equals([box.scrollWidth, box.scrollHeight], [90, 70]);
+}, "Scroll dimensions retain descendant zoom and exclude the scroller's effective zoom");
+
+test(t => {
+  const box = mount(t);
+  box.style.cssText = "width:101px; height:67px; zoom:0.5";
+  assert_equals(box.getBoundingClientRect().width, 50.5);
+  assert_array_equals([box.clientWidth, box.clientHeight, box.scrollWidth, box.scrollHeight],
+                      [101, 67, 101, 67]);
+}, "Client and scroll sizes are unzoomed before integer rounding");
+
+test(t => {
+  const box = mount(t);
+  box.style.cssText = "width:101.6px; height:61.6px; border:1.6px solid; zoom:1.25";
+  assert_equals(box.getBoundingClientRect().width, 131);
+  assert_array_equals([box.clientWidth, box.clientHeight, box.scrollWidth, box.scrollHeight],
+                      [102, 62, 102, 62]);
+}, "Fractional unzoomed borders do not change the rounding of client dimensions");
+</script>

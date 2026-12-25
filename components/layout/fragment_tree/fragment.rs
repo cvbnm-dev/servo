@@ -339,7 +339,7 @@ impl Fragment {
         }
     }
 
-    pub(crate) fn client_rect(&self) -> Rect<i32, CSSPixel> {
+    pub(crate) fn client_rect(&self, unzoom: bool) -> Rect<i32, CSSPixel> {
         let Some(fragment) = self.retrieve_box_fragment() else {
             return Rect::zero();
         };
@@ -365,6 +365,18 @@ impl Fragment {
             rect.origin = PhysicalPoint::new(fragment.border().left, fragment.border().top);
             rect
         };
+
+        // CSSOM exposes local dimensions. Unzoom before rounding and keep
+        // a fractional border from changing the rounded padding size.
+        let zoom = fragment.style().effective_zoom;
+        if unzoom && !zoom.is_one() {
+            let to_px = |value: Au| zoom.unzoom(value.to_f32_px());
+            return Rect::new(
+                rect.origin.map(to_px).round(),
+                rect.size.to_vector().map(to_px).to_size().round(),
+            )
+            .to_i32();
+        }
 
         let rect = Rect::new(
             Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),

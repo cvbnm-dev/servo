@@ -384,7 +384,11 @@ pub trait Layout {
         &self,
         ranges: &FxHashMap<OpaqueNode, RangeAny<Utf32CodeUnits>>,
     ) -> FxHashMap<OpaqueNode, CSSPixelRectVec>;
-    fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
+    fn query_client_rect(
+        &self,
+        node: TrustedNodeAddress,
+        unzoom: bool,
+    ) -> Rect<i32, CSSPixel>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
@@ -413,7 +417,11 @@ pub trait Layout {
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
     ) -> Option<ServoArc<Font>>;
-    fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<i32, CSSPixel>;
+    fn query_scrolling_area(
+        &self,
+        node: Option<TrustedNodeAddress>,
+        unzoom: bool,
+    ) -> Rect<i32, CSSPixel>;
     /// Find the closest character offset of the point within descendants of the given
     /// node, if it has text content. This works even if the point is outside of all of
     /// the layout boxes of the node.

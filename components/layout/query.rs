@@ -43,7 +43,7 @@ use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
 use style::traversal::resolve_style;
 use style::values::computed::transform::Matrix3D;
-use style::values::computed::{Float, Size};
+use style::values::computed::{CSSPixelLength, Float, Size, Zoom};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
@@ -154,10 +154,10 @@ pub(crate) fn process_box_areas_request(
         .collect()
 }
 
-pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {
+pub fn process_client_rect_request(node: ServoLayoutNode<'_>, unzoom: bool) -> Rect<i32, CSSPixel> {
     node.fragments_for_pseudo(None)
         .first()
-        .map(Fragment::client_rect)
+        .map(|fragment| fragment.client_rect(unzoom))
         .unwrap_or_default()
 }
 
@@ -185,17 +185,26 @@ pub fn process_node_scroll_area_request(
     layout_thread: &LayoutThread,
     requested_node: Option<ServoLayoutNode<'_>>,
     fragment_tree: Option<Rc<FragmentTree>>,
+    unzoom: bool,
 ) -> Rect<i32, CSSPixel> {
     let Some(tree) = fragment_tree else {
         return Rect::zero();
     };
 
+    // Scroll clamping uses layout pixels. CSSOM only removes the scroller's
+    // effective zoom, preserving any additional zoom on its descendants.
+    let mut zoom = Zoom::ONE;
     let rect = match requested_node {
-        Some(node) => node
-            .fragments_for_pseudo(None)
-            .first()
-            .map(|fragment| fragment.scrolling_area(layout_thread))
-            .unwrap_or_default(),
+        Some(node) => {
+            let fragments = node.fragments_for_pseudo(None);
+            let Some(fragment) = fragments.first() else {
+                return Rect::zero();
+            };
+            if unzoom && let Some(box_fragment) = fragment.retrieve_box_fragment() {
+                zoom = box_fragment.style().effective_zoom;
+            }
+            fragment.scrolling_area(layout_thread)
+        },
         None => tree
             .scrollable_overflow()
             .union(&tree.initial_containing_block),
@@ -204,9 +213,10 @@ pub fn process_node_scroll_area_request(
     // Note that with `Rect::round()`, the resulting size would depend on
     // the position (and change when both the origin and size are not whole
     // integers). To avoid that, round origin and size separately.
+    let to_px = |value: Au| zoom.unzoom(value.to_f32_px());
     Rect::new(
-        rect.origin.map(Au::to_f32_px).round(),
-        rect.size.to_vector().map(Au::to_f32_px).to_size().round(),
+        rect.origin.map(to_px).round(),
+        rect.size.to_vector().map(to_px).to_size().round(),
     )
     .to_i32()
 }
@@ -315,6 +325,10 @@ pub fn process_resolved_style_request(
     // properties we might need to walk the Fragment tree to figure those out. We always
     // fall back to returning the computed value.
 
+    // Stylo unzooms computed values. Used lengths from layout need the
+    // same conversion before they are exposed through getComputedStyle.
+    let css_length = |px| CSSPixelLength::new(style.effective_zoom.unzoom(px)).to_css_string();
+
     // For line height, the resolved value is the computed value if it
     // is "normal" and the used value otherwise.
     if longhand_id == LonghandId::LineHeight {
@@ -324,8 +338,8 @@ pub fn process_resolved_style_request(
             // There could be a fragment, but it's only interesting for `min-width` and `min-height`,
             // so just pass None.
             LineHeight::Normal => computed_style(None),
-            LineHeight::Number(value) => (font_size * value.0).to_css_string(),
-            LineHeight::Length(value) => value.0.to_css_string(),
+            LineHeight::Number(value) => css_length((font_size * value.0).px()),
+            LineHeight::Length(value) => css_length(value.0.px()),
         };
     }
 
@@ -350,13 +364,17 @@ pub fn process_resolved_style_request(
                 initial_containing_block,
             )
         {
-            match longhand_id {
-                LonghandId::Top => return insets.top.to_css_string(),
-                LonghandId::Right => return insets.right.to_css_string(),
-                LonghandId::Bottom => return insets.bottom.to_css_string(),
-                LonghandId::Left => return insets.left.to_css_string(),
+            let inset = match longhand_id {
+                LonghandId::Top => insets.top,
+                LonghandId::Right => insets.right,
+                LonghandId::Bottom => insets.bottom,
+                LonghandId::Left => insets.left,
                 _ => unreachable!("Should be impossible by matches! above"),
-            }
+            };
+            return match inset {
+                AuOrAuto::LengthPercentage(length) => css_length(length.to_f32_px()),
+                AuOrAuto::Auto => inset.to_css_string(),
+            };
         }
 
         // If we can compute the string do it, but otherwise fallback to a cruder
@@ -411,7 +429,7 @@ pub fn process_resolved_style_request(
                 .map(|fragment| fragment.padding())
                 .unwrap_or_default()
         });
-        match longhand_id {
+        let length = match longhand_id {
             LonghandId::Width if resolved_size_should_be_used_value(fragment) => {
                 content_rect.size.width
             },
@@ -427,8 +445,8 @@ pub fn process_resolved_style_request(
             LonghandId::PaddingLeft => padding.left,
             LonghandId::PaddingRight => padding.right,
             _ => return computed_style(Some(fragment)),
-        }
-        .to_css_string()
+        };
+        css_length(length.to_f32_px())
     };
 
     node.fragments_for_pseudo(*pseudo)
@@ -594,11 +612,12 @@ impl OffsetParentFragments {
             .and_then(|grandparent| grandparent.retrieve_box_fragment())
     }
 }
-/// <https://www.w3.org/TR/2016/WD-cssom-view-1-20160317/#dom-htmlelement-offsetparent>
+/// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
 #[expect(unsafe_code)]
 fn offset_parent_fragments(
     node: ServoLayoutNode<'_>,
     fragment: &Fragment,
+    zoom: Zoom,
 ) -> Option<OffsetParentFragments> {
     // 1. If any of the following holds true return null and terminate this algorithm:
     //  * The element does not have an associated CSS layout box.
@@ -631,7 +650,8 @@ fn offset_parent_fragments(
             let is_offset_parent = if fixed {
                 style.establishes_containing_block_for_all_descendants(flags)
             } else {
-                style.establishes_containing_block_for_absolute_descendants(flags) ||
+                style.effective_zoom != zoom ||
+                    style.establishes_containing_block_for_absolute_descendants(flags) ||
                     flags.intersects(
                         FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
                             FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
@@ -697,17 +717,35 @@ fn offset_parent_response_for_fragments(
     });
     border_box = border_box.translate(cumulative_sticky_offsets.unwrap_or_default());
 
+    // Image x/y use document coordinates. Offset geometry uses local CSS
+    // pixels, so subtract the parent origin before undoing the target zoom.
     let document_origin = border_box.origin;
+    let zoom = fragment
+        .retrieve_box_fragment()
+        .map_or(Zoom::ONE, |fragment| fragment.style().effective_zoom);
+    let unzoom = |rect: Rect<Au, CSSPixel>| {
+        if zoom.is_one() {
+            return rect;
+        }
+        let scale = zoom.unzoom(1.0);
+        Rect::new(
+            rect.origin.map(|value| value.scale_by(scale)),
+            Size2D::new(
+                rect.size.width.scale_by(scale),
+                rect.size.height.scale_by(scale),
+            ),
+        )
+    };
 
     // 2.  If the offsetParent of the element is null return the x-coordinate of the left
     //     border edge of the first CSS layout box associated with the element, relative to
     //     the initial containing block origin, ignoring any transforms that apply to the
     //     element and its ancestors, and terminate this algorithm.
-    let Some(offset_parent_fragment) = offset_parent_fragments(node, fragment) else {
+    let Some(offset_parent_fragment) = offset_parent_fragments(node, fragment, zoom) else {
         return Some(OffsetParentResponse {
             document_origin,
             node_address: None,
-            rect: border_box,
+            rect: unzoom(border_box),
         });
     };
 
@@ -777,7 +815,7 @@ fn offset_parent_response_for_fragments(
     Some(OffsetParentResponse {
         document_origin,
         node_address: parent_fragment.base.tag.map(|tag| tag.node.into()),
-        rect: border_box,
+        rect: unzoom(border_box),
     })
 }
 

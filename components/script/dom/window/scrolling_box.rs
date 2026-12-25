@@ -127,7 +127,7 @@ impl ScrollingBox {
 
         let content_size = document
             .window()
-            .scrolling_area_query(cx, node_to_query)
+            .scrolling_area_query(cx, node_to_query, false)
             .size
             .to_f32()
             .cast_unit();
@@ -142,7 +142,7 @@ impl ScrollingBox {
 
         let size = match &self.target {
             ScrollingBoxSource::Element(element) => {
-                element.client_rect(cx).size.to_f32().cast_unit()
+                element.upcast::<Node>().client_rect(cx).size.to_f32().cast_unit()
             },
             ScrollingBoxSource::Viewport(document) => {
                 document.window().viewport_details().size.cast_unit()

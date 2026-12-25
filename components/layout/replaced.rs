@@ -21,7 +21,7 @@ use servo_url::ServoUrl;
 use style::Zero;
 use style::attr::AttrValue;
 use style::computed_values::object_fit::T as ObjectFit;
-use style::logical_geometry::{LogicalAxis, WritingMode};
+use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::url::ComputedUrl;
 use style::values::CSSFloat;
@@ -464,9 +464,10 @@ impl ReplacedContents {
             return (PhysicalSize::zero(), size.into());
         }
 
+        let natural_size = self.zoomed_natural_size(style);
         let natural_size = PhysicalSize::new(
-            self.natural_size.width.unwrap_or(size.width),
-            self.natural_size.height.unwrap_or(size.height),
+            natural_size.width.unwrap_or(size.width),
+            natural_size.height.unwrap_or(size.height),
         );
 
         let object_fit_size = self.natural_size.ratio.map_or(size, |width_over_height| {
@@ -719,45 +720,46 @@ impl ReplacedContents {
         }
     }
 
-    /// The inline size that would result from combining the natural size
-    /// and the default object size, but disregarding the specified size.
-    /// <https://drafts.csswg.org/css-images-3/#natural-dimensions>
-    /// <https://drafts.csswg.org/css-images-3/#default-object-size>
-    /// <https://drafts.csswg.org/css-images-3/#specified-size>
-    pub(crate) fn fallback_inline_size(&self, writing_mode: WritingMode) -> Au {
-        if writing_mode.is_horizontal() {
-            self.natural_size.width.unwrap_or_else(|| Au::from_px(300))
-        } else {
-            self.natural_size.height.unwrap_or_else(|| Au::from_px(150))
+    /// Natural dimensions are stored in CSS pixels. Convert them to layout
+    /// units using the current style, leaving the ratio and source metadata
+    /// unchanged. Specified CSS lengths already include effective zoom.
+    /// <https://drafts.csswg.org/css-viewport/#zoom-property>
+    fn zoomed_natural_size(&self, style: &ComputedValues) -> NaturalSizes {
+        let scale = |value: Au| value.scale_by(style.effective_zoom.value());
+        NaturalSizes {
+            width: self.natural_size.width.map(scale),
+            height: self.natural_size.height.map(scale),
+            ratio: self.natural_size.ratio,
         }
     }
 
-    /// The block size that would result from combining the natural size
-    /// and the default object size, but disregarding the specified size.
-    /// <https://drafts.csswg.org/css-images-3/#natural-dimensions>
+    /// Combine natural dimensions with the default object size, disregarding
+    /// any specified dimensions.
     /// <https://drafts.csswg.org/css-images-3/#default-object-size>
-    /// <https://drafts.csswg.org/css-images-3/#specified-size>
-    pub(crate) fn fallback_block_size(&self, writing_mode: WritingMode) -> Au {
-        if writing_mode.is_horizontal() {
-            self.natural_size.height.unwrap_or_else(|| Au::from_px(150))
-        } else {
-            self.natural_size.width.unwrap_or_else(|| Au::from_px(300))
-        }
+    fn fallback_size(&self, style: &ComputedValues) -> LogicalVec2<Au> {
+        let zoom = style.effective_zoom.value();
+        let size = self.zoomed_natural_size(style);
+        let size = PhysicalSize::new(
+            size.width.unwrap_or_else(|| Au::from_px(300).scale_by(zoom)),
+            size.height.unwrap_or_else(|| Au::from_px(150).scale_by(zoom)),
+        );
+        LogicalVec2::from_physical_size(&size, style.writing_mode)
     }
 
     pub(crate) fn logical_natural_sizes(
         &self,
-        writing_mode: WritingMode,
+        style: &ComputedValues,
     ) -> LogicalVec2<Option<Au>> {
-        if writing_mode.is_horizontal() {
+        let size = self.zoomed_natural_size(style);
+        if style.writing_mode.is_horizontal() {
             LogicalVec2 {
-                inline: self.natural_size.width,
-                block: self.natural_size.height,
+                inline: size.width,
+                block: size.height,
             }
         } else {
             LogicalVec2 {
-                inline: self.natural_size.height,
-                block: self.natural_size.width,
+                inline: size.height,
+                block: size.width,
             }
         }
     }
@@ -781,7 +783,7 @@ impl ReplacedContents {
             LogicalAxis::Block,
             preferred_aspect_ratio,
             &|| SizeConstraint::Definite(inline_size),
-            &|| self.fallback_block_size(writing_mode),
+            &|| self.fallback_size(&base.style).block,
         );
         let size = LogicalVec2 {
             inline: inline_size,
@@ -826,7 +828,7 @@ impl ComputeInlineContentSizes for ReplacedContents {
             LogicalAxis::Inline,
             constraint_space.preferred_aspect_ratio,
             &|| constraint_space.maybe_quirky_block_size,
-            &|| self.fallback_inline_size(constraint_space.style.writing_mode),
+            &|| self.fallback_size(constraint_space.style).inline,
         );
         InlineContentSizesResult {
             sizes: inline_content_size.into(),

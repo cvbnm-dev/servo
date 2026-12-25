@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Resolved lengths at nested CSS zoom levels</title>
+<link rel="help" href="https://drafts.csswg.org/css-viewport/#zoom-property">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const lineHeight of ["18px", "1.5"]) {
+  test(t => {
+    const parent = document.createElement("div");
+    const child = document.createElement("div");
+    document.body.append(parent);
+    parent.append(child);
+    t.add_cleanup(() => parent.remove());
+    child.style.cssText = "position:relative;top:6px;left:8px;margin:4px;padding:2px;" +
+                          "width:40px;height:20px;font-size:12px;line-height:" + lineHeight;
+    const style = getComputedStyle(child);
+    parent.style.zoom = "200%";
+    for (const zoom of [2, 0.5, 1]) {
+      child.style.zoom = zoom;
+      assert_equals(child.currentCSSZoom, 2 * zoom);
+      assert_equals(child.getBoundingClientRect().width, 44 * 2 * zoom);
+      assert_equals(style.width, "40px");
+      assert_equals(style.height, "20px");
+      assert_equals(style.top, "6px");
+      assert_equals(style.left, "8px");
+      assert_equals(style.marginTop, "4px");
+      assert_equals(style.paddingLeft, "2px");
+      assert_equals(style.lineHeight, "18px");
+    }
+  }, "Nested zoom keeps resolved lengths in CSS pixels with line-height " + lineHeight);
+}
+
+test(t => {
+  const box = document.createElement("div");
+  document.body.append(box);
+  t.add_cleanup(() => box.remove());
+  const style = getComputedStyle(box);
+  assert_equals(box.style.zoom, "");
+  box.style.zoom = "2";
+  assert_equals(box.style.getPropertyValue("zoom"), "2");
+  assert_equals(style.zoom, "2");
+  assert_equals(box.currentCSSZoom, 2);
+  box.style.setProperty("zoom", "0.5");
+  assert_equals(box.style.zoom, "0.5");
+  assert_equals(style.zoom, "0.5");
+  box.style.zoom = null;
+  assert_equals(box.style.getPropertyValue("zoom"), "");
+  assert_equals(style.zoom, "1");
+}, "The zoom accessor shares the declaration, updates live style and clears on null");
+</script>
