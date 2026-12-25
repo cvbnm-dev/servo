@@ -1402,6 +1402,7 @@ pub mod navigation_observation {
     pub enum Work {
         History, PushDone, ReplaceDone, ReadError, FrameLoad, FrameRemoval,
         ScriptStart, ScriptReturn, Microtask, JsJob,
+        Observe, MutationQueued, ObserverCall,
         Timeout, Interval, Rearm, Clear, TimeoutFire, IntervalFire,
         Returned, Failed, Truncated,
     }
@@ -1412,7 +1413,12 @@ pub mod navigation_observation {
     // is top level, and the engine operation. Keep navigation capacity
     // independent of frequent callbacks and microtasks.
     pub fn work(top: bool, kind: Work) {
+        work_with_window(|| top, kind);
+    }
+
+    pub fn work_with_window(top: impl FnOnce() -> bool, kind: Work) {
         if let Some(visit) = VISIT.get() {
+            let top = top();
             let mut visit = visit.lock().unwrap();
             let kind = match visit.activity.len() {
                 0..128 => kind,
@@ -1437,38 +1443,79 @@ pub mod navigation_observation {
         Navigation = 128,
     }
 
+    #[derive(Clone, Copy, PartialEq, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Target {
+        Top, Child, Inactive, Detached,
+    }
+
+    #[derive(Clone, Copy, PartialEq, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Change {
+        Class, Style, Hidden, Attribute, CharacterData,
+        AddText, ReplaceWithText, Add, Remove, Replace, Empty,
+    }
+
+    // One counter per distinct pair, in order of first occurrence.
+    // The two enums bound this vector to at most 4 * 11 entries.
+    type Changes = Vec<(Target, Change, u16)>;
+    type Call = (bool, bool, u8, Changes);
+
+    #[derive(Default)]
+    struct Effects {
+        mask: u8,
+        changes: Changes,
+    }
+
     thread_local! {
-        static EFFECTS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        static EFFECTS: std::cell::RefCell<Option<Effects>> = const { std::cell::RefCell::new(None) };
     }
 
     impl Effect {
         pub fn record(self) {
-            if let Some(mask) = EFFECTS.get() {
-                EFFECTS.set(Some(mask | self as u8));
-            }
+            EFFECTS.with_borrow_mut(|slot| {
+                if let Some(effects) = slot {
+                    effects.mask |= self as u8;
+                }
+            });
         }
+    }
+
+    // Only evaluate the engine's lazy mutation record inside a measured call.
+    // The classifier must not run script.
+    pub fn mutation(classify: impl FnOnce() -> (Target, Change)) {
+        EFFECTS.with_borrow_mut(|slot| {
+            let Some(effects) = slot else { return };
+            effects.mask |= Effect::Mutation as u8;
+            let (target, kind) = classify();
+            let existing = effects.changes.iter_mut().find(|(t, k, _)| *t == target && *k == kind);
+            if let Some((_, _, count)) = existing {
+                *count = count.saturating_add(1);
+            } else {
+                effects.changes.push((target, kind, 1));
+            }
+        });
     }
 
     // Restore an outer call even if a nested event loop unwinds.
-    struct Restore(Option<u8>);
+    struct Restore(Option<Effects>);
 
     impl Drop for Restore {
         fn drop(&mut self) {
-            EFFECTS.set(self.0);
+            EFFECTS.set(self.0.take());
         }
     }
-
-    type Call = (bool, bool, u8);
 
     pub fn window_timer<T>(top: bool, interval: bool, call: impl FnOnce() -> T) -> T {
         let Some(visit) = VISIT.get() else {
             return call();
         };
-        let _restore = Restore(EFFECTS.replace(Some(0)));
+        let _restore = Restore(EFFECTS.replace(Some(Effects::default())));
         let result = call();
+        let effects = EFFECTS.take().unwrap_or_default();
         let mut visit = visit.lock().unwrap();
         match visit.calls.len() {
-            0..64 => visit.calls.push(Some((top, interval, EFFECTS.get().unwrap_or_default()))),
+            0..64 => visit.calls.push(Some((top, interval, effects.mask, effects.changes))),
             64 => visit.calls.push(None),
             _ => {},
         }

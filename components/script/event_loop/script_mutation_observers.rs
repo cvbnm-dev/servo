@@ -82,6 +82,7 @@ impl ScriptMutationObservers {
             // Step 6.4 If records is not empty, then invoke mo’s callback with « records,
             // mo » and "report", and with callback this value mo.
             if !queue.is_empty() {
+                mo.note_work(embedder_traits::navigation_observation::Work::ObserverCall);
                 let _ = mo
                     .callback()
                     .Call_(cx, &**mo, queue, mo, ExceptionHandling::Report);
