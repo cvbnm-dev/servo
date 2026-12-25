@@ -91,6 +91,13 @@ pub(crate) struct ObserverOptions {
 }
 
 impl MutationObserver {
+    pub(crate) fn note_work(&self, kind: embedder_traits::navigation_observation::Work) {
+        use crate::dom::bindings::reflector::DomGlobal;
+        embedder_traits::navigation_observation::work_with_window(
+            || self.global().as_window().is_top_level(), kind,
+        );
+    }
+
     fn new_with_proto(
         cx: &mut JSContext,
         global: &Window,
@@ -206,7 +213,44 @@ impl MutationObserver {
     ) where
         F: FnOnce() -> Mutation<'a>,
     {
-        embedder_traits::navigation_observation::Effect::Mutation.record();
+        embedder_traits::navigation_observation::mutation(|| {
+            use crate::dom::bindings::inheritance::Castable;
+            use crate::dom::text::Text;
+            use embedder_traits::navigation_observation::{Change, Target};
+
+            let doc = target.owner_document_unrooted(cx.no_gc());
+            let scope = if !target.is_connected() {
+                Target::Detached
+            } else if !doc.is_fully_active() {
+                Target::Inactive
+            } else if doc.window().is_top_level() {
+                Target::Top
+            } else {
+                Target::Child
+            };
+            let change = match &*attr_type {
+                Mutation::Attribute { name, namespace, .. } if *namespace == ns!() => match &**name {
+                    "class" => Change::Class,
+                    "style" => Change::Style,
+                    "hidden" => Change::Hidden,
+                    _ => Change::Attribute,
+                },
+                Mutation::Attribute { .. } => Change::Attribute,
+                Mutation::CharacterData { .. } => Change::CharacterData,
+                Mutation::ChildList { added, removed, .. } => {
+                    let removed = !removed.unwrap_or_default().is_empty();
+                    match (added.unwrap_or_default(), removed) {
+                        ([], false) => Change::Empty,
+                        ([], true) => Change::Remove,
+                        ([node], false) if node.is::<Text>() => Change::AddText,
+                        ([node], true) if node.is::<Text>() => Change::ReplaceWithText,
+                        (_, false) => Change::Add,
+                        (_, true) => Change::Replace,
+                    }
+                },
+            };
+            (scope, change)
+        });
         // The target may have been adopted since its JS object was created.
         if !target
             .owner_window_unrooted(cx.no_gc())
@@ -342,6 +386,7 @@ impl MutationObserver {
                 .record_queue
                 .borrow_mut()
                 .push(Dom::from_ref(&*record));
+            observer.note_work(embedder_traits::navigation_observation::Work::MutationQueued);
             // Step 5.3 Append observer to the surrounding agent’s pending mutation observers.
             ScriptThread::mutation_observers().add_mutation_observer(&observer);
         }
@@ -430,6 +475,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
             child_list,
         };
 
+        self.note_work(embedder_traits::navigation_observation::Work::Observe);
         // Step 7. Replace the direct registration and its transient copies.
         self.remove_transient_observers(Some(target));
         if let Some(registered) = target
