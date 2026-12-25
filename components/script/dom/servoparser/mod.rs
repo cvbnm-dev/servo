@@ -1152,6 +1152,9 @@ impl ParserContext {
             MediaType::Html => self.load_html_document(cx, document),
             // Return the result of loading an XML document given navigationParams and type.
             MediaType::Xml => self.load_xml_document(cx, document),
+            // SVG in an iframe already has an XML parser. Keep the original
+            // bytes instead of synthesizing an HTML document with an img.
+            MediaType::Image if document.is_svg_document() => self.load_xml_document(cx, document),
             // Return the result of loading a text document given navigationParams and type.
             MediaType::JavaScript | MediaType::Text | MediaType::Css => {
                 self.load_text_document(cx, parser.expect("Must have a parser for text"))

@@ -33,6 +33,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::internalclosewatcher::InternalCloseWatcher;
 use crate::dom::readablestream::PipeTo;
 use crate::dom::request::Request;
+use crate::dom::scheduler::Scheduler;
 use crate::fetch::fetch::DeferredFetchRecordId;
 use crate::realms::enter_auto_realm;
 
@@ -54,6 +55,8 @@ pub(crate) enum AbortAlgorithm {
     FetchLater(#[no_trace] DeferredFetchRecordId),
     /// <https://html.spec.whatwg.org/multipage/#dom-closewatcher>
     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
+    /// <https://wicg.github.io/scheduling-apis/#dom-scheduler-posttask>
+    SchedulerTask(Dom<Scheduler>, u64),
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -175,6 +178,14 @@ impl AbortSignal {
         }
     }
 
+    /// Running or discarding a task ends the signal's ownership of that task.
+    pub(crate) fn remove_scheduler_task(&self, scheduler: &Scheduler, id: u64) {
+        self.abort_algorithms.borrow_mut().retain(|algorithm| {
+            !matches!(algorithm, AbortAlgorithm::SchedulerTask(owner, number)
+                if std::ptr::eq(&**owner, scheduler) && *number == id)
+        });
+    }
+
     /// Run a specific abort algorithm.
     pub(crate) fn run_abort_algorithm(
         &self,
@@ -205,6 +216,10 @@ impl AbortSignal {
                     removable_listener.listener.as_deref(),
                     &removable_listener.options,
                 );
+            },
+            AbortAlgorithm::SchedulerTask(scheduler, id) => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                scheduler.abort(cx, *id, reason.handle());
             },
             AbortAlgorithm::CloseWatcher(close_watcher) => {
                 close_watcher.destroy(cx.no_gc());

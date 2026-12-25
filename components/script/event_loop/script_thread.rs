@@ -750,6 +750,14 @@ impl ScriptThread {
         with_script_thread(|script_thread| script_thread.is_user_interacting.get())
     }
 
+    /// <https://wicg.github.io/scheduling-apis/#selecting-the-next-scheduler-task-queue-from-all-schedulers>
+    pub(crate) fn has_earlier_scheduler_task(&self, key: (usize, u64)) -> bool {
+        self.documents.borrow().iter().any(|(_, document)| {
+            document.is_fully_active() &&
+                document.owner_global().first_scheduler_task().is_some_and(|head| head < key)
+        })
+    }
+
     pub(crate) fn get_fully_active_document_ids(&self) -> FxHashSet<PipelineId> {
         self.documents
             .borrow()
@@ -1043,6 +1051,7 @@ impl ScriptThread {
     fn prepare_for_shutdown_inner(&self) {
         let docs = self.documents.borrow();
         for (_, document) in docs.iter() {
+            document.owner_global().clear_scheduler_tasks();
             document
                 .owner_global()
                 .task_manager()
@@ -1382,6 +1391,24 @@ impl ScriptThread {
         }
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#compute-deadline>
+    /// A newly requested animation frame or timer can shorten an idle period
+    /// even after the current callback has started.
+    pub(crate) fn idle_deadline(&self, limit: Instant) -> Instant {
+        let animating = self.documents.borrow().iter().any(|(_, doc)| {
+            doc.is_fully_active() && doc.has_active_request_animation_frame_callbacks()
+        });
+        let limit = if animating {
+            limit.min(Instant::now() + Duration::from_millis(16))
+        } else {
+            limit
+        };
+        self.timer_scheduler
+            .borrow()
+            .next_deadline()
+            .map_or(limit, |timer| timer.min(limit))
+    }
+
     /// Handle incoming messages from other tasks and the task queue.
     fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
@@ -1393,11 +1420,35 @@ impl ScriptThread {
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let mut event = self.receivers.recv(
-            &self.task_queue,
-            &self.timer_scheduler.borrow(),
-            &fully_active,
-        );
+        // Only start an idle period when the event loop would otherwise
+        // block. Preserve the normal selection path when nobody requested one.
+        let has_idle_requests =
+            !self.closing.load(Ordering::SeqCst)
+                && self.documents.borrow().iter().any(|(id, doc)| {
+                    fully_active.contains(&id) && doc.window().has_idle_callbacks()
+                });
+        let mut event = if has_idle_requests
+            && let Some(ready) = self.receivers.try_recv(&self.task_queue, &fully_active)
+        {
+            ready
+        } else {
+            if has_idle_requests {
+                let now = Instant::now();
+                let deadline = self.idle_deadline(now + Duration::from_millis(50));
+                if deadline > now {
+                    for (id, doc) in self.documents.borrow().iter() {
+                        if fully_active.contains(&id) && doc.window().has_idle_callbacks() {
+                            doc.window().start_idle_period(deadline);
+                        }
+                    }
+                }
+            }
+            self.receivers.recv(
+                &self.task_queue,
+                &self.timer_scheduler.borrow(),
+                &fully_active,
+            )
+        };
 
         loop {
             debug!("Handling event: {event:?}");
@@ -3683,6 +3734,12 @@ impl ScriptThread {
             .and_then(|charset| Encoding::for_label(charset.as_bytes()));
 
         let is_html_document = match content_type {
+            // A nested SVG navigation exposes an XML document to its container.
+            Some(ref mime)
+                if incomplete.parent_info.is_some() && mime.matches("image", "svg+xml") =>
+            {
+                IsHTMLDocument::NonHTMLDocument
+            },
             Some(ref mime) if mime.type_ == APPLICATION && mime.has_suffix("xml") => {
                 IsHTMLDocument::NonHTMLDocument
             },

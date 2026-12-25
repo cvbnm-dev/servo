@@ -6,8 +6,8 @@
 
 use std::borrow::ToOwned;
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::HashSet;
 use std::collections::hash_map::Entry;
+use std::collections::{HashSet, VecDeque};
 use std::default::Default;
 use std::ffi::c_void;
 use std::io::{Write, stderr, stdout};
@@ -112,7 +112,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint};
 
 use crate::dom::StatelessWorkletThreadPool;
-use crate::dom::bindings::callback::RootedCallback;
+use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
@@ -128,8 +128,8 @@ use crate::dom::bindings::codegen::Bindings::ReportingObserverBinding::Report;
 use crate::dom::bindings::codegen::Bindings::RequestBinding::{RequestInfo, RequestInit};
 use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
-    self, DeferredRequestInit, ScrollBehavior, ScrollToOptions, WindowMethods,
-    WindowPostMessageOptions,
+    self, DeferredRequestInit, IdleRequestCallback, IdleRequestOptions, ScrollBehavior,
+    ScrollToOptions, WindowMethods, WindowPostMessageOptions,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
     RequestOrUSVString, TrustedScriptOrString, TrustedScriptOrStringOrFunction,
@@ -203,7 +203,9 @@ use crate::dom::worklet::Worklet;
 use crate::dom::workletglobalscope::WorkletGlobalScopeType;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
-use crate::event_loop::timers::{IsInterval, OneshotTimers, TimerCallback};
+use crate::event_loop::timers::{
+    IsInterval, OneshotTimerCallback, OneshotTimerHandle, OneshotTimers, TimerCallback,
+};
 use crate::event_loop::webdriver_handlers::find_node_by_unique_id_in_document;
 use crate::fetch::fetch;
 use crate::fetch::network_listener::{ResourceTimingListener, submit_timing};
@@ -297,9 +299,18 @@ struct PendingLayoutImageAncillaryData {
     destination: LayoutImageDestination,
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+struct IdleRequest {
+    handle: u32,
+    callback: TracedCallback<IdleRequestCallback>,
+    timeout: Option<OneshotTimerHandle>,
+}
+
 #[dom_struct]
 pub(crate) struct Window {
     globalscope: GlobalScope,
+    idle_callback_id: Cell<u32>,
+    idle_callbacks: DomRefCell<VecDeque<IdleRequest>>,
     /// A `Weak` reference to this [`ScriptThread`] used to give to child [`Window`]s so
     /// they can more easily call methods on the [`ScriptThread`] without constantly having
     /// to pass it everywhere.
@@ -584,6 +595,8 @@ impl Window {
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
         self.current_state.set(WindowState::Zombie);
+        self.idle_callbacks.borrow_mut().clear();
+        self.as_global_scope().clear_scheduler_tasks();
         self.as_global_scope()
             .task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
@@ -623,6 +636,8 @@ impl Window {
         // Step 4 of https://html.spec.whatwg.org/multipage/#discard-a-document
         // Other steps performed when the `PipelineExit` message
         // is handled by the ScriptThread.
+        self.idle_callbacks.borrow_mut().clear();
+        self.as_global_scope().clear_scheduler_tasks();
         self.as_global_scope()
             .task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
@@ -1114,6 +1129,60 @@ impl Window {
     #[expect(unsafe_code)]
     pub(crate) fn maybe_gc(&self, cx: &mut JSContext) {
         unsafe { JS_MaybeGC(cx) };
+    }
+
+    pub(crate) fn has_idle_callbacks(&self) -> bool {
+        !self.idle_callbacks.borrow().is_empty() && self.is_alive() && !self.Closed()
+    }
+
+    /// <https://w3c.github.io/requestidlecallback/#start-an-idle-period-algorithm>
+    /// Offer one callback per idle opportunity, leaving later requests in FIFO
+    /// order until the event loop has checked for higher priority work again.
+    pub(crate) fn start_idle_period(&self, deadline: Instant) {
+        let Some(handle) = self.idle_callbacks.borrow().front().map(|r| r.handle) else {
+            return;
+        };
+        let this = Trusted::new(self);
+        self.as_global_scope()
+            .task_manager()
+            .idle_task_source()
+            .queue(task!(invoke_idle_callback: move |cx| {
+                if Instant::now() < deadline {
+                    this.root().invoke_idle_callback(cx, handle, Some(deadline));
+                }
+            }));
+    }
+
+    fn take_idle_callback(&self, handle: u32) -> Option<IdleRequest> {
+        let mut callbacks = self.idle_callbacks.borrow_mut();
+        let index = callbacks.iter().position(|r| r.handle == handle)?;
+        callbacks.remove(index)
+    }
+
+    /// <https://w3c.github.io/requestidlecallback/#invoke-idle-callbacks-algorithm>
+    /// The timer and the idle task race for the same entry. Take it before
+    /// running script so cancellation and reentrant requests see the new list.
+    pub(crate) fn invoke_idle_callback(
+        &self,
+        cx: &mut JSContext,
+        handle: u32,
+        deadline: Option<Instant>,
+    ) {
+        if !self.is_alive() || self.Closed() || !self.Document().is_fully_active() {
+            return;
+        }
+        let Some(request) = self.take_idle_callback(handle) else {
+            return;
+        };
+        let callback = request.callback.root(cx);
+        if deadline.is_some()
+            && let Some(timeout) = request.timeout
+        {
+            self.as_global_scope().unschedule_callback(timeout);
+        }
+        let deadline =
+            crate::dom::idledeadline::IdleDeadline::new(cx, self.as_global_scope(), deadline);
+        let _ = callback.Call__(cx, &deadline, ExceptionHandling::Report);
     }
 
     pub(crate) fn with_timers<T>(&self, f: impl FnOnce(&OneshotTimers) -> T) -> T {
@@ -1967,6 +2036,43 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-atob>
     fn Atob(&self, atob: DOMString) -> Fallible<DOMString> {
         base64_atob(atob)
+    }
+
+    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
+    fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<crate::dom::scheduler::Scheduler> {
+        self.as_global_scope().scheduler(cx)
+    }
+
+    /// <https://w3c.github.io/requestidlecallback/#dom-window-requestidlecallback>
+    fn RequestIdleCallback(
+        &self,
+        callback: RootedCallback<IdleRequestCallback>,
+        options: &IdleRequestOptions,
+    ) -> u32 {
+        let handle = self.idle_callback_id.get().wrapping_add(1);
+        self.idle_callback_id.set(handle);
+        if !self.is_alive() || self.Closed() {
+            return handle;
+        }
+        let timeout = (options.timeout > 0).then(|| {
+            self.as_global_scope().schedule_callback(
+                OneshotTimerCallback::IdleTimeout(handle),
+                Duration::from_millis(u64::from(options.timeout)),
+            )
+        });
+        self.idle_callbacks.borrow_mut().push_back(IdleRequest {
+            handle,
+            callback: callback.to_traced(),
+            timeout,
+        });
+        handle
+    }
+
+    /// <https://w3c.github.io/requestidlecallback/#dom-window-cancelidlecallback>
+    fn CancelIdleCallback(&self, handle: u32) {
+        if let Some(timeout) = self.take_idle_callback(handle).and_then(|r| r.timeout) {
+            self.as_global_scope().unschedule_callback(timeout);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
@@ -4336,6 +4442,8 @@ impl Window {
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
             current_event: MutNullableDom::new(None),
             trusted_types: Default::default(),
+            idle_callback_id: Cell::new(0),
+            idle_callbacks: Default::default(),
             reporting_observer_list: Default::default(),
             report_list: Default::default(),
             endpoints_list: Default::default(),

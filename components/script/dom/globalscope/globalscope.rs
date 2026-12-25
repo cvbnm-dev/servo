@@ -197,6 +197,9 @@ pub(crate) struct GlobalScope {
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
     indexeddb: MutNullableDom<IDBFactory>,
 
+    /// <https://wicg.github.io/scheduling-apis/#sec-windoworworkerglobalscope>
+    scheduler: MutNullableDom<crate::dom::scheduler::Scheduler>,
+
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map>
     worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
 
@@ -346,6 +349,7 @@ pub(crate) struct GlobalScope {
 impl GlobalScope {
     /// Terminate any ongoing fetches, close event source, and clear loaded script modules.
     pub(crate) fn tear_down(&self) {
+        self.clear_scheduler_tasks();
         self.fetch_group_mut().terminate(self);
         self.close_event_sources();
         if let Some(window) = self.downcast::<Window>() &&
@@ -432,6 +436,7 @@ impl GlobalScope {
             blob_state: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+            scheduler: Default::default(),
             indexeddb: Default::default(),
             worker_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             console_timers: DomRefCell::new(Default::default()),
@@ -3266,6 +3271,24 @@ impl GlobalScope {
                 ResolvedModule::new(base_url.to_owned(), specifier.to_owned(), specifier_url);
             // Step 4. Append record to global's resolved module set.
             self.resolved_module_set.borrow_mut().insert(record);
+        }
+    }
+
+    pub(crate) fn scheduler(
+        &self,
+        cx: &mut JSContext,
+    ) -> DomRoot<crate::dom::scheduler::Scheduler> {
+        self.scheduler
+            .or_init(|| crate::dom::scheduler::Scheduler::new(cx, self))
+    }
+
+    pub(crate) fn first_scheduler_task(&self) -> Option<(usize, u64)> {
+        self.scheduler.get()?.first_runnable()
+    }
+
+    pub(crate) fn clear_scheduler_tasks(&self) {
+        if let Some(scheduler) = self.scheduler.get() {
+            scheduler.clear();
         }
     }
 

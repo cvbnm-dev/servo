@@ -61,5 +61,10 @@ partial interface mixin WindowOrWorkerGlobalScope {
   [Pref="dom_serviceworker_enabled", SecureContext, SameObject] readonly attribute CacheStorage caches;
 };
 
+// https://wicg.github.io/scheduling-apis/#sec-windoworworkerglobalscope
+partial interface mixin WindowOrWorkerGlobalScope {
+  [Replaceable] readonly attribute Scheduler scheduler;
+};
+
 Window includes WindowOrWorkerGlobalScope;
 WorkerGlobalScope includes WindowOrWorkerGlobalScope;

@@ -528,6 +528,7 @@ impl WorkerGlobalScope {
 
     /// Clear various items when the worker event-loop shuts-down.
     pub(crate) fn clear_js_runtime(&self) {
+        self.upcast::<GlobalScope>().clear_scheduler_tasks();
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();
 
@@ -1157,6 +1158,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
             .structured_clone(cx, value, options, retval)
     }
 
+    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
+    fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<crate::dom::scheduler::Scheduler> {
+        self.upcast::<GlobalScope>().scheduler(cx)
+    }
+
     /// <https://www.w3.org/TR/trusted-types/#dom-windoworworkerglobalscope-trustedtypes>
     fn TrustedTypes(&self, cx: &mut JSContext) -> DomRoot<TrustedTypePolicyFactory> {
         self.trusted_types.or_init(|| {
@@ -1218,6 +1224,7 @@ impl WorkerGlobalScope {
 
         // Step 2. Set workerGlobal's closing flag to true. (This prevents any
         // further tasks from being queued.)
+        self.upcast::<GlobalScope>().clear_scheduler_tasks();
         self.closing.store(true, Ordering::SeqCst);
         self.upcast::<GlobalScope>()
             .task_manager()

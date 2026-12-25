@@ -19,7 +19,7 @@ interface HTMLIFrameElement : HTMLElement {
   [CEReactions] attribute DOMString loading;
   readonly attribute Document? contentDocument;
   readonly attribute WindowProxy? contentWindow;
-  // Document? getSVGDocument();
+  Document? getSVGDocument();
 
   // also has obsolete members
 };
@@ -28,8 +28,7 @@ interface HTMLIFrameElement : HTMLElement {
 partial interface HTMLIFrameElement {
   // [CEReactions]
   //         attribute DOMString align;
-  // [CEReactions]
-  //         attribute DOMString scrolling;
+  [CEReactions] attribute DOMString scrolling;
   [CEReactions]
            attribute DOMString frameBorder;
   [CEReactions]
