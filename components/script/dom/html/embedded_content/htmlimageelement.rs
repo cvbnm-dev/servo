@@ -1847,6 +1847,24 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-img-border
     make_setter!(SetBorder, "border");
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x>
+    fn X(&self, cx: &mut JSContext) -> i32 {
+        self.owner_window()
+            .offset_parent_response(cx, self.upcast())
+            .document_origin
+            .x
+            .to_nearest_px()
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y>
+    fn Y(&self, cx: &mut JSContext) -> i32 {
+        self.owner_window()
+            .offset_parent_response(cx, self.upcast())
+            .document_origin
+            .y
+            .to_nearest_px()
+    }
 }
 
 impl VirtualMethods for HTMLImageElement {

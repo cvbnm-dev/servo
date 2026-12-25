@@ -517,6 +517,8 @@ pub type PhysicalSides<U> = euclid::SideOffsets2D<U, CSSPixel>;
 
 #[derive(Clone, Default)]
 pub struct OffsetParentResponse {
+    /// First border box relative to the initial containing block, ignoring transforms.
+    pub document_origin: Point2D<Au, CSSPixel>,
     pub node_address: Option<UntrustedNodeAddress>,
     pub rect: Rect<Au, CSSPixel>,
 }

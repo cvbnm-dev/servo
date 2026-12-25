@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Ordered list and list item attribute reflection</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/grouping-content.html#the-ol-element">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/obsolete.html#HTMLOListElement-partial">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/obsolete.html#HTMLLIElement-partial">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<ol reversed start="-7"><li></li><li></li></ol>
+<script>
+test(() => {
+  const list = document.querySelector("ol");
+  assert_equals(list.start, -7);
+  list.start = 0;
+  assert_equals(list.getAttribute("start"), "0");
+  list.setAttribute("start", "invalid");
+  assert_equals(list.start, 1);
+  list.removeAttribute("start");
+  assert_equals(list.start, 1);
+}, "The start getter defaults to one even for reversed lists with multiple items");
+
+for (const name of ["reversed", "compact"]) {
+  test(() => {
+    const list = document.createElement("ol");
+    assert_false(list[name]);
+    list.setAttribute(name, "false");
+    assert_true(list[name]);
+    list[name] = false;
+    assert_false(list.hasAttribute(name));
+    list[name] = true;
+    assert_equals(list.getAttribute(name), "");
+  }, name + " reflects the presence of the corresponding attribute");
+}
+
+for (const name of ["ol", "li"]) {
+  test(() => {
+    const item = document.createElement(name);
+    assert_equals(item.type, "");
+    item.type = "i";
+    assert_equals(item.getAttribute("type"), "i");
+    item.setAttribute("type", "Unrecognized");
+    assert_equals(item.type, "Unrecognized");
+    item.removeAttribute("type");
+    assert_equals(item.type, "");
+  }, name + ".type preserves the attribute's case and unknown values");
+}
+</script>

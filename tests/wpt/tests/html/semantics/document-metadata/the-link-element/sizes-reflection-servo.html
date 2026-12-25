@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HTMLLinkElement sizes is a live DOMTokenList</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/semantics.html#dom-link-sizes">
+<link rel="help" href="https://dom.spec.whatwg.org/#interface-domtokenlist">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const link = document.createElement("link");
+  const sizes = link.sizes;
+  assert_true(sizes instanceof DOMTokenList);
+  assert_equals(sizes.length, 0);
+  assert_false(link.hasAttribute("sizes"));
+  link.setAttribute("sizes", " 16x16\t32x32 16x16 ");
+  assert_equals(link.sizes, sizes);
+  assert_equals(sizes.value, " 16x16\t32x32 16x16 ");
+  assert_array_equals(Array.from(sizes), ["16x16", "32x32"]);
+  link.removeAttribute("sizes");
+  assert_equals(sizes.length, 0);
+  assert_equals(sizes.value, "");
+}, "The same sizes list tracks raw attribute updates, ordered tokens and removal");
+
+test(() => {
+  const link = document.createElement("link");
+  const sizes = link.sizes;
+  link.imageSizes = "40vw";
+  link.sizes = "32x32 any";
+  assert_equals(link.sizes, sizes);
+  assert_equals(link.getAttribute("sizes"), "32x32 any");
+  sizes.add("16x16", "any");
+  assert_equals(link.getAttribute("sizes"), "32x32 any 16x16");
+  sizes.remove("32x32");
+  assert_equals(link.getAttribute("sizes"), "any 16x16");
+  assert_equals(link.imageSizes, "40vw");
+  assert_throws_js(TypeError, () => sizes.supports("any"));
+}, "Assignment forwards to value, and token changes leave imageSizes alone");
+
+test(() => {
+  const template = document.createElement("template");
+  template.innerHTML = '<link sizes="any 16x16 any">';
+  const link = template.content.firstElementChild;
+  const clone = link.cloneNode(false);
+  assert_array_equals(Array.from(link.sizes), ["any", "16x16"]);
+  assert_not_equals(link.sizes, clone.sizes);
+  clone.sizes.add("64x64");
+  assert_equals(clone.getAttribute("sizes"), "any 16x16 64x64");
+  assert_equals(link.getAttribute("sizes"), "any 16x16 any");
+}, "Parsed links and their clones have independent token lists");
+</script>

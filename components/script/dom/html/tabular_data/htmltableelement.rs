@@ -193,6 +193,25 @@ impl HTMLTableElement {
 }
 
 impl HTMLTableElementMethods<crate::DomTypeHolder> for HTMLTableElement {
+    // https://html.spec.whatwg.org/multipage/#htmltableelement
+    make_getter!(Border, "border");
+    fn SetBorder(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>().set_attribute(
+            cx,
+            &local_name!("border"),
+            AttrValue::from_u32(value.into(), 1),
+        );
+    }
+
+    make_getter!(Frame, "frame");
+    make_setter!(SetFrame, "frame");
+
+    make_getter!(Rules, "rules");
+    make_setter!(SetRules, "rules");
+
+    make_getter!(Summary, "summary");
+    make_setter!(SetSummary, "summary");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-table-rows>
     fn Rows(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         let filter = self.get_rows();

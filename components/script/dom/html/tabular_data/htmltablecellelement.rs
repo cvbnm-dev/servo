@@ -66,6 +66,34 @@ impl HTMLTableCellElement {
 }
 
 impl HTMLTableCellElementMethods<crate::DomTypeHolder> for HTMLTableCellElement {
+    // https://html.spec.whatwg.org/multipage/#htmltablecellelement
+    make_getter!(Headers, "headers");
+    make_setter!(SetHeaders, "headers");
+
+    make_enumerated_getter!(Scope, "scope", "row" | "col" | "rowgroup" | "colgroup",);
+    make_setter!(SetScope, "scope");
+
+    make_getter!(Abbr, "abbr");
+    make_setter!(SetAbbr, "abbr");
+
+    make_bool_getter!(NoWrap, "nowrap");
+    make_bool_setter!(SetNoWrap, "nowrap");
+
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    make_getter!(Axis, "axis");
+    make_setter!(SetAxis, "axis");
+
+    make_getter!(Ch, "char");
+    make_setter!(SetCh, "char");
+
+    make_getter!(ChOff, "charoff");
+    make_setter!(SetChOff, "charoff");
+
+    make_getter!(VAlign, "valign");
+    make_setter!(SetVAlign, "valign");
+
     // https://html.spec.whatwg.org/multipage/#dom-tdth-colspan
     make_uint_getter!(ColSpan, "colspan", DEFAULT_COLSPAN);
 

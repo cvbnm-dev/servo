@@ -3481,17 +3481,24 @@ impl Window {
             .viewport_details(browsing_context_id)
     }
 
+    pub(crate) fn offset_parent_response(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+    ) -> layout_api::OffsetParentResponse {
+        self.layout_reflow(cx, QueryMsg::OffsetParentQuery);
+        self.layout
+            .borrow()
+            .query_offset_parent(node.to_trusted_node_address())
+    }
+
     #[expect(unsafe_code)]
     pub(crate) fn offset_parent_query(
         &self,
         cx: &mut JSContext,
         node: &Node,
     ) -> (Option<DomRoot<Element>>, Rect<Au, CSSPixel>) {
-        self.layout_reflow(cx, QueryMsg::OffsetParentQuery);
-        let response = self
-            .layout
-            .borrow()
-            .query_offset_parent(node.to_trusted_node_address());
+        let response = self.offset_parent_response(cx, node);
         let element = response.node_address.and_then(|parent_node_address| {
             let node = unsafe { from_untrusted_node_address(parent_node_address) };
             DomRoot::downcast(node)

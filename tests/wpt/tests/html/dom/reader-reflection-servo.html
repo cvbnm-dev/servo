@@ -1,0 +1,94 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HTML reflection for embedded content, headings and tables</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/obsolete.html">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/tables.html#dom-th-scope">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function reflect(tag, property, attribute = property.toLowerCase()) {
+  test(() => {
+    const el = document.createElement(tag);
+    assert_equals(el[property], "");
+    el.setAttribute(attribute, "Example A");
+    assert_equals(el[property], "Example A");
+    el[property] = "Example B";
+    assert_equals(el.getAttribute(attribute), "Example B");
+    assert_equals(el.cloneNode()[property], "Example B");
+    el.removeAttribute(attribute);
+    assert_equals(el[property], "");
+  }, tag + "." + property + " reflects " + attribute);
+}
+
+reflect("iframe", "align");
+for (const property of ["marginWidth", "marginHeight"]) {
+  reflect("iframe", property);
+  test(() => {
+    const frame = document.createElement("iframe");
+    frame[property] = null;
+    assert_equals(frame.getAttribute(property), "");
+  }, "iframe." + property + " converts null to the empty string");
+}
+for (const property of ["alt", "coords", "shape"]) reflect("area", property);
+for (let level = 1; level <= 6; ++level) reflect("h" + level, "align");
+for (const property of ["border", "frame", "rules", "summary"]) reflect("table", property);
+for (const tag of ["td", "th"]) {
+  for (const property of ["headers", "abbr", "align", "axis", "vAlign"]) reflect(tag, property);
+  reflect(tag, "ch", "char");
+  reflect(tag, "chOff", "charoff");
+  test(() => {
+    const cell = document.createElement(tag);
+    assert_equals(cell.scope, "");
+    for (const word of ["row", "col", "rowgroup", "colgroup"]) {
+      cell.scope = word.toUpperCase();
+      assert_equals(cell.scope, word);
+      assert_equals(cell.getAttribute("scope"), word.toUpperCase());
+    }
+    cell.setAttribute("scope", " row");
+    assert_equals(cell.scope, "");
+  }, tag + ".scope is limited to known values");
+  test(() => {
+    const cell = document.createElement(tag);
+    assert_false(cell.noWrap);
+    cell.setAttribute("nowrap", "false");
+    assert_true(cell.noWrap);
+    cell.noWrap = false;
+    assert_false(cell.hasAttribute("nowrap"));
+    cell.noWrap = true;
+    assert_equals(cell.getAttribute("nowrap"), "");
+  }, tag + ".noWrap reflects presence");
+}
+
+test(() => {
+  const anchor = document.createElement("a");
+  assert_false(anchor.draggable);
+  anchor.href = "#";
+  assert_true(anchor.draggable);
+  anchor.setAttribute("draggable", "off");
+  assert_true(anchor.draggable);
+  anchor.removeAttribute("href");
+  assert_false(anchor.draggable);
+  const area = document.createElement("area");
+  area.href = "#";
+  assert_false(area.draggable);
+}, "Auto draggable state follows the anchor's href, not an area link");
+
+test(() => {
+  const image = new Image();
+  assert_true(image.draggable);
+  image.setAttribute("draggable", "FaLsE");
+  assert_false(image.draggable);
+  image.setAttribute("draggable", " false");
+  assert_true(image.draggable);
+  const div = document.createElement("div");
+  div.setAttribute("draggable", "TrUe");
+  assert_true(div.draggable);
+  div.draggable = false;
+  assert_equals(div.getAttribute("draggable"), "false");
+  div.draggable = true;
+  assert_equals(div.getAttribute("draggable"), "true");
+}, "Draggable uses case-insensitive keywords and writes explicit boolean strings");
+</script>
