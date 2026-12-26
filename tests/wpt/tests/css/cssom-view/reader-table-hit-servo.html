@@ -1,0 +1,41 @@
+<!doctype html>
+<title>Hit testing a table that paints row backgrounds through its cells</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  table { border-spacing: 8px }
+  tr { background-color: green }
+  td { width: 32px; height: 32px; padding: 0 }
+</style>
+<table id="table"><tbody id="group">
+  <tr id="row"><td id="left"></td><td id="right"></td></tr>
+</tbody></table>
+<script>
+const cell = document.getElementById("left");
+const table = document.getElementById("table");
+const row = document.getElementById("row");
+const group = document.getElementById("group");
+const right = document.getElementById("right");
+const rect = cell.getBoundingClientRect();
+const y = rect.top + rect.height / 2;
+test(() => {
+  const x = rect.left + rect.width / 2;
+  const hits = document.elementsFromPoint(x, y);
+  assert_array_equals(hits.slice(0, 2), [cell, table]);
+  assert_false(hits.includes(row));
+  assert_false(hits.includes(group));
+}, "A painted row and its group are skipped behind the cell");
+
+test(() => {
+  const x = (rect.right + right.getBoundingClientRect().left) / 2;
+  assert_equals(document.elementFromPoint(x, y), table);
+}, "The table is the first hit in the gap between cells");
+
+test(t => {
+  const x = rect.left + rect.width / 2;
+  t.add_cleanup(() => { cell.style.removeProperty("pointer-events"); });
+  cell.style.pointerEvents = "none";
+  assert_equals(document.elementFromPoint(x, y), table);
+}, "Skipping the cell does not expose its row as a direct hit");
+</script>
