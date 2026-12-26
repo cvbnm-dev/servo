@@ -31,10 +31,15 @@ function run_test(t, {
   image = png,
   prop = "src",
   container = document.body,
+  expectCached = false,
   expectReject = false
 } = {}) {
   const img = new Image();
   img[prop] = image;
+  if (expectCached) {
+    assert_true(img.complete, "The request is already complete before decode()");
+    assert_greater_than(img.naturalWidth, 0, "The cached image has data");
+  }
   const promise = img.decode().then(function (arg) {
     assert_equals(arg, undefined);
   });
@@ -53,15 +58,26 @@ promise_test(t => run_test(t, {
   container: document.getElementById("empty-picture-1"),
   expectReject: true,
 }), document.title + ": src in empty picture not cached");
-promise_test(t => run_test(t, {
-  image: png + "-picture",
-  container: document.getElementById("empty-picture-2"),
-  // NOTE(emilio): This is inconsistent between the cached and un-cached case
-  // below, but actually correct per spec, because in the sync case the current
-  // request doesn't mutate after the decode() call.
-  // This is expected to change in https://github.com/whatwg/html/issues/10531
-  expectReject: false,
-}), document.title + ": src in empty picture cached");
+promise_test(async t => {
+  // The previous case can reject decode() before its load completes.
+  // Populate the cache independently, even when only this test runs.
+  const image = png + "-picture";
+  const warm = new Image();
+  const loaded = new Promise((resolve, reject) => {
+    warm.onload = resolve;
+    warm.onerror = reject;
+  });
+  warm.src = image;
+  await loaded;
+
+  // In the sync case the current request doesn't mutate after decode().
+  // See https://github.com/whatwg/html/issues/10531.
+  return run_test(t, {
+    image,
+    container: document.getElementById("empty-picture-2"),
+    expectCached: true,
+  });
+}, document.title + ": src in empty picture cached");
 promise_test(t => run_test(t, {
   image: png + "-picture-srcset",
   prop: "srcset",
