@@ -769,14 +769,18 @@ impl Layout for LayoutThread {
         )
     }
 
-    fn ensure_stacking_context_tree(&self, viewport_details: ViewportDetails) {
+    fn ensure_stacking_context_tree(
+        &self,
+        viewport_details: ViewportDetails,
+    ) -> Vec<ExternalScrollId> {
         with_layout_state(|| {
             if self.stacking_context_tree.borrow().is_some() &&
                 !self.need_new_stacking_context_tree.get()
             {
-                return;
+                return Vec::new();
             }
-            self.build_stacking_context_tree(viewport_details);
+            self.build_stacking_context_tree(viewport_details)
+                .unwrap_or_default()
         })
     }
 
@@ -1191,7 +1195,8 @@ impl LayoutThread {
                 accessibility_damage.as_mut(),
             );
 
-        if self.build_stacking_context_tree_for_reflow(&reflow_request) {
+        let clamped_element_scrolls = self.build_stacking_context_tree_for_reflow(&reflow_request);
+        if clamped_element_scrolls.is_some() {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
         if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
@@ -1232,6 +1237,7 @@ impl LayoutThread {
             .unwrap_or_default();
 
         Some(ReflowResult {
+            clamped_element_scrolls: clamped_element_scrolls.unwrap_or_default(),
             reflow_phases_run,
             pending_images,
             pending_rasterization_images,
@@ -1574,24 +1580,29 @@ impl LayoutThread {
         )
     }
 
-    fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
+    fn build_stacking_context_tree_for_reflow(
+        &self,
+        reflow_request: &ReflowRequest,
+    ) -> Option<Vec<ExternalScrollId>> {
         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
             .contains(ReflowPhases::StackingContextTreeConstruction)
         {
-            return false;
+            return None;
         }
         if !self.need_new_stacking_context_tree.get() {
-            return false;
+            return None;
         }
 
         self.build_stacking_context_tree(reflow_request.viewport_details)
     }
 
     #[servo_tracing::instrument(name = "Stacking Context Tree Construction", skip_all)]
-    fn build_stacking_context_tree(&self, viewport_details: ViewportDetails) -> bool {
-        let Some(fragment_tree) = &*self.fragment_tree.borrow() else {
-            return false;
-        };
+    fn build_stacking_context_tree(
+        &self,
+        viewport_details: ViewportDetails,
+    ) -> Option<Vec<ExternalScrollId>> {
+        let fragment_tree = self.fragment_tree.borrow();
+        let fragment_tree = fragment_tree.as_ref()?;
 
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
         let old_scroll_offsets = stacking_context_tree
@@ -1616,11 +1627,22 @@ impl LayoutThread {
         // When a new StackingContextTree is built, it contains a freshly built
         // ScrollTree. We want to preserve any existing scroll offsets in that tree,
         // adjusted by any new scroll constraints.
+        let mut clamped_element_scrolls = Vec::new();
         if let Some(old_scroll_offsets) = old_scroll_offsets {
-            new_stacking_context_tree
-                .paint_info
-                .scroll_tree
-                .set_all_scroll_offsets(&old_scroll_offsets);
+            let tree = &mut new_stacking_context_tree.paint_info.scroll_tree;
+            tree.set_all_scroll_offsets(&old_scroll_offsets);
+
+            // Restoration reports changes relative to a fresh tree. A clamp to zero
+            // leaves that tree unchanged, so compare with the previous tree instead.
+            for node in &tree.nodes {
+                if let Some(id) = node.external_id() &&
+                    !id.is_root() &&
+                    let Some(previous) = old_scroll_offsets.get(&id) &&
+                    node.offset() != Some(*previous)
+                {
+                    clamped_element_scrolls.push(id);
+                }
+            }
         }
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
@@ -1636,7 +1658,7 @@ impl LayoutThread {
         self.need_new_stacking_context_tree.set(false);
         assert!(self.need_new_display_list.get());
 
-        true
+        Some(clamped_element_scrolls)
     }
 
     /// Build the display list for the current layout and send it to the renderer. If no display

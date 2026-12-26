@@ -3032,6 +3032,10 @@ impl Window {
             return Default::default();
         };
 
+        for id in reflow_result.clamped_element_scrolls {
+            document.event_handler().handle_embedder_scroll_event(id);
+        }
+
         self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
 
         debug!("script: layout complete");
@@ -3318,7 +3322,11 @@ impl Window {
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>> {
         let layout = self.layout.borrow();
-        layout.ensure_stacking_context_tree(self.viewport_details.get());
+        for id in layout.ensure_stacking_context_tree(self.viewport_details.get()) {
+            self.Document()
+                .event_handler()
+                .handle_embedder_scroll_event(id);
+        }
         layout.query_box_area(
             node.to_trusted_node_address(),
             area,

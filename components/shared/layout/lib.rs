@@ -329,7 +329,11 @@ pub trait Layout {
 
     /// Do not request a reflow, but ensure that any previous reflow completes building a stacking
     /// context tree so that it is ready to query the final size of any elements in script.
-    fn ensure_stacking_context_tree(&self, viewport_details: ViewportDetails);
+    /// Return the IDs of elements whose scroll offsets were clamped during that work.
+    fn ensure_stacking_context_tree(
+        &self,
+        viewport_details: ViewportDetails,
+    ) -> Vec<ExternalScrollId>;
 
     /// Tells layout that script has added some paint worklet modules.
     fn register_paint_worklet_modules(
@@ -669,6 +673,8 @@ impl RestyleReason {
 /// Information derived from a layout pass that needs to be returned to the script thread.
 #[derive(Default)]
 pub struct ReflowResult {
+    /// Element scroll nodes whose previous offsets were clamped by new layout constraints.
+    pub clamped_element_scrolls: Vec<ExternalScrollId>,
     /// The phases that were run during this reflow.
     pub reflow_phases_run: ReflowPhasesRun,
     pub reflow_statistics: ReflowStatistics,
