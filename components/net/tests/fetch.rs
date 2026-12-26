@@ -38,6 +38,7 @@ use net::request_interceptor::RequestInterceptor;
 use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
 use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::http_status::HttpStatus;
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
 };
@@ -1617,4 +1618,135 @@ fn test_fetch_request_intercepted() {
         STATUS_MESSAGE,
         "The status_message was not set correctly!"
     );
+}
+
+#[tokio::test]
+async fn image_interception_reports_only_proven_policy() {
+    use csp::{CspList, Policy, PolicyDisposition, PolicySource};
+    use embedder_traits::{PolicyDecision, WebResourceResponseMsg};
+    use net::embedder::NetToEmbedderMsg;
+
+    let document = ServoUrl::parse("https://reader.example.invalid/chapter/first").unwrap();
+    let same_origin = ServoUrl::parse("https://reader.example.invalid/page.png").unwrap();
+    let cross_origin = ServoUrl::parse("https://images.example.invalid/page.png").unwrap();
+    let redirected = ServoUrl::parse("https://reader.example.invalid/redirected.png").unwrap();
+    let cases = [
+        (
+            "enforced image rule",
+            &same_origin,
+            None,
+            Some(("img-src 'self'", PolicyDisposition::Enforce)),
+            Some(PolicyDecision::Allowed),
+        ),
+        (
+            "enforced fallback",
+            &same_origin,
+            None,
+            Some(("default-src 'self'", PolicyDisposition::Enforce)),
+            Some(PolicyDecision::Allowed),
+        ),
+        (
+            "enforced denial",
+            &same_origin,
+            None,
+            Some((
+                "default-src 'self'; img-src 'none'",
+                PolicyDisposition::Enforce,
+            )),
+            None,
+        ),
+        (
+            "missing policy",
+            &same_origin,
+            None,
+            None,
+            Some(PolicyDecision::Unavailable),
+        ),
+        (
+            "report-only policy",
+            &same_origin,
+            None,
+            Some(("img-src 'self'", PolicyDisposition::Report)),
+            Some(PolicyDecision::Unavailable),
+        ),
+        (
+            "cross-origin image",
+            &cross_origin,
+            None,
+            Some((
+                "img-src https://images.example.invalid",
+                PolicyDisposition::Enforce,
+            )),
+            Some(PolicyDecision::Unavailable),
+        ),
+        (
+            "redirected same-origin image",
+            &same_origin,
+            Some(&redirected),
+            Some(("img-src 'self'", PolicyDisposition::Enforce)),
+            Some(PolicyDecision::Unavailable),
+        ),
+    ];
+
+    for (label, image, redirect, policy, expected) in cases {
+        let (sender, receiver) = create_generic_embedder_proxy_and_receiver();
+        let mut context = new_fetch_context(None, Some(sender));
+        let observer = std::thread::spawn(move || {
+            let Ok(NetToEmbedderMsg::WebResourceRequested(_, request, response, _)) =
+                receiver.recv()
+            else {
+                return None;
+            };
+            response.send(WebResourceResponseMsg::CancelLoad).unwrap();
+            Some(request)
+        });
+        let policy_container = PolicyContainer {
+            csp_list: policy.map(|(text, disposition)| {
+                CspList(vec![Policy::parse(text, PolicySource::Header, disposition)])
+            }),
+            ..Default::default()
+        };
+        let mut urls = vec![UrlWithBlobClaim::new(image.clone(), None)];
+        if let Some(final_url) = redirect {
+            urls.push(UrlWithBlobClaim::new(final_url.clone(), None));
+        }
+        let request = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            UrlWithBlobClaim::new(image.clone(), None),
+            Referrer::ReferrerUrl(document.clone()),
+        )
+        .url_list(urls)
+        .destination(Destination::Image)
+        .origin(document.origin())
+        .referrer_policy(ReferrerPolicy::Origin)
+        .policy_container(Arc::new(policy_container))
+        .build();
+        let (sender, response) = tokio::sync::oneshot::channel();
+        let mut target = crate::FetchResponseCollector { sender: Some(sender) };
+        methods::fetch(request, &mut target, &mut context).await;
+        let response = response.await.unwrap();
+        drop(context);
+        let intercepted = observer.join().unwrap();
+        assert_eq!(
+            intercepted.as_ref().map(|request| request.policy),
+            expected,
+            "{label}"
+        );
+        assert!(response.is_network_error(), "{label}");
+        if let Some(request) = intercepted {
+            assert_eq!(&request.url, image, "{label}");
+            assert_eq!(request.destination, Destination::Image, "{label}");
+            assert_eq!(request.is_redirect, redirect.is_some(), "{label}");
+            assert_eq!(
+                request.referrer_url.as_ref().map(ServoUrl::as_str),
+                Some("https://reader.example.invalid/"),
+                "{label}"
+            );
+        } else {
+            assert_eq!(
+                response.get_network_error(),
+                Some(&NetworkError::ContentSecurityPolicy)
+            );
+        }
+    }
 }

@@ -512,12 +512,12 @@ pub async fn main_fetch(
             target.process_csp_violations(request, violations);
         }
 
-        // A parser flag matters to a script alone. A fetch never has one.
+        // Only scripts need parser provenance for this policy decision.
         let known = match csp_request.destination {
             csp::Destination::Script => {
                 Some(csp_request.parser_metadata != csp::ParserMetadata::None)
             },
-            csp::Destination::Style | csp::Destination::None => Some(true),
+            csp::Destination::Style | csp::Destination::Image | csp::Destination::None => Some(true),
             _ => None,
         };
         if let Some(known) = known {
