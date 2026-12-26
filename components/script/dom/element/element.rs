@@ -962,16 +962,15 @@ impl Element {
                     return rect;
                 };
                 // Scroll snap outsets apply to the target's transformed border rect.
-                let margin = style.get_margin();
-                let top = Au::from_f32_px(margin.clone_scroll_margin_top().px());
-                let right = Au::from_f32_px(margin.clone_scroll_margin_right().px());
-                let bottom = Au::from_f32_px(margin.clone_scroll_margin_bottom().px());
-                let left = Au::from_f32_px(margin.clone_scroll_margin_left().px());
+                let top = Au::from_f32_px(style.get_scroll_margin_top().px());
+                let right = Au::from_f32_px(style.get_scroll_margin_right().px());
+                let bottom = Au::from_f32_px(style.get_scroll_margin_bottom().px());
+                let left = Au::from_f32_px(style.get_scroll_margin_left().px());
                 Rect::new(
                     rect.origin - euclid::vec2(left, top),
                     euclid::size2(
-                        (rect.size.width + left + right).max(Au::zero()),
-                        (rect.size.height + top + bottom).max(Au::zero()),
+                        (rect.size.width + left + right).max(Au(0)),
+                        (rect.size.height + top + bottom).max(Au(0)),
                     ),
                 )
             },
