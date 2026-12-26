@@ -1,0 +1,24 @@
+<!doctype html>
+<title>A select placeholder uses the explicit option value before descendant text</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#placeholder-label-option">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<select required><option selected>text</option><option>next</option></select>
+<script>
+test(() => {
+  const select = document.querySelector("select");
+  const option = select.options[0];
+  assert_false(select.matches(":invalid"));
+  option.value = "";
+  assert_true(select.matches(":invalid"));
+  option.textContent = "new text";
+  assert_true(select.validity.valueMissing);
+  option.removeAttribute("value");
+  assert_false(select.matches(":invalid"));
+  option.firstChild.data = "";
+  assert_true(select.matches(":invalid"));
+  option.value = "explicit";
+  assert_false(select.validity.valueMissing);
+  assert_equals(select.selectedIndex, 0);
+}, "Setting and removing the value attribute immediately changes placeholder validity");
+</script>

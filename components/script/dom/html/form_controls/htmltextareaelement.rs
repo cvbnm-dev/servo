@@ -167,6 +167,33 @@ impl HTMLTextAreaElement {
         !(self.is_form_element_disabled() || self.ReadOnly())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#textarea-wrapping-transformation>
+    pub(crate) fn submission_value(&self) -> DOMString {
+        let value = self.Value();
+        if !self.Wrap().eq_ignore_ascii_case("hard") {
+            return value;
+        }
+
+        // Wrap at the character width, retaining existing line breaks. Form
+        // encoding handles any later conversion from LF to CRLF.
+        let width = self.Cols();
+        let mut column = 0;
+        let mut result = String::new();
+        for ch in value.str().chars() {
+            if ch == '\n' {
+                column = 0;
+            } else {
+                if column == width {
+                    result.push('\n');
+                    column = 0;
+                }
+                column += 1;
+            }
+            result.push(ch);
+        }
+        result.into()
+    }
+
     fn update_related_validity_states(&self, cx: &mut JSContext) {
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());

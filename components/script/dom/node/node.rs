@@ -103,6 +103,7 @@ use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::FormControl;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
+use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::html::htmlstyleelement::HTMLStyleElement;
 use crate::dom::htmlelement::PopoverState;
@@ -1686,6 +1687,12 @@ impl Node {
                     None,
                 );
             }
+        }
+
+        // Atomic moves bypass the ordinary children_changed notifications.
+        HTMLOptionElement::descendant_text_changed(cx, &old_parent);
+        if *old_parent != *new_parent {
+            HTMLOptionElement::descendant_text_changed(cx, new_parent);
         }
 
         // Step 26. Queue a tree mutation record for oldParent with « », « node »,
@@ -4750,6 +4757,7 @@ impl VirtualMethods for Node {
             list.as_children_list().children_changed(mutation);
         }
 
+        HTMLOptionElement::descendant_text_changed(cx, self);
         self.owner_doc_unrooted(cx.no_gc())
             .content_and_heritage_changed(cx.no_gc(), self);
     }

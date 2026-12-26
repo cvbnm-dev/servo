@@ -168,6 +168,27 @@ impl HTMLOptionElement {
         position.try_into().unwrap_or(0)
     }
 
+    /// An option without a value attribute derives its value from descendant
+    /// text. A change below the option can make it a placeholder or vice versa.
+    pub(crate) fn descendant_text_changed(cx: &mut JSContext, parent: &Node) {
+        let owner = parent
+            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .find_map(|ancestor| {
+                let option = ancestor.downcast::<Self>()?;
+                if !option.Selected() ||
+                    option.upcast::<Element>().has_attribute(&local_name!("value"))
+                {
+                    return None;
+                }
+                option.cached_nearest_ancestor_select()
+            });
+        if let Some(select) = owner &&
+            select.Required()
+        {
+            select.update_related_validity_states(cx);
+        }
+    }
+
     fn update_select_validity(&self, cx: &mut JSContext) {
         if let Some(select) = self.cached_nearest_ancestor_select() {
             select
@@ -345,17 +366,7 @@ impl HTMLOptionElement {
         let Some(select) = select else {
             return;
         };
-        // Step 3. Run the selectedness setting algorithm given select.
-        select.selectedness_setting_algorithm(cx.no_gc());
-        // Step 4. Update a select's descendant selectedcontent elements given select.
-        select.update_a_selects_descendant_selectedcontent_elements(cx);
-
-        // Note: This is unspecified, but this is where we update the cached validity
-        // and shadow tree when things change in this option element.
-        select
-            .validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
-        select.update_shadow_tree(cx);
+        select.reset_selectedness(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-option-disabled>
@@ -550,6 +561,8 @@ impl VirtualMethods for HTMLOptionElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         match *attr.local_name() {
+            local_name!("value") => self.update_select_validity(cx),
+            local_name!("disabled") if mutation.is_removal() => self.ask_for_a_reset(cx),
             local_name!("disabled") => {
                 self.update_select_validity(cx);
             },
