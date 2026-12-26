@@ -142,6 +142,11 @@ impl VirtualMethods for HTMLOptGroupElement {
             for option in options {
                 option.upcast::<Element>().invalidate_disabled_state(cx);
             }
+            if mutation.is_removal() &&
+                let Some(select) = self.nearest_ancestor_select()
+            {
+                select.reset_selectedness(cx);
+            }
         }
     }
 

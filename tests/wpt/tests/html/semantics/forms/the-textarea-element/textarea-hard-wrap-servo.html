@@ -1,0 +1,19 @@
+<!doctype html>
+<title>Textarea hard wrapping is used only for submission</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<form><textarea name="value" cols="6"></textarea></form>
+<script>
+const form = document.querySelector("form");
+const field = form.elements.value;
+field.value = "abcdefghijkl";
+for (const setting of ["hard", "HaRd", "soft", "SoFt"]) {
+  test(() => {
+    field.setAttribute("wrap", setting);
+    const value = new FormData(form).get("value");
+    assert_equals(value.includes("\n"), setting.toLowerCase() === "hard");
+    assert_equals(value.replace(/\r?\n/g, ""), "abcdefghijkl");
+    assert_equals(field.value, "abcdefghijkl");
+  }, setting + " form value");
+}
+</script>

@@ -300,7 +300,7 @@ impl HTMLSelectElement {
         }
     }
 
-    fn update_related_validity_states(&self, cx: &mut JSContext) {
+    pub(crate) fn update_related_validity_states(&self, cx: &mut JSContext) {
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
         self.update_user_valid_state(cx.no_gc());
@@ -347,6 +347,16 @@ impl HTMLSelectElement {
         // Step 4. Update a select's descendant selectedcontent elements
         // given selectElement.
         self.update_a_selects_descendant_selectedcontent_elements(cx);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#ask-for-a-reset>
+    pub(crate) fn reset_selectedness(&self, cx: &mut JSContext) {
+        self.selectedness_setting_algorithm(cx.no_gc());
+        self.update_a_selects_descendant_selectedcontent_elements(cx);
+
+        // Keep the cached validity and displayed selection in sync.
+        self.update_related_validity_states(cx);
+        self.update_shadow_tree(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#selectedness-setting-algorithm>
@@ -956,6 +966,7 @@ impl VirtualMethods for HTMLSelectElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         match *attr.local_name() {
+            local_name!("size") => self.reset_selectedness(cx),
             local_name!("multiple") => {
                 self.multiple_attribute_mutated(cx, mutation);
             },
