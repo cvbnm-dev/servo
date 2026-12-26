@@ -956,7 +956,24 @@ impl Element {
         inner_target_rect: Option<Rect<Au, CSSPixel>>,
     ) {
         let get_target_rect = |cx: &mut JSContext| match inner_target_rect {
-            None => self.upcast::<Node>().border_box(cx).unwrap_or_default(),
+            None => {
+                let rect = self.upcast::<Node>().border_box(cx).unwrap_or_default();
+                let Some(style) = self.style_without_reflow() else {
+                    return rect;
+                };
+                // Scroll snap outsets apply to the target's transformed border rect.
+                let top = Au::from_f32_px(style.get_scroll_margin_top().px());
+                let right = Au::from_f32_px(style.get_scroll_margin_right().px());
+                let bottom = Au::from_f32_px(style.get_scroll_margin_bottom().px());
+                let left = Au::from_f32_px(style.get_scroll_margin_left().px());
+                Rect::new(
+                    rect.origin - euclid::vec2(left, top),
+                    euclid::size2(
+                        (rect.size.width + left + right).max(Au(0)),
+                        (rect.size.height + top + bottom).max(Au(0)),
+                    ),
+                )
+            },
             Some(inner_target_rect) => inner_target_rect.translate(
                 self.upcast::<Node>()
                     .content_box(cx)

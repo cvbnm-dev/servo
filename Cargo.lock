@@ -10475,8 +10475,7 @@ dependencies = [
 [[package]]
 name = "stylo"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3"
+source = "git+https://github.com/cvbnm-dev/stylo?rev=9cd333ad50006942d98fde6b869b2fe6735c0c76#9cd333ad50006942d98fde6b869b2fe6735c0c76"
 dependencies = [
  "app_units",
  "arrayvec",

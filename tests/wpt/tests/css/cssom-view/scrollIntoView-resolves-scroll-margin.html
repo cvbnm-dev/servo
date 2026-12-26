@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>scrollIntoView uses target scroll margins after transforms</title>
+<link rel="help" href="https://drafts.csswg.org/css-scroll-snap-1/#scroll-margin">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #scroller { position: relative; width: 120px; height: 120px; overflow: scroll }
+  #content { position: relative; width: 500px; height: 500px }
+  #target { position: absolute; left: 120px; top: 120px; width: 30px; height: 30px }
+</style>
+<div id="scroller"><div id="content"><div id="target"></div></div></div>
+<script>
+const scroller = document.getElementById("scroller");
+const target = document.getElementById("target");
+const cases = [
+  { name: "zero margin", margin: "0px", x: 0, y: 0, zoom: 1, transform: "none" },
+  { name: "positive outsets after translation", margin: "20px 3px 5px 10px", x: 10, y: 20,
+    zoom: 1, transform: "translate(8px, 12px)" },
+  { name: "negative outsets after scaling", margin: "-8px", x: -8, y: -8,
+    zoom: 1, transform: "scale(1.5)" },
+  { name: "positive outsets at CSS zoom 2", margin: "20px 3px 5px 10px", x: 10, y: 20,
+    zoom: 2, transform: "translate(8px, 12px)" },
+];
+for (const { name, margin, x, y, zoom, transform } of cases) {
+  test(() => {
+    scroller.scrollTo(0, 0);
+    Object.assign(target.style, { scrollMargin: margin, zoom, transform });
+    const border = target.getBoundingClientRect();
+    const port = scroller.getBoundingClientRect();
+    const expectedX = border.left - port.left - x * zoom;
+    const expectedY = border.top - port.top - y * zoom;
+    assert_greater_than(expectedX, 0, "horizontal result is in the scroll range");
+    assert_less_than(expectedX, scroller.scrollWidth - scroller.clientWidth, "horizontal result is unclamped");
+    assert_greater_than(expectedY, 0, "vertical result is in the scroll range");
+    assert_less_than(expectedY, scroller.scrollHeight - scroller.clientHeight, "vertical result is unclamped");
+    target.scrollIntoView({ block: "start", inline: "start", container: "nearest" });
+    assert_approx_equals(scroller.scrollLeft, expectedX, 1, "left offset");
+    assert_approx_equals(scroller.scrollTop, expectedY, 1, "top offset");
+  }, name);
+}
+</script>
