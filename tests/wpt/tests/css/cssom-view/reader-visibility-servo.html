@@ -1,0 +1,59 @@
+<!doctype html>
+<title>Element.checkVisibility checks current layout and optional style properties</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t) {
+  const host = document.createElement("div");
+  const child = host.appendChild(document.createElement("div"));
+  document.body.appendChild(host);
+  t.add_cleanup(() => host.remove());
+  return {host, child};
+}
+
+test(t => {
+  const {host, child} = fixture(t);
+  child.style.cssText = "position:absolute;left:-100px;width:0;height:0";
+  assert_true(child.checkVisibility());
+  host.style.display = "contents";
+  assert_false(host.checkVisibility());
+  assert_true(child.checkVisibility());
+  host.style.display = "none";
+  assert_false(child.checkVisibility());
+  host.style.display = "block";
+  assert_true(child.checkVisibility());
+  host.remove();
+  assert_false(child.checkVisibility());
+}, "A CSS box can be empty and offscreen, but must still exist after DOM changes");
+
+for (const key of ["visibilityProperty", "checkVisibilityCSS"]) {
+  test(t => {
+    const {host, child} = fixture(t);
+    host.style.visibility = "hidden";
+    assert_true(child.checkVisibility());
+    assert_false(child.checkVisibility({[key]: true}));
+    child.style.visibility = "visible";
+    assert_true(child.checkVisibility({[key]: true}));
+    child.style.visibility = "collapse";
+    assert_false(child.checkVisibility({[key]: true}));
+  }, key + " uses the target's computed visibility");
+}
+
+for (const key of ["opacityProperty", "checkOpacity"]) {
+  test(t => {
+    const {host, child} = fixture(t);
+    const root = host.attachShadow({mode: "open"});
+    const wrapper = root.appendChild(document.createElement("div"));
+    wrapper.appendChild(document.createElement("slot"));
+    wrapper.style.opacity = "0";
+    assert_true(child.checkVisibility());
+    assert_false(child.checkVisibility({[key]: true}));
+    wrapper.style.opacity = "0.5";
+    assert_true(child.checkVisibility({[key]: true}));
+    child.style.opacity = "0";
+    assert_false(child.checkVisibility({[key]: true}));
+  }, key + " checks the target and its flat tree ancestors");
+}
+</script>

@@ -163,6 +163,27 @@ impl DocumentOrShadowRoot {
         })
     }
 
+    /// Check CSSOM View bounds before narrowing the coordinates for layout.
+    /// Otherwise an out-of-bounds double can round to the viewport edge.
+    fn viewport_point(
+        &self,
+        x: Finite<f64>,
+        y: Finite<f64>,
+        has_browsing_context: bool,
+    ) -> Option<LayoutPoint> {
+        if !has_browsing_context {
+            return None;
+        }
+
+        let viewport = self.window.viewport_details().size;
+        if *x < 0.0 || *y < 0.0 || *x > f64::from(viewport.width) || *y > f64::from(viewport.height)
+        {
+            return None;
+        }
+
+        Some(LayoutPoint::new(*x as f32, *y as f32))
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>
     #[expect(unsafe_code)]
     pub(crate) fn element_from_point(
@@ -174,22 +195,10 @@ impl DocumentOrShadowRoot {
         document_element: Option<DomRoot<Element>>,
         has_browsing_context: bool,
     ) -> Option<DomRoot<Element>> {
-        let x = *x as f32;
-        let y = *y as f32;
-        let viewport = self.window.viewport_details().size;
-
-        if !has_browsing_context {
-            return None;
-        }
-
-        if x < 0.0 || y < 0.0 || x > viewport.width || y > viewport.height {
-            return None;
-        }
+        let point = self.viewport_point(x, y, has_browsing_context)?;
 
         let flags = HitTestFlags::empty();
-        let result = self
-            .window
-            .elements_from_point_query(cx, flags, LayoutPoint::new(x, y));
+        let result = self.window.elements_from_point_query(cx, flags, point);
         let Some(result) = result.items.first() else {
             return document_element;
         };
@@ -213,18 +222,9 @@ impl DocumentOrShadowRoot {
         document_element: Option<DomRoot<Element>>,
         has_browsing_context: bool,
     ) -> Vec<DomRoot<Element>> {
-        let x = *x as f32;
-        let y = *y as f32;
-        let viewport = self.window.viewport_details().size;
-
-        if !has_browsing_context {
+        let Some(point) = self.viewport_point(x, y, has_browsing_context) else {
             return vec![];
-        }
-
-        // Step 2
-        if x < 0.0 || y < 0.0 || x > viewport.width || y > viewport.height {
-            return vec![];
-        }
+        };
 
         // Step 1: Let sequence be a new empty sequence.
         // Step 3: For each box in the viewport, in paint order, starting with the topmost
@@ -232,9 +232,7 @@ impl DocumentOrShadowRoot {
         // would be overlapping it, when applying the transforms that apply to the
         // descendants of the viewport, append the associated element to sequence.
         let flags = HitTestFlags::empty();
-        let result = self
-            .window
-            .elements_from_point_query(cx, flags, LayoutPoint::new(x, y));
+        let result = self.window.elements_from_point_query(cx, flags, point);
 
         let mut elements: Vec<_> = result
             .items

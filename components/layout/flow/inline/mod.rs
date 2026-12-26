@@ -1785,6 +1785,7 @@ impl InlineFormattingContextLayout<'_> {
         text_run: &TextRun,
         info: &FontAndScriptInfo,
         character_range: Range<Utf32CodeUnits>,
+        glyph_start: Utf32CodeUnits,
     ) {
         let mut block_contribution = LineBlockSizes::zero();
         let quirks_mode = self.layout_context.style_context.quirks_mode() != QuirksMode::NoQuirks;
@@ -1846,6 +1847,7 @@ impl InlineFormattingContextLayout<'_> {
                 base_fragment_info: text_run.base_fragment_info,
                 info: info.clone(),
                 character_range_in_dom_node: character_range,
+                glyph_start,
                 is_empty_for_text_cursor: false,
             },
         ));
@@ -1884,6 +1886,7 @@ impl InlineFormattingContextLayout<'_> {
                 info: FontAndScriptInfo::simple_for_font(font),
                 character_range_in_dom_node: caret_placeholder.character_index..
                     caret_placeholder.character_index + Utf32CodeUnits(1),
+                glyph_start: caret_placeholder.character_index,
                 is_empty_for_text_cursor: true,
             },
         ));

@@ -1526,7 +1526,7 @@ impl Fragment {
             return;
         }
 
-        let mut current_character_index = fragment.character_range_in_dom_node.start;
+        let mut current_character_index = fragment.glyph_start;
         let mut current_advance = Au::zero();
         let mut start_advance = None;
         let mut end_advance = None;

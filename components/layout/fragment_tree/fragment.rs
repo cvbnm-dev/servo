@@ -135,6 +135,8 @@ pub(crate) struct TextFragment {
     /// The range of characters this [`TextFragment`] represents within the text of its
     /// original DOM node (modified by text transformation).
     pub character_range_in_dom_node: Range<Utf32CodeUnits>,
+    /// First character with a glyph here, after any ligature owned by the previous segment.
+    pub glyph_start: Utf32CodeUnits,
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
@@ -574,7 +576,7 @@ impl TextFragment {
             return None;
         }
 
-        let mut current_character = self.character_range_in_dom_node.start;
+        let mut current_character = self.glyph_start;
         let mut current_offset = Au::zero();
         for glyph_store in &self.glyphs {
             for glyph in glyph_store.glyphs() {
@@ -596,7 +598,7 @@ impl TextFragment {
     /// The logical advance from the start of this fragment to a transformed character
     /// boundary. A boundary inside a shaping cluster includes the entire typographic unit.
     fn range_advance(&self, offset: Utf32CodeUnits, round_up: bool) -> Au {
-        let mut remaining = offset - self.character_range_in_dom_node.start;
+        let mut remaining = Utf32CodeUnits(offset.0.saturating_sub(self.glyph_start.0));
         let mut advance = Au::zero();
         for slice in &self.glyphs {
             let count = slice.character_count();

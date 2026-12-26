@@ -50,6 +50,7 @@ use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
@@ -91,8 +92,8 @@ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
-    ElementMethods, FullscreenOptions, GetHTMLOptions, ScrollIntoViewContainer,
-    ScrollLogicalPosition, ShadowRootInit,
+    CheckVisibilityOptions, ElementMethods, FullscreenOptions, GetHTMLOptions,
+    ScrollIntoViewContainer, ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -3699,6 +3700,41 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             })
             .collect();
         DOMRectList::new(cx, &win, rects)
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
+    fn CheckVisibility(&self, cx: &mut JSContext, options: &CheckVisibilityOptions) -> bool {
+        let node = self.upcast::<Node>();
+        if !node.is_connected_with_browsing_context(cx.no_gc()) {
+            return false;
+        }
+        self.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
+        if !self.has_css_layout_box() {
+            return false;
+        }
+
+        // Visibility is inherited, but a descendant can override it.
+        if (options.visibilityProperty || options.checkVisibilityCSS) &&
+            self
+                .style_without_reflow()
+                .is_some_and(|style| style.get_inherited_box().visibility != Visibility::Visible)
+        {
+            return false;
+        }
+
+        // TODO: Check skipped contents when Servo implements content-visibility.
+        if options.opacityProperty || options.checkOpacity {
+            for ancestor in node.inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc()) {
+                if ancestor
+                    .downcast::<Element>()
+                    .and_then(Element::style_without_reflow)
+                    .is_some_and(|style| style.slow_clone_opacity() == 0.0)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect>
