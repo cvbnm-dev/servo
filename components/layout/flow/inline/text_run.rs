@@ -202,6 +202,9 @@ pub(crate) struct TextRunSegment {
     /// segment.
     pub break_at_start: bool,
 
+    /// Characters already consumed by a glyph in a previous segment.
+    pub leading_overlap: Utf32CodeUnits,
+
     /// The shaped runs within this segment.
     #[conditional_malloc_size_of]
     pub runs: Vec<Arc<ShapedTextSlice>>,
@@ -223,6 +226,7 @@ impl TextRunSegment {
             byte_range,
             character_range,
             runs: Vec::new(),
+            leading_overlap: Utf32CodeUnits(0),
             break_at_start: false,
             shaped_text: None,
         }
@@ -281,8 +285,9 @@ impl TextRunSegment {
         }
 
         let mut character_range_start = self.character_range.start;
+        let mut glyph_start = character_range_start + self.leading_overlap;
         for (run_index, run) in self.runs.iter().enumerate() {
-            let new_character_range_end = character_range_start + run.character_count();
+            let new_character_range_end = glyph_start + run.character_count();
 
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
@@ -296,9 +301,11 @@ impl TextRunSegment {
                 text_run,
                 &self.info,
                 character_range_start - run_start..new_character_range_end - run_start,
+                glyph_start - run_start,
             );
 
             character_range_start = new_character_range_end;
+            glyph_start = new_character_range_end;
         }
     }
 

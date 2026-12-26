@@ -392,6 +392,9 @@ impl<'a> ShapingQueue<'a> {
             character_offset_origin: self.character_range.start,
         };
 
+        // A glyph spanning two segments belongs to the first. Keep the actual
+        // position in the shaped batch even when an entire segment has no glyphs.
+        let mut glyph_start = self.character_range.start;
         for entry in self.queue.drain(..) {
             let mut text_run = entry.text_run.borrow_mut();
             let style = text_run.inline_styles().style.borrow().clone();
@@ -402,6 +405,11 @@ impl<'a> ShapingQueue<'a> {
                 &mut text_run.items[entry.index_in_text_run]
             {
                 text_segment.shaped_text = Some(shaped_text.clone());
+                text_segment.leading_overlap =
+                    Utf32CodeUnits(glyph_start.0.saturating_sub(text_segment.character_range.start.0));
+                for run in &runs {
+                    glyph_start += run.character_count();
+                }
                 text_segment.runs = runs;
                 text_segment.break_at_start = break_at_start;
             }

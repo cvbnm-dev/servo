@@ -600,6 +600,7 @@ impl LineItemLayout<'_, '_> {
                     glyphs: text_item.text,
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
+                    glyph_start: text_item.glyph_start,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
                 })),
                 content_rect,
@@ -831,6 +832,8 @@ pub(super) struct TextRunLineItem {
     /// The range of characters this [`TextRunLineItem`] represents within the text of its
     /// original DOM node (modified by text transformation).
     pub character_range_in_dom_node: Range<Utf32CodeUnits>,
+    /// First character with a glyph here, after any ligature owned by the previous segment.
+    pub glyph_start: Utf32CodeUnits,
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,

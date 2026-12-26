@@ -1,0 +1,39 @@
+<!doctype html>
+<title>Hit testing checks viewport bounds at double precision</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  html { overflow: hidden }
+  #target { position: fixed; inset: 0 }
+</style>
+<div id="target"></div>
+<script>
+test(() => {
+  const target = document.getElementById("target");
+  assert_equals(document.elementFromPoint(-0, -0), target);
+  assert_equals(document.elementsFromPoint(-0, -0)[0], target);
+}, "Negative zero is inside the viewport");
+
+test(() => {
+  const detached = document.implementation.createHTMLDocument();
+  assert_equals(detached.elementFromPoint(0, 0), null);
+  assert_array_equals(detached.elementsFromPoint(0, 0), []);
+}, "A document without a viewport has no hits even at the origin");
+
+// Each coordinate rounds to the viewport edge when converted to float.
+for (const [x, y, edge] of [
+  [-Number.MIN_VALUE, 1, "left"],
+  [1, -Number.MIN_VALUE, "top"],
+  [innerWidth + 1e-7, 1, "right"],
+  [1, innerHeight + 1e-7, "bottom"],
+]) {
+  test(() => {
+    assert_equals(document.elementFromPoint(x, y), null);
+  }, `elementFromPoint rejects a point just outside the ${edge} edge`);
+  test(() => {
+    assert_array_equals(document.elementsFromPoint(x, y), []);
+  }, `elementsFromPoint rejects a point just outside the ${edge} edge`);
+}
+</script>
