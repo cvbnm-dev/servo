@@ -28,6 +28,7 @@ use style::selector_parser::PseudoElement;
 use super::ServoLayoutElement;
 use crate::dom::bindings::root::LayoutDom;
 use crate::dom::element::Element;
+use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::layout_dom::NodeTypeIdWrapper;
 use crate::dom::node::{Node, NodeFlags};
 use crate::layout_dom::{
@@ -350,6 +351,18 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
 
     fn is_single_line_text_input(&self) -> bool {
         self.pseudo_element_chain.is_empty() && self.node.is_text_container_of_single_line_input()
+    }
+
+    fn is_textarea_text_container(&self) -> bool {
+        self.is_single_line_text_input()
+            && self
+                .node
+                .containing_shadow_root_for_layout()
+                .is_some_and(|root| {
+                    root.get_host_for_layout()
+                        .upcast::<Node>()
+                        .is::<HTMLTextAreaElement>()
+                })
     }
 
     fn is_root_of_user_agent_widget(&self) -> bool {

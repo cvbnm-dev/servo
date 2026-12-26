@@ -77,6 +77,9 @@ pub(crate) struct InlineFormattingContextBuilder {
     /// Whether or not this inline formatting context will contain floats.
     pub contains_floats: bool,
 
+    /// Whether this context contains the native editor or placeholder of a textarea.
+    pub(super) is_textarea_text_container: bool,
+
     /// The current list of [`InlineItem`]s in this [`InlineFormattingContext`] under
     /// construction. This is stored in a flat list to make it easy to access the last
     /// item.
@@ -147,6 +150,7 @@ impl InlineFormattingContextBuilder {
                 info, context,
             )],
             has_right_to_left_content,
+            is_textarea_text_container: info.node.is_textarea_text_container(),
             should_process_first_letter,
             ..Default::default()
         }

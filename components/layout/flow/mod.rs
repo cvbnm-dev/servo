@@ -717,17 +717,32 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
         if let Some(textarea_size) = &self.textarea_size {
-            // TODO(mttr) ServoCharacterWidth uses the size math for <input type="text">, but
-            // the math for <textarea> is a little different since we need to take
-            // scrollbar size into consideration (but we don't have a scrollbar yet!)
-            //
             // <https://html.spec.whatwg.org/multipage/#textarea-effective-width>
-            let effective_width = compute_unitless_value_as_servo_character_width(
-                textarea_size.columns as f32,
-                constraint_space.style.get_font().font_size.computed_size(),
-            );
+            // Use the actual character advance when available. The fallback
+            // estimates it from the font size. Servo has no scrollbar gutter.
+            let columns = textarea_size.columns as f32;
+            let style = constraint_space.style;
+            let effective_width =
+                get_font_for_first_font_for_style(style, &layout_context.font_context)
+                    .and_then(|font| {
+                        let metrics = font.metrics();
+                        [
+                            Some(metrics.average_advance),
+                            metrics.zero_horizontal_advance,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|advance| *advance > Au::zero())
+                    })
+                    .map(|advance| advance.scale_by(columns))
+                    .unwrap_or_else(|| {
+                        Au::from(compute_unitless_value_as_servo_character_width(
+                            columns,
+                            style.get_font().font_size.computed_size(),
+                        ))
+                    });
             return InlineContentSizesResult {
-                sizes: Au::from(effective_width).into(),
+                sizes: effective_width.into(),
                 depends_on_block_constraints: false,
             };
         }

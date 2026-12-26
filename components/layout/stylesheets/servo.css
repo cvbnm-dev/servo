@@ -70,6 +70,7 @@ input::placeholder {
   inset-block: 0 !important;
   margin-block: auto !important;
   white-space: pre;
+  overflow-wrap: normal;
 }
 
 input::-servo-text-control-inner-editor,
@@ -77,7 +78,6 @@ input::placeholder,
 textarea::-servo-text-control-inner-editor,
 textarea::placeholder {
   min-width: stretch;
-  overflow-wrap: normal;
 }
 
 input:not(:placeholder-shown)::placeholder,
@@ -419,6 +419,7 @@ input:is([type=submit i], [type=reset i], [type=button i], [type=checkbox i], [t
 textarea {
   cursor: text;
   overflow: auto;
+  overflow-wrap: break-word;
 }
 
 /* https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements */

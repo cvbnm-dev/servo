@@ -14,14 +14,17 @@ use fonts::font_feature_values::ResolvedFontVariantAlternates;
 use fonts::{FontContext, FontRef, ShapedText, ShapedTextSlice, ShapingFlags, ShapingOptions};
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, LineBreak};
+use icu_segmenter::GraphemeClusterSegmenter;
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
-use servo_base::text::{RangeAny, Utf8CodeUnits, Utf32CodeUnits, is_bidi_control};
+use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits, is_bidi_control};
 use smallvec::SmallVec;
 use style::computed_values::font_kerning::T as FontKerning;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
+use style::computed_values::overflow_wrap::T as OverflowWrap;
 use style::computed_values::text_rendering::T as TextRendering;
+use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::font_face::FontLanguageOverride;
 use style::properties::ComputedValues;
@@ -37,7 +40,9 @@ use super::{InlineFormattingContextLayout, SharedInlineStyles};
 use crate::ArcRefCell;
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
-use crate::flow::inline::shaping_queue::{ShapingQueueEntry, breaks_for_break_spaces};
+use crate::flow::inline::shaping_queue::{
+    ShapingQueueEntry, breaks_for_break_spaces, trailing_white_space_of,
+};
 use crate::flow::inline::text_transform::OffsetMap;
 use crate::flow::inline::{BidiLevels, LineBlockSizes, LineItem, SegmentContentFlags};
 use crate::fragment_tree::BaseFragmentInfo;
@@ -284,6 +289,14 @@ impl TextRunSegment {
             soft_wrap_policy = SegmentStartSoftWrapPolicy::Force;
         }
 
+        let style = text_run.inline_styles().style.borrow();
+        let break_word = ifc.ifc.is_textarea_text_container
+            && ifc.text_wrap_mode == TextWrapMode::Wrap
+            && *style.get_overflow_wrap() == OverflowWrap::BreakWord
+            && self.leading_overlap.0 == 0;
+        let context = ifc.ifc;
+        let mut remaining = break_word
+            .then(|| &context.text_content()[Utf8CodeUnits::to_usize_range(&self.byte_range)]);
         let mut character_range_start = self.character_range.start;
         let mut glyph_start = character_range_start + self.leading_overlap;
         for (run_index, run) in self.runs.iter().enumerate() {
@@ -291,22 +304,115 @@ impl TextRunSegment {
 
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
-            if run_index != 0 || soft_wrap_policy == SegmentStartSoftWrapPolicy::Force {
+            let can_break = run_index != 0 || soft_wrap_policy == SegmentStartSoftWrapPolicy::Force;
+            if can_break {
                 ifc.process_soft_wrap_opportunity();
             }
 
+            // <https://drafts.csswg.org/css-text-3/#overflow-wrap-property>
+            // Try ordinary opportunities first. Only a word too wide for a
+            // whole line can need extra opportunities. Keep min-content
+            // measurement and the cached, width-independent shaping intact.
+            let pieces = remaining.as_mut().and_then(|text| {
+                let bytes = run.character_count().to_utf8_code_units_in(AssumeUnder4GB, text);
+                let (word, rest) = text.split_at(bytes.0 as usize);
+                *text = rest;
+                let width = ifc.containing_block().inline_size();
+                if new_character_range_end > self.character_range.end ||
+                    run.total_advance() - run.hangable_advance() - run.removable_advance() <= width
+                {
+                    return None;
+                }
+                Self::break_word(run, word, &style, width)
+            });
+            if pieces.is_some() && can_break && ifc.current_line.has_content {
+                ifc.rewind_trailing_inline_box_starts();
+                ifc.process_line_break(false, false);
+            }
             let run_start = text_run.run_data.character_range_in_ifc_text.start;
-            ifc.push_shaped_text_slice_to_unbreakable_segment(
-                run.clone(),
-                text_run,
-                &self.info,
-                character_range_start - run_start..new_character_range_end - run_start,
-                glyph_start - run_start,
-            );
-
-            character_range_start = new_character_range_end;
-            glyph_start = new_character_range_end;
+            let slices = pieces.as_deref().unwrap_or_else(|| std::slice::from_ref(run));
+            for (index, part) in slices.iter().enumerate() {
+                if index != 0 {
+                    ifc.process_soft_wrap_opportunity();
+                }
+                let end = glyph_start + part.character_count();
+                ifc.push_shaped_text_slice_to_unbreakable_segment(
+                    part.clone(),
+                    text_run,
+                    &self.info,
+                    character_range_start - run_start..end - run_start,
+                    glyph_start - run_start,
+                );
+                character_range_start = end;
+                glyph_start = end;
+            }
+            debug_assert_eq!(glyph_start, new_character_range_end);
         }
+    }
+
+    /// Break only between complete typographic units. A cluster may contain
+    /// several glyphs, or one glyph may span multiple grapheme boundaries.
+    fn break_word(
+        run: &ShapedTextSlice,
+        text: &str,
+        style: &ComputedValues,
+        width: Au,
+    ) -> Option<Vec<Arc<ShapedTextSlice>>> {
+        let (trailing, all_white_space) = trailing_white_space_of(text, style);
+        if all_white_space {
+            return None;
+        }
+        let content_end = run.character_count() - trailing.hangable - trailing.removable;
+        let mut slicer = run.slicer_at_start();
+        let mut pieces = Vec::new();
+        let mut bytes = 0;
+        let mut characters = Utf32CodeUnits(0);
+        let mut glyph_characters = Utf32CodeUnits(0);
+        let mut advance = Au::zero();
+        let mut source = run.glyphs();
+        let mut glyphs = std::iter::from_fn(|| {
+            if run.is_rtl() {
+                source.next_back()
+            } else {
+                source.next()
+            }
+        })
+        .peekable();
+        let mut previous_advance = Au::zero();
+        let mut previous = Utf32CodeUnits(0);
+        let mut line_start = previous;
+        for end in GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
+            characters += Utf32CodeUnits::length_of(AssumeUnder4GB, &text[bytes..end]);
+            bytes = end;
+            if characters > content_end {
+                break;
+            }
+            while let Some(glyph) = glyphs
+                .next_if(|glyph| glyph_characters < characters || glyph.character_count().0 == 0)
+            {
+                advance += glyph.advance();
+                glyph_characters += glyph.character_count();
+            }
+            if glyph_characters != characters {
+                continue;
+            }
+            if advance > width && previous > line_start {
+                let empty = fonts::TrailingWhiteSpace {
+                    hangable: Utf32CodeUnits(0),
+                    removable: Utf32CodeUnits(0),
+                };
+                pieces.push(slicer.slice_until_character_offset(previous, empty, false)?);
+                advance -= previous_advance;
+                line_start = previous;
+            }
+            previous = characters;
+            previous_advance = advance;
+        }
+        if pieces.is_empty() {
+            return None;
+        }
+        pieces.push(slicer.slice_until_character_offset(run.character_count(), trailing, false)?);
+        Some(pieces)
     }
 
     pub(crate) fn is_compatible_with_old_shaping_result(&self, old_segment: &Self) -> bool {

@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Textarea intrinsic width tracks changes to cols</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#textarea-effective-width">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  textarea { display: block; font: 20px/24px monospace; }
+</style>
+<body>
+<script>
+for (const [name, change, expected] of [
+  ["IDL setter", field => field.cols = 12, 12],
+  ["attribute replacement", field => field.setAttribute("cols", "6"), 6],
+  ["attribute removal", field => field.removeAttribute("cols"), 20],
+]) {
+  test(t => {
+    const field = document.createElement("textarea");
+    field.cols = 4;
+    const control = document.createElement("textarea");
+    control.cols = expected;
+    t.add_cleanup(() => {
+      field.remove();
+      control.remove();
+    });
+    document.body.append(field, control);
+    const width = control.offsetWidth;
+    assert_less_than(field.offsetWidth, width, "initial width");
+    change(field);
+    assert_equals(field.cols, expected);
+    assert_equals(field.offsetWidth, width, "same width as a fresh textarea");
+  }, "Changing cols updates intrinsic width via " + name);
+}
+</script>

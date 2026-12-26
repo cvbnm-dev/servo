@@ -116,6 +116,19 @@ impl<'a> HitTest<'a> {
         ) {
             search.collect_relevant_children(&hit.fragment, point_in_fragment);
         }
+        if self.flags.contains(HitTestFlags::IncludeCaretPosition) {
+            let closest = search.closest?;
+            // TextFragment::character_offset leaves points below the line
+            // unresolved so editing can move to the end of a text control.
+            // CSSOM needs a boundary in the closest text fragment instead.
+            return closest.dom_position().or_else(|| {
+                let fragment = &closest.fragment;
+                let offset = fragment.run_data.map_transformed_offset_to_dom_offset(
+                    fragment.character_range_in_dom_node.end,
+                );
+                Some((closest.node, offset))
+            });
+        }
         search.into_dom_position()
     }
 

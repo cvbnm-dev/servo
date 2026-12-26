@@ -594,6 +594,20 @@ pub struct ShapedTextSlice {
 }
 
 impl ShapedTextSlice {
+    /// Slice a word again during line layout, keeping its original shaping.
+    /// Character offsets are relative to this slice, not the whole shaped text.
+    pub fn slicer_at_start(&self) -> ShapedTextSlicer {
+        ShapedTextSlicer {
+            current_glyph_offset: if self.is_rtl() {
+                self.glyph_range.end
+            } else {
+                self.glyph_range.start
+            },
+            current_character_offset: Utf32CodeUnits(0),
+            shaped_text: self.shaped_text.clone(),
+        }
+    }
+
     /// Return the number of glyphs represented by this [`ShapedTextSlice`].
     #[inline]
     pub fn glyph_count(&self) -> usize {
