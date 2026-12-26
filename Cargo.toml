@@ -244,7 +244,7 @@ speexdsp-resampler = "0.1.0"
 sponge-cursor = "0.1"
 string_cache = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-stylo = { version = "0.25.0" }
+stylo = { version = "0.25.0", git = "https://github.com/cvbnm-dev/stylo", rev = "9cd333ad50006942d98fde6b869b2fe6735c0c76" }
 stylo_atoms = { version = "0.25.0" }
 stylo_dom = { version = "0.25.0" }
 stylo_malloc_size_of = { version = "0.25.0" }
