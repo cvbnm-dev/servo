@@ -699,9 +699,10 @@ pub enum GamepadHapticEffectType {
     DualRumble(DualRumbleEffectParams),
 }
 
-/// Pre-request CSP result for this one script, stylesheet or data request.
-/// Every other destination stays `Unavailable`. This is not a grant of
-/// network access or a response-policy decision.
+/// Pre-request CSP result for a script, stylesheet, image or data request.
+/// Other destinations produce `Unavailable`. An `Allowed` result requires
+/// an enforcing policy and an unchanged same-origin request. Network access
+/// and response policy are governed separately.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub enum PolicyDecision {
     #[default]
