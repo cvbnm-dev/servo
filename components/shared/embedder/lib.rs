@@ -714,6 +714,12 @@ pub enum PolicyDecision {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct WebResourceRequest {
     pub policy: PolicyDecision,
+    /// The combined CSP pre-request check allowed this initial cross-origin
+    /// HTTPS image and the container had an enforcing `img-src` directive.
+    /// This does not establish the policy's provenance, a response decision,
+    /// or transmission. It supplies no request or response permission.
+    #[serde(default)]
+    pub observed_cross_origin_image_csp: bool,
     /// Diagnostic provenance only. Never use this field to allow a request.
     pub internal_data_image: bool,
     #[serde(

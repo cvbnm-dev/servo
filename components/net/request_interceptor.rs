@@ -27,12 +27,14 @@ impl RequestInterceptor {
         request: &mut Request,
         response: &mut Option<Response>,
         policy: embedder_traits::PolicyDecision,
+        observed_cross_origin_image_csp: bool,
         timing_info: &ResourceFetchTimingContainer,
     ) {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let is_for_main_frame = matches!(request.destination, Destination::Document);
         let web_resource_request = WebResourceRequest {
             policy,
+            observed_cross_origin_image_csp,
             internal_data_image: request.is_internal_request == net_traits::request::InternalRequest::Yes &&
                 request.destination == Destination::Image && request.url().scheme() == "data",
             method: request.method.clone(),

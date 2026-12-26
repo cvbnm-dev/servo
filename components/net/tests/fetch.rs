@@ -1622,7 +1622,7 @@ fn test_fetch_request_intercepted() {
 
 #[tokio::test]
 async fn image_interception_reports_only_proven_policy() {
-    use csp::{CspList, Policy, PolicyDisposition, PolicySource};
+    use csp::{CspList, PolicyDisposition, PolicySource};
     use embedder_traits::{PolicyDecision, WebResourceResponseMsg};
     use net::embedder::NetToEmbedderMsg;
 
@@ -1630,20 +1630,21 @@ async fn image_interception_reports_only_proven_policy() {
     let same_origin = ServoUrl::parse("https://reader.example.invalid/page.png").unwrap();
     let cross_origin = ServoUrl::parse("https://images.example.invalid/page.png").unwrap();
     let redirected = ServoUrl::parse("https://reader.example.invalid/redirected.png").unwrap();
+    let cross_redirect = ServoUrl::parse("https://images.example.invalid/second.png").unwrap();
     let cases = [
         (
             "enforced image rule",
             &same_origin,
             None,
             Some(("img-src 'self'", PolicyDisposition::Enforce)),
-            Some(PolicyDecision::Allowed),
+            Some((PolicyDecision::Allowed, false)),
         ),
         (
             "enforced fallback",
             &same_origin,
             None,
             Some(("default-src 'self'", PolicyDisposition::Enforce)),
-            Some(PolicyDecision::Allowed),
+            Some((PolicyDecision::Allowed, false)),
         ),
         (
             "enforced denial",
@@ -1660,14 +1661,14 @@ async fn image_interception_reports_only_proven_policy() {
             &same_origin,
             None,
             None,
-            Some(PolicyDecision::Unavailable),
+            Some((PolicyDecision::Unavailable, false)),
         ),
         (
             "report-only policy",
             &same_origin,
             None,
             Some(("img-src 'self'", PolicyDisposition::Report)),
-            Some(PolicyDecision::Unavailable),
+            Some((PolicyDecision::Unavailable, false)),
         ),
         (
             "cross-origin image",
@@ -1677,14 +1678,98 @@ async fn image_interception_reports_only_proven_policy() {
                 "img-src https://images.example.invalid",
                 PolicyDisposition::Enforce,
             )),
-            Some(PolicyDecision::Unavailable),
+            Some((PolicyDecision::Unavailable, true)),
+        ),
+        (
+            "cross-origin with unrelated enforcing rule",
+            &cross_origin,
+            None,
+            Some(("script-src 'self'", PolicyDisposition::Enforce)),
+            Some((PolicyDecision::Unavailable, false)),
+        ),
+        (
+            "cross-origin report-only image rule",
+            &cross_origin,
+            None,
+            Some((
+                "img-src https://images.example.invalid",
+                PolicyDisposition::Report,
+            )),
+            Some((PolicyDecision::Unavailable, false)),
+        ),
+        (
+            "cross-origin allowed only by fallback",
+            &cross_origin,
+            None,
+            Some((
+                "default-src https://images.example.invalid",
+                PolicyDisposition::Enforce,
+            )),
+            Some((PolicyDecision::Unavailable, false)),
+        ),
+        (
+            "cross-origin image repeating its first redirect URL",
+            &cross_origin,
+            Some(&cross_origin),
+            Some((
+                "img-src https://images.example.invalid",
+                PolicyDisposition::Enforce,
+            )),
+            Some((PolicyDecision::Unavailable, false)),
+        ),
+        (
+            "cross-origin image redirected to a different URL",
+            &cross_origin,
+            Some(&cross_redirect),
+            Some((
+                "img-src https://images.example.invalid",
+                PolicyDisposition::Enforce,
+            )),
+            Some((PolicyDecision::Unavailable, false)),
+        ),
+        (
+            "two enforcing policies permit the cross-origin image",
+            &cross_origin,
+            None,
+            Some((
+                "img-src https://images.example.invalid, default-src https://images.example.invalid",
+                PolicyDisposition::Enforce,
+            )),
+            Some((PolicyDecision::Unavailable, true)),
+        ),
+        (
+            "enforcing fallback blocks the explicitly allowed cross-origin image",
+            &cross_origin,
+            None,
+            Some((
+                "img-src https://images.example.invalid, default-src 'none'",
+                PolicyDisposition::Enforce,
+            )),
+            None,
+        ),
+        (
+            "cross-origin image denied",
+            &cross_origin,
+            None,
+            Some(("img-src 'none'", PolicyDisposition::Enforce)),
+            None,
+        ),
+        (
+            "two enforcing policies disagree on the cross-origin image",
+            &cross_origin,
+            None,
+            Some((
+                "img-src https://images.example.invalid, img-src 'none'",
+                PolicyDisposition::Enforce,
+            )),
+            None,
         ),
         (
             "redirected same-origin image",
             &same_origin,
             Some(&redirected),
             Some(("img-src 'self'", PolicyDisposition::Enforce)),
-            Some(PolicyDecision::Unavailable),
+            Some((PolicyDecision::Unavailable, false)),
         ),
     ];
 
@@ -1702,7 +1787,7 @@ async fn image_interception_reports_only_proven_policy() {
         });
         let policy_container = PolicyContainer {
             csp_list: policy.map(|(text, disposition)| {
-                CspList(vec![Policy::parse(text, PolicySource::Header, disposition)])
+                CspList::parse(text, PolicySource::Header, disposition)
             }),
             ..Default::default()
         };
@@ -1728,7 +1813,9 @@ async fn image_interception_reports_only_proven_policy() {
         drop(context);
         let intercepted = observer.join().unwrap();
         assert_eq!(
-            intercepted.as_ref().map(|request| request.policy),
+            intercepted.as_ref().map(|request| {
+                (request.policy, request.observed_cross_origin_image_csp)
+            }),
             expected,
             "{label}"
         );
