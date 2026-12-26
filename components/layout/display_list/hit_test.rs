@@ -27,7 +27,9 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
 use crate::display_list::clip::{Clip, ClipId};
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
 use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
-use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
+use crate::fragment_tree::{
+    BackgroundMode, BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment,
+};
 use crate::geom::PhysicalRect;
 
 struct DomPositionCandidate {
@@ -206,6 +208,11 @@ impl PaintTraversalHandler for HitTest<'_> {
     }
 
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
+        // Table rows and row groups paint their background through cell fragments.
+        // The traversal still visits the cells.
+        if matches!(fragment.box_fragment.background_mode, BackgroundMode::None) {
+            return;
+        }
         Fragment::Box(fragment.box_fragment.clone()).hit_test(state, self);
     }
 
