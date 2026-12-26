@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Zoomed border and outline defaults equal medium</title>
+<link rel="help" href="https://drafts.csswg.org/css-viewport/#zoom-property">
+<link rel="help" href="https://drafts.csswg.org/css-borders-4/#border-width">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+.sample { border-style: solid; outline-style: solid; width: 10px }
+</style>
+<body>
+<script>
+const properties = ["borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth", "outlineWidth"];
+
+function widths(parent, zoom, value) {
+  const element = document.createElement("div");
+  element.className = "sample";
+  element.style.zoom = zoom;
+  if (value !== "") {
+    element.style.borderWidth = value;
+    element.style.outlineWidth = value;
+  }
+  parent.appendChild(element);
+  const style = getComputedStyle(element);
+  return properties.map(property => style[property]);
+}
+
+for (const [outer, inner] of [[1, 1], [1, 1.5], [1, 2], [1, 10], [2, 1], [2, 1.5]]) {
+  const parent = document.createElement("div");
+  parent.className = "sample";
+  Object.assign(parent.style, { zoom: outer, borderWidth: "7px", outlineWidth: "7px" });
+  document.body.appendChild(parent);
+  test(() => {
+    assert_array_equals(widths(parent, inner, "medium"), widths(parent, inner, "3px"));
+  }, `medium equals 3px at ancestor zoom ${outer} and element zoom ${inner}`);
+  for (const value of ["", "initial", "unset", "revert"]) {
+    test(() => {
+      assert_array_equals(widths(parent, inner, value), widths(parent, inner, "medium"));
+    }, `${value || "omitted"} equals medium at ancestor zoom ${outer} and element zoom ${inner}`);
+  }
+  test(() => {
+    assert_array_equals(widths(parent, inner, "inherit"), widths(parent, inner, "7px"));
+  }, `explicit inherit preserves widths at ancestor zoom ${outer} and element zoom ${inner}`);
+}
+</script>
