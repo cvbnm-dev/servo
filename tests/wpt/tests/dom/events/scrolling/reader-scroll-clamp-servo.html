@@ -1,0 +1,46 @@
+<!doctype html>
+<title>Element scroll events when layout reduces the scroll range</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#scrolling-events">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function nextRenderingUpdate() {
+  return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
+for (const [height, expected, events] of [
+  [250, 100, []],
+  [150, 50, ["scroll", "scrollend"]],
+  [0, 0, ["scroll", "scrollend"]],
+]) {
+  promise_test(async t => {
+    const scroller = document.createElement("div");
+    scroller.style.cssText = "width:100px; height:100px; overflow:auto";
+    const content = document.createElement("div");
+    content.style.height = "300px";
+    scroller.append(content);
+    document.body.append(scroller);
+    t.add_cleanup(() => scroller.remove());
+
+    scroller.scrollTop = 100;
+    assert_equals(scroller.scrollTop, 100);
+    await nextRenderingUpdate();
+
+    const seen = [];
+    for (const name of ["scroll", "scrollend"]) {
+      scroller.addEventListener(name, event => seen.push(event.type));
+    }
+    content.style.height = height + "px";
+    assert_equals(scroller.scrollTop, expected);
+    assert_array_equals(seen, [], "A layout read must not dispatch synchronously");
+    await nextRenderingUpdate();
+    assert_array_equals(seen, events);
+
+    content.style.height = "300px";
+    assert_equals(scroller.scrollTop, expected);
+    await nextRenderingUpdate();
+    assert_array_equals(seen, events, "Restoring space must not repeat events");
+  }, "Shrinking content to " + height + "px leaves scrollTop at " + expected);
+}
+</script>
