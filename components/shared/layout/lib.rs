@@ -276,6 +276,8 @@ bitflags! {
     pub struct HitTestFlags: u8 {
         /// Whether to populate [`HitTestResult::dom_position_for_selection`]
         const IncludeDomPosition = 0b0000_0001;
+        /// Resolve a CSSOM caret below the closest line at its trailing edge.
+        const IncludeCaretPosition = 0b0000_0010;
     }
 }
 

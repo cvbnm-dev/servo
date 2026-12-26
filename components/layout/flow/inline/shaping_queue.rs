@@ -251,7 +251,7 @@ pub(crate) fn breaks_for_break_spaces(character: char) -> bool {
 
 /// Returns a tuple containing the [`TrailingWhiteSpace`] values for the text and boolean
 /// indicating whether all of the content was white space.
-fn trailing_white_space_of(
+pub(super) fn trailing_white_space_of(
     text: &str,
     style: &ComputedValues,
 ) -> (TrailingWhiteSpace<Utf32CodeUnits>, bool) {

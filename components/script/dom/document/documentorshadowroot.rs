@@ -165,7 +165,7 @@ impl DocumentOrShadowRoot {
 
     /// Check CSSOM View bounds before narrowing the coordinates for layout.
     /// Otherwise an out-of-bounds double can round to the viewport edge.
-    fn viewport_point(
+    pub(crate) fn viewport_point(
         &self,
         x: Finite<f64>,
         y: Finite<f64>,

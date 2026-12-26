@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Textareas use ordinary wrap opportunities before splitting overlong words</title>
+<link rel="help" href="https://drafts.csswg.org/css-text-3/#overflow-wrap-property">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  textarea { display:block; width:4ch; height:72px; margin:0; padding:0; border:0;
+             font:20px/24px monospace; }
+</style>
+<body>
+<script>
+const sequence = "12345678\n901234567890";
+for (const [name, style, value, second, third] of [
+  ["default textarea", "", sequence, 4, 10],
+  ["explicit break-word", "overflow-wrap:break-word", sequence, 4, 10],
+  ["normal wrapping", "overflow-wrap:normal", sequence, 9],
+  ["preserved lines", "white-space:pre", sequence, 9],
+  ["fitting words", "", "12 34\n56", 3, 7],
+  ["long second word", "", "12 34567890", 3, 8],
+  ["space after fitting word", "", "1234 5678\n9", 5, 11],
+  ["space after long word", "", "12345678 9012", 4, 10],
+  ["combining character", "", "1234\u03015678\n9", 5, 11],
+  ["explicit line breaks", "", "1234\n5678\n9", 5, 11],
+  ["break-all", "word-break:break-all", "12 34\n56", 4, 7],
+]) {
+  test(t => {
+    const field = document.createElement("textarea");
+    t.add_cleanup(() => field.remove());
+    field.style.cssText = style;
+    field.value = value;
+    document.body.prepend(field);
+    const rect = field.getBoundingClientRect();
+    function check(x, y, offset) {
+      const position = document.caretPositionFromPoint(rect.left + x, rect.top + y);
+      assert_equals(position.offsetNode, field, "caret belongs to the textarea");
+      assert_equals(position.offset, offset, "UTF-16 offset at y=" + y);
+    }
+    check(1, 36, second);
+    if (third !== undefined) {
+      check(rect.width / 4 + 1, 60, third);
+    }
+    assert_equals(field.value, value, "soft breaks preserve the value");
+  }, name);
+}
+</script>

@@ -4,6 +4,7 @@
 
 pub(crate) use self::range::*;
 pub(crate) mod abstractrange;
+pub(crate) mod caretposition;
 #[allow(clippy::module_inception, reason = "The interface name is Range")]
 pub(crate) mod range;
 pub(crate) mod staticrange;
