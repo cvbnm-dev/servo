@@ -188,6 +188,9 @@ pub(crate) struct InlineFormattingContext {
     /// text container.
     is_single_line_text_input: bool,
 
+    /// Whether this context contains the native editor or placeholder of a textarea.
+    is_textarea_text_container: bool,
+
     /// Whether or not this is an [`InlineFormattingContext`] has right-to-left content, which
     /// will require reordering during layout.
     has_right_to_left_content: bool,
@@ -2266,6 +2269,7 @@ impl InlineFormattingContext {
             has_first_formatted_line,
             contains_floats: builder.contains_floats,
             is_single_line_text_input,
+            is_textarea_text_container: builder.is_textarea_text_container,
             has_right_to_left_content,
             tab_size_multiplier: Default::default(),
         }

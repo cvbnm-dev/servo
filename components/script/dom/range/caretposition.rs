@@ -90,10 +90,9 @@ impl CaretPosition {
                 break;
             };
             if !shadow.is_user_agent_widget()
-                && options
-                    .shadowRoots
-                    .iter()
-                    .any(|allowed| allowed.upcast::<Node>() == &*root)
+                && options.shadowRoots.iter().any(|allowed| {
+                    root.is_shadow_including_inclusive_ancestor_of(allowed.upcast::<Node>())
+                })
             {
                 break;
             }
@@ -149,13 +148,18 @@ impl CaretPositionMethods<crate::DomTypeHolder> for CaretPosition {
     /// <https://drafts.csswg.org/cssom-view/#dom-caretposition-getclientrect>
     fn GetClientRect(&self, cx: &mut JSContext) -> Option<DomRoot<DOMRect>> {
         let mut offset = self.offset;
-        let node = if is_text_control(&self.node) {
+        let is_widget = is_text_control(&self.node);
+        let node = if is_widget {
             if let Some(input) = self.node.downcast::<HTMLInputElement>()
                 && input.is_password_field()
             {
-                offset = Utf16CodeUnits(offset)
-                    .to_utf32_code_units_in(&input.value_text().str())
-                    .0;
+                let value = input.value_text();
+                let value = value.str();
+                // A saved UTF-16 offset can outlive the value it indexed.
+                if offset > Utf16CodeUnits::length_of(AssumeUnder4GB, &value).0 {
+                    return None;
+                }
+                offset = Utf16CodeUnits(offset).to_utf32_code_units_in(&value).0;
             }
             editor_text(&self.node)?
         } else {
@@ -165,6 +169,10 @@ impl CaretPositionMethods<crate::DomTypeHolder> for CaretPosition {
             return None;
         }
         let range = Range::new(cx, &node.owner_document(), &node, offset, &node, offset);
-        range.GetClientRects(cx).Item(0)
+        if is_widget {
+            range.GetClientRects(cx).Item(0)
+        } else {
+            Some(range.GetBoundingClientRect(cx))
+        }
     }
 }

@@ -66,4 +66,62 @@ test(() => {
   assert_equals(exposed.offsetNode, input);
   assert_equals(exposed.offset, 0);
 }, "Editing controls expose their host and respect enclosing author roots");
+
+test(() => {
+  const host = document.createElement("div");
+  stage.replaceChildren(host);
+  const outer = host.attachShadow({mode: "open"});
+  const span = document.createElement("span");
+  span.textContent = "outer";
+  const innerHost = document.createElement("div");
+  outer.append(span, innerHost);
+  const inner = innerHost.attachShadow({mode: "open"});
+  inner.textContent = "inner";
+  const position = caretAt(span, {shadowRoots: [inner]});
+  assert_equals(position.offsetNode, span.firstChild);
+  assert_equals(position.offset, 0);
+}, "A supplied descendant root includes its shadow-including ancestor root");
+
+test(() => {
+  const host = document.createElement("div");
+  stage.replaceChildren("a", host);
+  const root = host.attachShadow({mode: "closed"});
+  const span = document.createElement("span");
+  span.textContent = "abc";
+  root.append(span);
+  const pos = caretAt(span);
+  assert_equals(pos.offsetNode, stage);
+  assert_equals(pos.offset, 1);
+  const range = new Range();
+  range.setStart(stage, 1);
+  range.collapse(true);
+  const expected = range.getBoundingClientRect();
+  const actual = pos.getClientRect();
+  assert_true(actual instanceof DOMRect);
+  for (const property of ["x", "y", "width", "height"]) {
+    assert_equals(actual[property], expected[property], property);
+  }
+}, "An element boundary uses the bounding rectangle of its collapsed range");
+
+test(() => {
+  const after = [];
+  for (const type of ["text", "password"]) {
+    const input = document.createElement("input");
+    input.type = type;
+    input.style.cssText = "font:inherit; border:none; padding:0; width:240px";
+    input.value = "A😀Z";
+    stage.replaceChildren(input);
+    const rect = input.getBoundingClientRect();
+    const pos = document.caretPositionFromPoint(rect.right - 2, rect.y + rect.height / 2);
+    assert_equals(pos.offsetNode, input);
+    assert_equals(pos.offset, 4);
+    assert_true(pos.getClientRect() instanceof DOMRect);
+    input.value = "x";
+    assert_equals(pos.offsetNode, input);
+    assert_equals(pos.offset, 4);
+    after.push(pos.getClientRect() !== null);
+  }
+  assert_equals(after[1], after[0], "shortening treats password and plain text offsets alike");
+}, "Editing controls preserve the saved UTF-16 offset when their value is shortened");
+
 </script>

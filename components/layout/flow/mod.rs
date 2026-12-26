@@ -722,16 +722,25 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
             // estimates it from the font size. Servo has no scrollbar gutter.
             let columns = textarea_size.columns as f32;
             let style = constraint_space.style;
-            let effective_width = get_font_for_first_font_for_style(style, &layout_context.font_context)
-                .map(|font| font.metrics().average_advance)
-                .filter(|advance| *advance > Au::zero())
-                .map(|advance| advance.scale_by(columns))
-                .unwrap_or_else(|| {
-                    Au::from(compute_unitless_value_as_servo_character_width(
-                        columns,
-                        style.get_font().font_size.computed_size(),
-                    ))
-                });
+            let effective_width =
+                get_font_for_first_font_for_style(style, &layout_context.font_context)
+                    .and_then(|font| {
+                        let metrics = font.metrics();
+                        [
+                            Some(metrics.average_advance),
+                            metrics.zero_horizontal_advance,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|advance| *advance > Au::zero())
+                    })
+                    .map(|advance| advance.scale_by(columns))
+                    .unwrap_or_else(|| {
+                        Au::from(compute_unitless_value_as_servo_character_width(
+                            columns,
+                            style.get_font().font_size.computed_size(),
+                        ))
+                    });
             return InlineContentSizesResult {
                 sizes: effective_width.into(),
                 depends_on_block_constraints: false,

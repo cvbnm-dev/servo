@@ -290,13 +290,13 @@ impl TextRunSegment {
         }
 
         let style = text_run.inline_styles().style.borrow();
-        let break_word = ifc.text_wrap_mode == TextWrapMode::Wrap &&
-            *style.get_overflow_wrap() == OverflowWrap::BreakWord &&
-            self.leading_overlap.0 == 0;
+        let break_word = ifc.ifc.is_textarea_text_container
+            && ifc.text_wrap_mode == TextWrapMode::Wrap
+            && *style.get_overflow_wrap() == OverflowWrap::BreakWord
+            && self.leading_overlap.0 == 0;
         let context = ifc.ifc;
-        let mut remaining = break_word.then(|| {
-            &context.text_content()[Utf8CodeUnits::to_usize_range(&self.byte_range)]
-        });
+        let mut remaining = break_word
+            .then(|| &context.text_content()[Utf8CodeUnits::to_usize_range(&self.byte_range)]);
         let mut character_range_start = self.character_range.start;
         let mut glyph_start = character_range_start + self.leading_overlap;
         for (run_index, run) in self.runs.iter().enumerate() {
@@ -387,9 +387,9 @@ impl TextRunSegment {
             if characters > content_end {
                 break;
             }
-            while let Some(glyph) = glyphs.next_if(|glyph| {
-                glyph_characters < characters || glyph.character_count().0 == 0
-            }) {
+            while let Some(glyph) = glyphs
+                .next_if(|glyph| glyph_characters < characters || glyph.character_count().0 == 0)
+            {
                 advance += glyph.advance();
                 glyph_characters += glyph.character_count();
             }
