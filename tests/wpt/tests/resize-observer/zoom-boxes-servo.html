@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Resize observations use local CSS sizes under nested zoom</title>
+<link rel="help" href="https://drafts.csswg.org/css-viewport/#zoom-om">
+<link rel="help" href="https://drafts.csswg.org/resize-observer/#calculate-box-size">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function mount(t) {
+  const host = document.createElement("div");
+  const target = document.createElement("div");
+  host.style.zoom = "2";
+  target.style.cssText = "zoom:1.5;width:40px;height:24px;padding:4px 6px;border:2px solid";
+  host.append(target);
+  document.body.append(host);
+  t.add_cleanup(() => host.remove());
+  return target;
+}
+
+promise_test(async t => {
+  const target = mount(t);
+  const entry = await new Promise(resolve => {
+    const observer = new ResizeObserver(entries => t.step_timeout(() => resolve(entries[0]), 0));
+    t.add_cleanup(() => observer.disconnect());
+    observer.observe(target);
+  });
+  assert_equals(target.getBoundingClientRect().width, 168);
+  const rect = entry.contentRect;
+  assert_array_equals([rect.x, rect.y, rect.width, rect.height], [6, 4, 40, 24]);
+  const content = entry.contentBoxSize[0];
+  const border = entry.borderBoxSize[0];
+  assert_array_equals([content.inlineSize, content.blockSize], [40, 24]);
+  assert_array_equals([border.inlineSize, border.blockSize], [56, 36]);
+}, "Padding, content and border measures exclude ancestor and local zoom");
+
+for (const box of ["content-box", "border-box"]) {
+  promise_test(async t => {
+    const target = mount(t);
+    const widths = [];
+    // A second target guarantees a delivery even if zoom alone does not
+    // change the observed size. Compare entries from the same delivery.
+    const control = document.createElement("div");
+    control.style.cssText = "width:10px;height:10px";
+    document.body.append(control);
+    t.add_cleanup(() => control.remove());
+    let delivered;
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target === target) widths.push(entry.contentRect.width);
+      }
+      // Leave the resize delivery loop before the next mutation.
+      if (entries.some(entry => entry.target === control)) t.step_timeout(delivered, 0);
+    });
+    t.add_cleanup(() => observer.disconnect());
+    function nextDelivery(width) {
+      return new Promise(resolve => {
+        delivered = resolve;
+        control.style.width = width + "px";
+      });
+    }
+    observer.observe(target, {box});
+    observer.observe(control);
+    await nextDelivery(11);
+    target.parentElement.style.zoom = "4";
+    await nextDelivery(12);
+    assert_equals(target.getBoundingClientRect().width, 336);
+    assert_array_equals(widths, [40], "Only the rendered size changed");
+    target.style.width = "41px";
+    await nextDelivery(13);
+    assert_array_equals(widths, [40, 41], "The local width changed");
+  }, box + " observation ignores a change in zoom alone");
+}
+
+for (const sizing of ["border-box", "content-box"]) {
+  promise_test(async t => {
+    const target = mount(t);
+    target.parentElement.style.cssText = "width:344px;height:172px";
+    target.style.cssText = "width:100%;height:100%;zoom:2.6875;padding:2px 12.5% 4px 2px;box-sizing:" + sizing;
+    const entry = await new Promise(resolve => {
+      const observer = new ResizeObserver(entries => t.step_timeout(() => resolve(entries[0]), 0));
+      t.add_cleanup(() => observer.disconnect());
+      observer.observe(target);
+    });
+    const border = entry.borderBoxSize[0];
+    const content = entry.contentBoxSize[0];
+    const rect = entry.contentRect;
+    assert_array_equals([rect.x, rect.y], [2, 2]);
+    const borderBox = sizing === "border-box";
+    assert_array_equals([border.inlineSize, border.blockSize], borderBox ? [128, 64] : [146, 70]);
+    assert_array_equals([content.inlineSize, content.blockSize], borderBox ? [110, 58] : [128, 64]);
+    assert_array_equals([rect.width, rect.height], [content.inlineSize, content.blockSize]);
+  }, sizing + " preserves fractional absolute padding and resolves percentage padding under zoom");
+}
+</script>

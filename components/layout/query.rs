@@ -283,8 +283,29 @@ pub fn process_resolved_style_request(
         // >    elements m11, m22, m33 and m44 of transform must be set to 1; all other
         // >    elements of transform must be set to 0.
         // > 2. Post-multiply all <transform-function>s in <transform-list> to transform.
-        let length_rect = box_fragment
+        let mut length_rect = box_fragment
             .map(|box_fragment| au_rect_to_length_rect(&box_fragment.border_rect()).to_untyped());
+
+        // Resolve lengths and the percentage basis in local CSS pixels before
+        // composing the matrix. Numeric matrix() entries are already local.
+        // <https://drafts.csswg.org/css-viewport/#zoom-om>
+        let resolved;
+        let transform_list = if style.effective_zoom.is_one() {
+            transform_list
+        } else {
+            use style::values::resolved::{Context, ToResolvedValue};
+            let context = Context {
+                style,
+                for_property: PropertyId::NonCustom(longhand_id.into()),
+                current_longhand: Some(longhand_id),
+            };
+            if let Some(rect) = &mut length_rect {
+                rect.size.width = rect.size.width.to_resolved_value(&context);
+                rect.size.height = rect.size.height.to_resolved_value(&context);
+            }
+            resolved = transform_list.clone().to_resolved_value(&context);
+            &resolved
+        };
         let (transform, is_3d) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
 
         // > 3. Chose between <matrix()> or <matrix3d()> serialization:
@@ -511,7 +532,10 @@ fn resolve_grid_template(
         // > When an element generates a grid container box, the resolved value of its grid-template-rows or
         // > grid-template-columns property in a standalone axis is the used value, serialized with:
         GenericGridTemplateComponent::None | GenericGridTemplateComponent::TrackList(_) => {
-            (!track_info.positions.is_empty()).then(|| track_info.to_track_list_string(1.0))
+            // Taffy stores zoomed track positions. Serialize the used lengths
+            // in the grid's local CSS pixels, including any inherited zoom.
+            (!track_info.positions.is_empty())
+                .then(|| track_info.to_track_list_string(style.effective_zoom.value()))
         },
 
         // <https://drafts.csswg.org/css-grid/#resolved-track-list-subgrid>

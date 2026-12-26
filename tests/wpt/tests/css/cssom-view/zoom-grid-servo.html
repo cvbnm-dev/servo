@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS zoom and resolved grid track sizes</title>
+<link rel="help" href="https://drafts.csswg.org/css-grid/#resolved-track-list-standalone">
+<link rel="help" href="https://drafts.csswg.org/css-viewport/#zoom-om">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function mount(t) {
+  const parent = document.createElement("div");
+  const grid = document.createElement("div");
+  grid.style.cssText = "display:grid;width:100px;height:80px;gap:4px";
+  parent.append(grid);
+  document.body.append(parent);
+  t.add_cleanup(() => parent.remove());
+  return grid;
+}
+
+test(t => {
+  const grid = mount(t);
+  grid.style.gridTemplateColumns = "[start] 20px [middle] 1fr [end]";
+  grid.style.gridTemplateRows = "25% 1fr";
+  grid.parentElement.style.zoom = "2";
+  grid.style.zoom = "150%";
+  const style = getComputedStyle(grid);
+  assert_equals(grid.getBoundingClientRect().width, 300);
+  assert_equals(style.gridTemplateColumns, "[start] 20px [middle] 76px [end]");
+  assert_equals(style.gridTemplateRows, "20px 56px");
+}, "Nested zoom keeps named lines and reports resolved tracks in local CSS pixels");
+
+test(t => {
+  const grid = mount(t);
+  grid.style.gridTemplateColumns = "repeat(2, 1fr)";
+  grid.style.gridTemplateRows = "18px 1fr";
+  const style = getComputedStyle(grid);
+  for (const zoom of [0.5, 2, 1]) {
+    grid.parentElement.style.zoom = zoom;
+    assert_equals(grid.getBoundingClientRect().height, 80 * zoom);
+    assert_equals(style.gridTemplateColumns, "48px 48px");
+    assert_equals(style.gridTemplateRows, "18px 58px");
+  }
+}, "A live resolved track list follows changes to ancestor zoom");
+
+test(t => {
+  const grid = mount(t);
+  grid.style.zoom = "2";
+  grid.style.gridAutoColumns = "28px";
+  grid.style.gridAutoRows = "12px";
+  const child = document.createElement("div");
+  child.style.zoom = "3";
+  grid.append(child);
+  assert_equals(grid.getBoundingClientRect().width, 200);
+  const style = getComputedStyle(grid);
+  assert_equals(style.gridTemplateColumns, "28px");
+  assert_equals(style.gridTemplateRows, "12px");
+}, "Implicit tracks use their grid's zoom independently of the item's zoom");
+</script>
