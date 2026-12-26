@@ -1,0 +1,191 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cached image decode and load events when picture selects an image</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+"use strict";
+
+const green = new URL("/images/green.png?image-decode-with-quick-attach-retained-test", document.baseURI).href;
+const blue = new URL("/images/blue.png", document.baseURI).href;
+
+function nextLoad(image) {
+  return new Promise((resolve, reject) => {
+    image.addEventListener("load", resolve, {once: true});
+    image.addEventListener("error", reject, {once: true});
+  });
+}
+
+async function loadImage(url) {
+  const image = new Image();
+  const loaded = nextLoad(image);
+  image.src = url;
+  await Promise.all([loaded, image.decode()]);
+  return image;
+}
+
+function cachedGreen(warm) {
+  const image = new Image();
+  const loads = [];
+  image.addEventListener("load", () => loads.push(image.currentSrc));
+  const loaded = nextLoad(image);
+  image.src = green;
+  assert_true(image.complete, "The cached image is synchronously available");
+  assert_equals(image.naturalWidth, warm.naturalWidth);
+  return {image, loads, loaded};
+}
+
+function createPicture(t) {
+  const picture = document.body.appendChild(document.createElement("picture"));
+  t.add_cleanup(() => picture.remove());
+  return picture;
+}
+
+promise_test(async t => {
+  const picture = createPicture(t);
+  const {image, loads, loaded} = cachedGreen(await loadImage(green));
+  const first = image.decode();
+  picture.append(image);
+  const completeAfterInsertion = image.complete;
+  await Promise.all([first, loaded, loadImage(green)]);
+  assert_true(completeAfterInsertion, "Insertion retains the current request");
+  assert_equals(image.currentSrc, green);
+  assert_array_equals(loads, [green]);
+}, "Inserting a cached image into an empty picture preserves its pending decode");
+
+promise_test(async t => {
+  const picture = createPicture(t);
+  const source = document.createElement("source");
+  await loadImage(blue);
+  source.srcset = blue;
+  picture.append(source);
+  const {image, loads, loaded} = cachedGreen(await loadImage(green));
+  const first = image.decode();
+  picture.append(image);
+  await Promise.all([promise_rejects_dom(t, "EncodingError", first), loaded]);
+  await image.decode();
+  assert_equals(image.currentSrc, blue);
+  assert_array_equals(loads, [blue]);
+}, "A picture selecting a different source rejects the original decode and loads the selected image");
+
+promise_test(async t => {
+  const replacement = await loadImage(blue);
+  const {image, loads, loaded} = cachedGreen(await loadImage(green));
+  image.src = blue;
+  assert_true(image.complete, "The replacement is also cached");
+
+  // The marker queues another cached image load after both assignments.
+  // Observe the earlier queued tasks without relying on elapsed time.
+  const marker = loadImage(green);
+  await Promise.all([loaded, image.decode(), marker]);
+  assert_array_equals(loads, [blue], "Only the replacement fires load");
+  assert_equals(image.currentSrc, blue);
+  assert_equals(image.naturalWidth, replacement.naturalWidth);
+}, "A queued load for a cached image cannot overwrite a newer cached request");
+promise_test(async t => {
+  const warmed = await loadImage(green);
+  const picture = createPicture(t);
+  const source = document.createElement("source");
+  source.srcset = green + " 2x";
+  picture.append(source);
+  const {image, loaded} = cachedGreen(warmed);
+  picture.append(image);
+  await loaded;
+  await image.decode();
+  assert_equals(image.currentSrc, green);
+  assert_equals(image.naturalWidth, warmed.naturalWidth / 2);
+  assert_equals(image.naturalHeight, warmed.naturalHeight / 2);
+}, "Picture insertion uses the selected density even when the URL stays the same");
+promise_test(async t => {
+  const image = await loadImage(green);
+  const loads = [];
+  image.addEventListener("load", () => loads.push(image.currentSrc));
+  image.src = green;
+  // A later cached image queues its load after the same-value assignment.
+  await loadImage(green);
+  assert_array_equals(loads, [green]);
+}, "Setting the same cached src outside picture still fires load");
+
+promise_test(async t => {
+  const image = await loadImage(green);
+  const picture = createPicture(t);
+  const source = document.createElement("source");
+  source.srcset = green;
+  picture.append(source);
+
+  // Allow image selection to start, but do not let a response task run.
+  // The previous completed URL is green while this request is unavailable.
+  image.src = blue + "?image-decode-with-quick-attach-cold-" + Math.random();
+  await Promise.resolve();
+  assert_false(image.complete, "The replacement has not completed");
+  const loaded = nextLoad(image);
+  picture.append(image);
+  await loaded;
+  await image.decode();
+  assert_equals(image.currentSrc, green);
+  assert_equals(image.naturalWidth, 100);
+}, "An incomplete replacement cannot stand in for the old cached source");
+
+promise_test(async t => {
+  const url = green + "-anonymous";
+  function request() {
+    const image = new Image();
+    image.crossOrigin = "anonymous";
+    const loaded = nextLoad(image);
+    image.src = url;
+    return {image, loaded};
+  }
+  const warm = request();
+  await Promise.all([warm.loaded, warm.image.decode()]);
+  const picture = createPicture(t);
+  const {image, loaded} = request();
+  assert_true(image.complete);
+  assert_equals(image.naturalWidth, warm.image.naturalWidth);
+  const first = image.decode();
+  picture.append(image);
+  assert_true(image.complete);
+  await Promise.all([first, loaded]);
+  assert_equals(image.currentSrc, url);
+}, "Matching same-origin anonymous image requests use their existing cache entry");
+promise_test(async t => {
+  const lowDensity = Math.min(0.5, devicePixelRatio / 2);
+  await loadImage(blue);
+  const picture = createPicture(t);
+  const source = document.createElement("source");
+  source.srcset = green + " " + lowDensity + "x, " + blue + " 1x";
+  picture.append(source);
+  const image = new Image();
+  const loaded = nextLoad(image);
+  image.srcset = green + " " + lowDensity + "x";
+  await loaded;
+  await image.decode();
+  assert_equals(image.currentSrc, green);
+  assert_greater_than(image.naturalWidth, 0);
+  picture.append(image);
+  // The stable-state selection microtask runs before this continuation.
+  // A first-candidate shortcut leaves the original 0.5x request in place.
+  await Promise.resolve();
+  await image.decode();
+  assert_equals(image.currentSrc, blue);
+  assert_equals(image.naturalWidth, 133);
+}, "A matching first candidate does not decide a multi-source picture");
+
+promise_test(async t => {
+  const picture = createPicture(t);
+  const source = document.createElement("source");
+  source.srcset = "https://[";
+  picture.append(source);
+  const image = await loadImage(green);
+  const error = new Promise((resolve, reject) => {
+    image.addEventListener("error", resolve, {once: true});
+    image.addEventListener("load", reject, {once: true});
+  });
+  picture.append(image);
+  await error;
+  await promise_rejects_dom(t, "EncodingError", image.decode());
+  assert_equals(image.naturalWidth, 0);
+}, "An unparseable picture candidate cannot keep a previously decoded image");
+</script>
