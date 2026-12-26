@@ -848,9 +848,14 @@ impl HTMLImageElement {
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
     pub(crate) fn update_the_image_data(&self, cx: &mut JSContext) {
-        // Cancel any outstanding tasks that were queued before.
-        self.generation.set(self.generation.get() + 1);
+        self.update_the_image_data_with_picture_insertion(cx, false);
+    }
 
+    fn update_the_image_data_with_picture_insertion(
+        &self,
+        cx: &mut JSContext,
+        inserted_into_picture: bool,
+    ) {
         // Step 1. If the element's node document is not fully active, then:
         if !self.owner_document().is_fully_active() {
             // TODO Step 1.1. Continue running this algorithm in parallel.
@@ -872,8 +877,13 @@ impl HTMLImageElement {
         // return.
         // Nothing specific to be done here since the user agent supports image processing.
 
-        // Always first set the current request to unavailable, ensuring img.complete is false.
-        // <https://html.spec.whatwg.org/multipage/#when-to-obtain-images>
+        // Keep the existing request and its queued load event when insertion
+        // selected the same fully available image in the current cache.
+        if inserted_into_picture && self.can_keep_picture_request() {
+            return;
+        }
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
         self.current_request.safe_borrow_mut(cx.no_gc()).state = State::Unavailable;
 
         // TODO Step 3. Let previousURL be the current request's current URL.
@@ -951,6 +961,10 @@ impl HTMLImageElement {
                         .dom_manipulation_task_source()
                         .queue(task!(image_load_event: move |cx| {
                             let this = this.root();
+
+                            if this.generation_id() != generation {
+                                return;
+                            }
 
                             // TODO Step 7.4.7.1. If restart animation is set, then restart the
                             // animation.
@@ -1108,6 +1122,35 @@ impl HTMLImageElement {
                 self.register_image_cache_callback(id, change_type);
             },
         }
+    }
+
+    fn can_keep_picture_request(&self) -> bool {
+        let request = self.current_request.borrow();
+        let source_set = self.source_set.borrow();
+        let [source] = source_set.image_sources.as_slice() else {
+            return false;
+        };
+        if !matches!(self.image_request.get(), ImageRequestPhase::Current) ||
+            !matches!(request.state, State::CompletelyAvailable) ||
+            source.descriptor.density != request.current_pixel_density
+        {
+            return false;
+        }
+
+        let Ok(url) = self.owner_document().encoding_parse_a_url(&USVString(source.url.clone()))
+        else {
+            return false;
+        };
+        let window = self.owner_window();
+        request.final_url.as_ref() == Some(&url) &&
+            window
+                .image_cache()
+                .get_image(
+                    url,
+                    window.origin().immutable().clone(),
+                    cors_setting_for_element(self.upcast()),
+                )
+                .is_some()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
@@ -2020,7 +2063,7 @@ impl VirtualMethods for HTMLImageElement {
         // Step 1. If insertedNode's parent is a picture element, then, count this as a relevant
         // mutation for insertedNode.
         if parent.is::<HTMLPictureElement>() && *parent == *context.parent {
-            self.update_the_image_data(cx);
+            self.update_the_image_data_with_picture_insertion(cx, true);
         }
     }
 
