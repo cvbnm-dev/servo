@@ -40,7 +40,7 @@ use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::http_status::HttpStatus;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
+    CredentialsMode, Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
 };
 use net_traits::response::{CacheState, Response, ResponseBody, ResponseType};
 use net_traits::{
@@ -1515,6 +1515,58 @@ fn test_fetch_with_devtools() {
 
     assert_eq!(devhttprequests.1, httprequest);
     assert_eq!(devhttpresponse, httpresponse);
+}
+
+#[tokio::test]
+async fn interception_reports_fetch_credentials_mode() {
+    use embedder_traits::{ResourceCredentialsMode, WebResourceResponseMsg};
+    use net::embedder::NetToEmbedderMsg;
+
+    let url = ServoUrl::parse("data:text/plain,fixture").unwrap();
+    let source = ServoUrl::parse("https://reader.example.invalid/").unwrap();
+    for (mode, expected) in [
+        (None, ResourceCredentialsMode::SameOrigin),
+        (
+            Some(CredentialsMode::CredentialsSameOrigin),
+            ResourceCredentialsMode::SameOrigin,
+        ),
+        (Some(CredentialsMode::Omit), ResourceCredentialsMode::Omit),
+        (
+            Some(CredentialsMode::Include),
+            ResourceCredentialsMode::Include,
+        ),
+    ] {
+        let (sender, receiver) = create_generic_embedder_proxy_and_receiver();
+        let mut context = new_fetch_context(None, Some(sender));
+        let observer = std::thread::spawn(move || {
+            let Ok(NetToEmbedderMsg::WebResourceRequested(_, request, response, _)) =
+                receiver.recv()
+            else {
+                return None;
+            };
+            response.send(WebResourceResponseMsg::CancelLoad).unwrap();
+            Some(request.credentials_mode)
+        });
+        let mut builder = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            UrlWithBlobClaim::new(url.clone(), None),
+            Referrer::NoReferrer,
+        )
+        .origin(source.origin())
+        .policy_container(Default::default());
+        if let Some(mode) = mode {
+            builder = builder.credentials_mode(mode);
+        }
+        let (sender, response) = tokio::sync::oneshot::channel();
+        let mut target = crate::FetchResponseCollector {
+            sender: Some(sender),
+        };
+        methods::fetch(builder.build(), &mut target, &mut context).await;
+        let response = response.await.unwrap();
+        drop(context);
+        assert!(response.is_network_error());
+        assert_eq!(observer.join().unwrap(), Some(expected), "{mode:?}");
+    }
 }
 
 #[test]

@@ -3,10 +3,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use content_security_policy::Destination;
-use embedder_traits::{GenericEmbedderProxy, WebResourceRequest, WebResourceResponseMsg};
+use embedder_traits::{
+    GenericEmbedderProxy, ResourceCredentialsMode, WebResourceRequest, WebResourceResponseMsg,
+};
 use log::error;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::Request;
+use net_traits::request::{CredentialsMode, Request};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
 
@@ -34,6 +36,11 @@ impl RequestInterceptor {
         let is_for_main_frame = matches!(request.destination, Destination::Document);
         let web_resource_request = WebResourceRequest {
             policy,
+            credentials_mode: match request.credentials_mode {
+                CredentialsMode::Omit => ResourceCredentialsMode::Omit,
+                CredentialsMode::CredentialsSameOrigin => ResourceCredentialsMode::SameOrigin,
+                CredentialsMode::Include => ResourceCredentialsMode::Include,
+            },
             observed_cross_origin_image_csp,
             internal_data_image: request.is_internal_request == net_traits::request::InternalRequest::Yes &&
                 request.destination == Destination::Image && request.url().scheme() == "data",
