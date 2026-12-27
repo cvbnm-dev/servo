@@ -711,9 +711,23 @@ pub enum PolicyDecision {
     Allowed,
 }
 
+/// The Fetch credentials mode at interception. It describes the request's
+/// selected mode and does not establish permission or transmission.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum ResourceCredentialsMode {
+    /// The producing request did not provide a mode.
+    #[default]
+    Unavailable,
+    Omit,
+    SameOrigin,
+    Include,
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct WebResourceRequest {
     pub policy: PolicyDecision,
+    #[serde(default)]
+    pub credentials_mode: ResourceCredentialsMode,
     /// The combined CSP pre-request check allowed this initial cross-origin
     /// HTTPS image and the container had an enforcing `img-src` directive.
     /// This does not establish the policy's provenance, a response decision,
