@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use dom_struct::dom_struct;
+use embedder_traits::script_observation::{
+    ScriptElementEvent, observe_script_elements, record_script_element,
+};
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
@@ -624,9 +627,20 @@ impl HTMLScriptElement {
     ) {
         let introduction_type =
             introduction_type_override.or(Some(IntroductionType::INLINE_SCRIPT));
+        let element = self.upcast::<Element>();
+        let observe = observe_script_elements()
+            && element.has_attribute(&local_name!("src"))
+            && self.owner_document().window().is_top_level();
+        let note = |event| {
+            if observe {
+                record_script_element(event);
+            }
+        };
+        note(ScriptElementEvent::Prepare);
 
         // Step 1. If el's already started is true, then return.
         if self.already_started.get() {
+            note(ScriptElementEvent::AlreadyStarted);
             return;
         }
 
@@ -639,7 +653,6 @@ impl HTMLScriptElement {
 
         // Step 4.
         // If parser document is non-null and el does not have an async attribute, then set el's force async to true.
-        let element = self.upcast::<Element>();
         let asynch = element.has_attribute(&local_name!("async"));
         // Note: confusingly, this is done if the element does *not* have an "async" attribute.
         if was_parser_inserted && !asynch {
@@ -649,6 +662,7 @@ impl HTMLScriptElement {
         // Step 5. Execute the Prepare the script text algorithm on el.
         // If that algorithm threw an error, then return.
         if self.prepare_the_script_text(cx).is_err() {
+            note(ScriptElementEvent::TextRejected);
             return;
         }
         // Step 5a. Let source text be el’s script text value.
@@ -660,10 +674,12 @@ impl HTMLScriptElement {
 
         // Step 7. If el is not connected, then return.
         if !self.upcast::<Node>().is_connected() {
+            note(ScriptElementEvent::Disconnected);
             return;
         }
 
         let Some(script_type) = self.script_type() else {
+            note(ScriptElementEvent::UnsupportedType);
             // Step 12. Otherwise, return. (No script is executed, and el's type is left as null.)
             return;
         };
@@ -692,11 +708,13 @@ impl HTMLScriptElement {
 
         // Step 17. If scripting is disabled for el, then return.
         if !doc.scripting_enabled() {
+            note(ScriptElementEvent::ScriptingDisabled);
             return;
         }
 
         // Step 18. If el has a nomodule content attribute and its type is "classic", then return.
         if element.has_attribute(&local_name!("nomodule")) && script_type == ScriptType::Classic {
+            note(ScriptElementEvent::NoModule);
             return;
         }
 
@@ -815,6 +833,7 @@ impl HTMLScriptElement {
         if let Some(src) = element.get_attribute_string_value(&local_name!("src")) {
             // Step 31.1. If el's type is "importmap".
             if script_type == ScriptType::ImportMap {
+                note(ScriptElementEvent::UnsupportedType);
                 // then queue an element task on the DOM manipulation task source
                 // given el to fire an event named error at el, and return.
                 self.queue_error_event();
@@ -823,6 +842,7 @@ impl HTMLScriptElement {
 
             // Step 31.3. If src is the empty string.
             if src.is_empty() {
+                note(ScriptElementEvent::InvalidSource);
                 self.queue_error_event();
                 return;
             }
@@ -834,6 +854,7 @@ impl HTMLScriptElement {
             let url = match base_url.join(&src) {
                 Ok(url) => url,
                 Err(_) => {
+                    note(ScriptElementEvent::InvalidSource);
                     warn!("error parsing URL for script {}", src);
                     self.queue_error_event();
                     return;
@@ -856,6 +877,11 @@ impl HTMLScriptElement {
             }
 
             // Step 31.11. Switch on el's type:
+            note(if url.url().origin() == doc.url().origin() {
+                ScriptElementEvent::SameOriginFetch
+            } else {
+                ScriptElementEvent::OtherOriginFetch
+            });
             match script_type {
                 ScriptType::Classic => {
                     // Step 31.11. Fetch a classic script.

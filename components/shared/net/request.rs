@@ -341,6 +341,7 @@ pub struct RequestBody {
     source: BodySource,
     /// <https://fetch.spec.whatwg.org/#concept-body-total-bytes>
     total_bytes: Option<usize>,
+    debug_snapshot: Option<GenericSharedMemory>,
 }
 
 impl RequestBody {
@@ -353,11 +354,13 @@ impl RequestBody {
             body_chunk_request_channel: Arc::new(Mutex::new(Some(body_chunk_request_channel))),
             source,
             total_bytes,
+            debug_snapshot: None,
         }
     }
 
     /// Step 12 of <https://fetch.spec.whatwg.org/#concept-http-redirect-fetch>
     pub fn extract_source(&mut self) {
+        self.debug_snapshot = None;
         match self.source {
             BodySource::Null => panic!("Null sources should never be re-directed."),
             BodySource::Object => {
@@ -400,6 +403,21 @@ impl RequestBody {
     #[expect(clippy::len_without_is_empty)]
     pub fn len(&self) -> Option<usize> {
         self.total_bytes
+    }
+
+    pub fn set_debug_snapshot(&mut self, bytes: &GenericSharedMemory) {
+        use embedder_traits::debug_request_session::{BODY_LIMIT, enabled};
+        if enabled()
+            && !self.source_is_null()
+            && self.total_bytes == Some(bytes.len())
+            && bytes.len() <= BODY_LIMIT
+        {
+            self.debug_snapshot = Some(bytes.clone());
+        }
+    }
+
+    pub fn debug_snapshot(&self) -> Option<&GenericSharedMemory> {
+        self.debug_snapshot.as_ref()
     }
 }
 

@@ -1259,6 +1259,8 @@ mod test {
             cache_only: false,
             observed_cross_origin_image_csp: false,
             internal_data_image: false,
+            debug_cross_origin_script: false,
+            debug_post: None,
             method: Method::GET,
             headers: HeaderMap::default(),
             url: Url::parse("https://example.com")

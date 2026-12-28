@@ -4,15 +4,45 @@
 
 use content_security_policy::Destination;
 use embedder_traits::{
-    GenericEmbedderProxy, ResourceCredentialsMode, WebResourceRequest, WebResourceResponseMsg,
+    DebugPost, GenericEmbedderProxy, ResourceCredentialsMode, WebResourceRequest,
+    WebResourceResponseMsg,
 };
 use log::error;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CacheMode, CredentialsMode, Request};
+use net_traits::request::{CacheMode, CredentialsMode, Origin, Request};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
 
 use crate::embedder::{Interception, InterceptionResult, NetToEmbedderMsg};
+use crate::http_loader::append_a_request_origin_header;
+
+fn debug_post(request: &Request) -> Option<DebugPost> {
+    let Origin::Origin(origin) = &request.origin else {
+        return None;
+    };
+    if request.method != http::Method::POST
+        || request.redirect_count != 0
+        || request.current_url().scheme() != "https"
+        || !matches!(
+            request.destination,
+            Destination::Document | Destination::None
+        )
+        || *origin != request.current_url().origin()
+        || !embedder_traits::debug_request_session::post_origin(origin)
+    {
+        return None;
+    }
+    let body = request.body.as_ref()?.debug_snapshot()?.clone();
+    let mut request = request.clone();
+    append_a_request_origin_header(&mut request);
+    let origin = request
+        .headers
+        .get(http::header::ORIGIN)?
+        .to_str()
+        .ok()?
+        .to_owned();
+    Some(DebugPost { body, origin })
+}
 
 #[derive(Clone)]
 pub struct RequestInterceptor {
@@ -30,6 +60,7 @@ impl RequestInterceptor {
         response: &mut Option<Response>,
         policy: embedder_traits::PolicyDecision,
         observed_cross_origin_image_csp: bool,
+        debug_cross_origin_script: bool,
         timing_info: &ResourceFetchTimingContainer,
     ) {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -43,8 +74,12 @@ impl RequestInterceptor {
             },
             cache_only: request.cache_mode == CacheMode::OnlyIfCached,
             observed_cross_origin_image_csp,
-            internal_data_image: request.is_internal_request == net_traits::request::InternalRequest::Yes &&
-                request.destination == Destination::Image && request.url().scheme() == "data",
+            debug_cross_origin_script,
+            debug_post: debug_post(request),
+            internal_data_image: request.is_internal_request
+                == net_traits::request::InternalRequest::Yes
+                && request.destination == Destination::Image
+                && request.url().scheme() == "data",
             method: request.method.clone(),
             url: request.url(),
             headers: request.headers.clone(),

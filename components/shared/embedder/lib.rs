@@ -738,6 +738,13 @@ pub struct WebResourceRequest {
     pub observed_cross_origin_image_csp: bool,
     /// Diagnostic provenance only. Never use this field to allow a request.
     pub internal_data_image: bool,
+    /// A no-CORS script from the configured debug origin that passed the
+    /// ordinary pre-request checks in the selected page's policy container.
+    #[serde(default)]
+    pub debug_cross_origin_script: bool,
+    /// Only an in-memory same-origin POST from an opt-in debug session.
+    #[serde(default)]
+    pub debug_post: Option<DebugPost>,
     #[serde(
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
@@ -753,6 +760,12 @@ pub struct WebResourceRequest {
     pub referrer_url: Option<ServoUrl>,
     pub is_for_main_frame: bool,
     pub is_redirect: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct DebugPost {
+    pub body: GenericSharedMemory,
+    pub origin: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1653,6 +1666,35 @@ pub mod navigation_observation {
     }
 }
 
+/// Extra data for one opt-in, single-process debug visit. The embedder must
+/// still enforce its current-document ownership and transport policy.
+pub mod debug_request_session {
+    use std::sync::OnceLock;
+
+    use servo_url::ImmutableOrigin;
+
+    pub const BODY_LIMIT: usize = 64 * 1024;
+    static ORIGINS: OnceLock<(ImmutableOrigin, ImmutableOrigin)> = OnceLock::new();
+
+    pub fn enable(page: ImmutableOrigin, script: ImmutableOrigin) -> bool {
+        page != script && ORIGINS.set((page, script)).is_ok()
+    }
+
+    pub fn enabled() -> bool {
+        ORIGINS.get().is_some()
+    }
+
+    pub fn post_origin(origin: &ImmutableOrigin) -> bool {
+        ORIGINS.get().is_some_and(|(page, _)| origin == page)
+    }
+
+    pub fn script_origins(origin: &ImmutableOrigin, target: &ImmutableOrigin) -> bool {
+        ORIGINS
+            .get()
+            .is_some_and(|(page, script)| origin == page && target == script)
+    }
+}
+
 /// Aggregate only. One offscreen visit per process, with no shared profile.
 pub mod script_observation {
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
@@ -1740,5 +1782,40 @@ pub mod script_observation {
 
     pub fn module_snapshot() -> [u16; MODULE_EVENTS] {
         std::array::from_fn(|index| MODULE_COUNTS[index].load(Ordering::Relaxed))
+    }
+
+    #[repr(usize)]
+    pub enum ScriptElementEvent {
+        Prepare,
+        AlreadyStarted,
+        TextRejected,
+        Disconnected,
+        UnsupportedType,
+        ScriptingDisabled,
+        NoModule,
+        InvalidSource,
+        SameOriginFetch,
+        OtherOriginFetch,
+    }
+
+    const SCRIPT_ELEMENT_EVENTS: usize = ScriptElementEvent::OtherOriginFetch as usize + 1;
+    static SCRIPT_ELEMENT_COUNTS: [AtomicU16; SCRIPT_ELEMENT_EVENTS] =
+        [const { AtomicU16::new(0) }; SCRIPT_ELEMENT_EVENTS];
+
+    /// Observe the top document's external script preparation from classic-script entry.
+    pub fn observe_script_elements() -> bool {
+        modules_enabled() && COUNTS[Event::Entered as usize].load(Ordering::Relaxed) != 0
+    }
+
+    pub fn record_script_element(event: ScriptElementEvent) {
+        let _ = SCRIPT_ELEMENT_COUNTS[event as usize].fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |count| count.checked_add(1),
+        );
+    }
+
+    pub fn script_element_snapshot() -> [u16; SCRIPT_ELEMENT_EVENTS] {
+        std::array::from_fn(|index| SCRIPT_ELEMENT_COUNTS[index].load(Ordering::Relaxed))
     }
 }
