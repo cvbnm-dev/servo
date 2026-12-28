@@ -45,7 +45,7 @@ use servo_base::generic_channel::{
     GenericSender,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, oneshot};
 
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
@@ -58,7 +58,7 @@ use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
 use crate::fetch::methods::{
     AutoRequestBodyStreamCloser, CancellationListener, FetchContext,
-    SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
+    SharedInflightKeepAliveRecords, WebSocketChannel, fetch, fetch_with_speculative_stylesheet,
     transfers_request_body_stream_to_later_manual_redirect,
 };
 use crate::filemanager_thread::FileManager;
@@ -162,6 +162,7 @@ pub fn new_core_resource_thread(
                 ca_certificates,
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
+                speculative_stylesheets: Default::default(),
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -191,6 +192,18 @@ struct ResourceChannelManager {
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
+    speculative_stylesheets: FxHashMap<RequestId, PendingStylesheet>,
+}
+
+struct PendingStylesheet {
+    response: oneshot::Receiver<Response>,
+    cancellation: Arc<CancellationListener>,
+}
+
+enum StylesheetFetch {
+    None,
+    Speculate(oneshot::Sender<Response>),
+    Consume(oneshot::Receiver<Response>),
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -396,8 +409,22 @@ impl ResourceChannelManager {
         match msg {
             CoreResourceMsg::Fetch(request_builder, channels) => match channels {
                 FetchChannels::ResponseMsg(sender) => {
-                    let cancellation_listener =
-                        self.get_or_create_cancellation_listener(request_builder.id);
+                    let pending = request_builder
+                        .speculative_stylesheet
+                        .and_then(|id| self.speculative_stylesheets.remove(&id));
+                    let (cancellation_listener, stylesheet) = if let Some(pending) = pending {
+                        self.cancellation_listeners
+                            .insert(request_builder.id, Arc::downgrade(&pending.cancellation));
+                        (
+                            pending.cancellation,
+                            StylesheetFetch::Consume(pending.response),
+                        )
+                    } else {
+                        (
+                            self.get_or_create_cancellation_listener(request_builder.id),
+                            StylesheetFetch::None,
+                        )
+                    };
                     self.resource_manager.fetch(
                         request_builder,
                         None,
@@ -405,6 +432,7 @@ impl ResourceChannelManager {
                         http_state,
                         cancellation_listener,
                         protocols,
+                        stylesheet,
                     );
                 },
                 FetchChannels::WebSocket {
@@ -430,7 +458,35 @@ impl ResourceChannelManager {
                     http_state,
                     Arc::new(Default::default()),
                     protocols,
+                    StylesheetFetch::None,
                 ),
+                FetchChannels::PrefetchStylesheet => {
+                    let (sender, response) = oneshot::channel();
+                    let cancellation = Arc::new(CancellationListener::default());
+                    self.speculative_stylesheets.insert(
+                        request_builder.id,
+                        PendingStylesheet {
+                            response,
+                            cancellation: cancellation.clone(),
+                        },
+                    );
+                    self.resource_manager.fetch(
+                        request_builder,
+                        None,
+                        DiscardFetch,
+                        http_state,
+                        cancellation,
+                        protocols,
+                        StylesheetFetch::Speculate(sender),
+                    );
+                },
+            },
+            CoreResourceMsg::DiscardSpeculativeStylesheets(ids) => {
+                for id in ids {
+                    if let Some(pending) = self.speculative_stylesheets.remove(&id) {
+                        pending.cancellation.cancel();
+                    }
+                }
             },
             CoreResourceMsg::Cancel(request_ids) => {
                 for cancellation_listener in request_ids
@@ -478,6 +534,7 @@ impl ResourceChannelManager {
                     http_state,
                     cancellation_listener,
                     protocols,
+                    StylesheetFetch::None,
                 )
             },
             CoreResourceMsg::SetCookieForUrl(request, cookie, source, sender) => {
@@ -779,6 +836,7 @@ impl CoreResourceManager {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn fetch<Target: 'static + FetchTaskTarget + Send>(
         &self,
         request_builder: RequestBuilder,
@@ -787,6 +845,7 @@ impl CoreResourceManager {
         http_state: &Arc<HttpState>,
         cancellation_listener: Arc<CancellationListener>,
         protocols: Arc<ProtocolRegistry>,
+        stylesheet: StylesheetFetch,
     ) {
         let http_state = http_state.clone();
         #[cfg(feature = "devtools")]
@@ -882,9 +941,22 @@ impl CoreResourceManager {
                 },
                 None => {
                     let preload_id = request.preload_id.clone();
-                    let response = fetch(request, &mut sender, &context).await;
+                    let (speculative_response, speculative_sender) = match stylesheet {
+                        StylesheetFetch::None => (None, None),
+                        StylesheetFetch::Speculate(sender) => (None, Some(sender)),
+                        StylesheetFetch::Consume(response) => (Some(response), None),
+                    };
+                    let response = fetch_with_speculative_stylesheet(
+                        request,
+                        &mut sender,
+                        &context,
+                        speculative_response,
+                    )
+                    .await;
                     if let Some(preload_id) = preload_id {
                         Self::handle_preloaded_response(preloaded_resources, preload_id, response);
+                    } else if let Some(sender) = speculative_sender {
+                        let _ = sender.send(response);
                     }
                 },
             };

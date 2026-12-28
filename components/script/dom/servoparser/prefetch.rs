@@ -3,7 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tokenizer::states::RawKind;
@@ -14,15 +16,19 @@ use html5ever::{Attribute, LocalName, local_name};
 use js::jsapi::JSTracer;
 use markup5ever::TokenizerResult;
 use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    CorsSettings, CredentialsMode, Destination, ParserMetadata, Referrer, RequestClient,
+    CorsSettings, CredentialsMode, Destination, ParserMetadata, PreloadKey, Referrer,
+    RequestBuilder, RequestClient, RequestId,
 };
 use net_traits::{CoreResourceMsg, FetchChannels, ReferrerPolicy, ResourceThreads};
+use rustc_hash::FxHashMap;
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
 use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, script_fetch_request};
@@ -64,6 +70,7 @@ impl Tokenizer {
     pub(crate) fn new(document: &Document) -> Self {
         let global = document.global();
         let sink = PrefetchSink {
+            document: Dom::from_ref(document),
             pipeline_id: global.pipeline_id(),
             webview_id: document.webview_id(),
             base_url: RefCell::new(None),
@@ -77,6 +84,7 @@ impl Tokenizer {
             prefetching: Cell::new(false),
             saw_external_blocking_script: Cell::new(false),
             request_client: global.request_client(None),
+            stylesheets: RefCell::new(FxHashMap::default()),
         };
         let options = Default::default();
         let inner = TraceableTokenizer(HtmlTokenizer::new(sink, options));
@@ -86,10 +94,19 @@ impl Tokenizer {
     pub(crate) fn feed(&self, input: &BufferQueue) {
         while let TokenizerResult::Script(PrefetchHandle) = self.inner.feed(input) {}
     }
+
+    pub(crate) fn take_stylesheet(&self, request: &RequestBuilder) -> Option<RequestId> {
+        self.inner.sink.take_stylesheet(request)
+    }
+
+    pub(crate) fn discard_stylesheets(&self) {
+        self.inner.sink.discard_stylesheets();
+    }
 }
 
 #[derive(JSTraceable)]
 struct PrefetchSink {
+    document: Dom<Document>,
     #[no_trace]
     pipeline_id: PipelineId,
     #[no_trace]
@@ -108,6 +125,16 @@ struct PrefetchSink {
     saw_external_blocking_script: Cell<bool>,
     #[no_trace]
     request_client: RequestClient,
+    #[no_trace]
+    stylesheets: RefCell<FxHashMap<PreloadKey, SpeculativeStylesheet>>,
+}
+
+struct SpeculativeStylesheet {
+    id: RequestId,
+    integrity: String,
+    policy: Arc<PolicyContainer>,
+    referrer: Referrer,
+    referrer_policy: ReferrerPolicy,
 }
 
 /// The prefetch tokenizer produces trivial results
@@ -212,30 +239,31 @@ impl TokenSink for PrefetchSink {
                 {
                     debug!("Prefetch {} {}", tag.name, url);
                     let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
-                    let referrer_policy =
-                        self.get_referrer_policy(tag, local_name!("referrerpolicy"));
+                    let referrer_policy = self
+                        .get_attr(tag, local_name!("referrerpolicy"))
+                        .map(|attr| ReferrerPolicy::from(&*attr.value))
+                        .unwrap_or_else(|| self.document.get_referrer_policy());
                     let integrity_metadata = self
                         .get_attr(tag, local_name!("integrity"))
                         .map(|attr| String::from(&attr.value))
                         .unwrap_or_default();
 
                     // https://html.spec.whatwg.org/multipage/#default-fetch-and-process-the-linked-resource
+                    let global = self.document.global();
                     let request = create_a_potential_cors_request(
                         Some(self.webview_id),
                         url,
                         Destination::Style,
                         cors_setting,
                         None,
-                        self.referrer.clone(),
+                        global.get_referrer(),
                     )
-                    .client(self.request_client.clone())
+                    .client(global.request_client(None))
                     .pipeline_id(Some(self.pipeline_id))
                     .referrer_policy(referrer_policy)
                     .integrity_metadata(integrity_metadata);
 
-                    let _ = self
-                        .resource_threads
-                        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+                    self.prefetch_stylesheet(request);
                 }
                 TokenSinkResult::Continue
             },
@@ -259,6 +287,73 @@ impl TokenSink for PrefetchSink {
 }
 
 impl PrefetchSink {
+    fn prefetch_stylesheet(&self, request: RequestBuilder) {
+        let key = PreloadKey::new(&request);
+        if !matches!(key.url.scheme(), "http" | "https") ||
+            key.url.origin() != self.document_url.origin()
+        {
+            let _ = self
+                .resource_threads
+                .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+            return;
+        }
+        if let Entry::Vacant(entry) = self.stylesheets.borrow_mut().entry(key) {
+            let client = request
+                .client
+                .as_ref()
+                .expect("stylesheet has a document client");
+            entry.insert(SpeculativeStylesheet {
+                id: request.id,
+                integrity: request.integrity_metadata.clone(),
+                policy: client.policy_container.clone(),
+                referrer: request.referrer.clone(),
+                referrer_policy: request.referrer_policy,
+            });
+            let _ = self.resource_threads.send(CoreResourceMsg::Fetch(
+                request,
+                FetchChannels::PrefetchStylesheet,
+            ));
+        }
+    }
+
+    fn take_stylesheet(&self, request: &RequestBuilder) -> Option<RequestId> {
+        let key = PreloadKey::new(request);
+        let client = request.client.as_ref()?;
+        if client.preloaded_resources.contains_key(&key) {
+            return None;
+        }
+        let referrer_policy = match request.referrer_policy {
+            ReferrerPolicy::EmptyString => client.policy_container.get_referrer_policy(),
+            policy => policy,
+        };
+        let mut stylesheets = self.stylesheets.borrow_mut();
+        let candidate = stylesheets.get(&key)?;
+        // The scanner runs ahead of markup and scripts that can change the
+        // document policy or referrer. Only the same request may use its result.
+        if !Arc::ptr_eq(&client.policy_container, &candidate.policy) ||
+            candidate.referrer != request.referrer ||
+            candidate.referrer_policy != referrer_policy ||
+            candidate.integrity != request.integrity_metadata
+        {
+            return None;
+        }
+        stylesheets.remove(&key).map(|candidate| candidate.id)
+    }
+
+    fn discard_stylesheets(&self) {
+        let ids: Vec<_> = self
+            .stylesheets
+            .borrow_mut()
+            .drain()
+            .map(|(_, value)| value.id)
+            .collect();
+        if !ids.is_empty() {
+            let _ = self
+                .resource_threads
+                .send(CoreResourceMsg::DiscardSpeculativeStylesheets(ids));
+        }
+    }
+
     fn get_attr<'a>(&'a self, tag: &'a Tag, name: LocalName) -> Option<&'a Attribute> {
         tag.attrs.iter().find(|attr| attr.name.local == name)
     }
@@ -279,5 +374,11 @@ impl PrefetchSink {
     fn get_cors_settings(&self, tag: &Tag, name: LocalName) -> Option<CorsSettings> {
         let attr = self.get_attr(tag, name)?;
         determine_cors_settings_for_token(&attr.value)
+    }
+}
+
+impl Drop for PrefetchSink {
+    fn drop(&mut self) {
+        self.discard_stylesheets();
     }
 }

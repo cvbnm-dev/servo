@@ -529,7 +529,7 @@ impl ElementStylesheetLoader<'_> {
 
         // https://html.spec.whatwg.org/multipage/#default-fetch-and-process-the-linked-resource
         let global = element.global();
-        let request = create_a_potential_cors_request(
+        let mut request = create_a_potential_cors_request(
             Some(document.webview_id()),
             url.clone(),
             Destination::Style,
@@ -541,6 +541,11 @@ impl ElementStylesheetLoader<'_> {
         .referrer_policy(referrer_policy)
         .integrity_metadata(integrity_metadata);
 
+        if matches!(context.source, StylesheetContextSource::LinkElement) {
+            request.speculative_stylesheet = document
+                .get_current_parser()
+                .and_then(|parser| parser.take_prefetched_stylesheet(&request));
+        }
         document.fetch_blocking(LoadType::Stylesheet(url), request, context);
     }
 

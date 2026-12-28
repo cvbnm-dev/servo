@@ -445,6 +445,9 @@ pub struct RequestBuilder {
 
     pub preload_id: Option<PreloadId>,
 
+    /// The parser's same-document stylesheet fetch to consume once.
+    pub speculative_stylesheet: Option<RequestId>,
+
     /// <https://fetch.spec.whatwg.org/#concept-request-method>
     #[serde(
         deserialize_with = "::hyper_serde::deserialize",
@@ -545,6 +548,7 @@ impl RequestBuilder {
         RequestBuilder {
             id: RequestId::default(),
             preload_id: None,
+            speculative_stylesheet: None,
             method: Method::GET,
             url,
             headers: HeaderMap::new(),
