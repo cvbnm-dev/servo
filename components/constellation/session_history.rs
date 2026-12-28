@@ -51,11 +51,10 @@ impl JointSessionHistory {
     pub fn replace_history_state(
         &mut self,
         pipeline_id: PipelineId,
-        history_state_id: HistoryStateId,
+        history_state_id: Option<HistoryStateId>,
         url: ServoUrl,
     ) {
-        // Each traversal stack ends at the current entry. A fragment navigation
-        // also owns an edge, even though it carries only URLs.
+        // The edge on each side refers to the same current entry.
         let same_pipeline = |diff: &&mut SessionHistoryDiff| match diff {
             SessionHistoryDiff::Pipeline {
                 pipeline_reloader, ..
@@ -66,27 +65,39 @@ impl JointSessionHistory {
             SessionHistoryDiff::BrowsingContext { .. } => false,
         };
         match self.past.iter_mut().rfind(same_pipeline) {
-            Some(SessionHistoryDiff::Pipeline {
-                new_history_state_id,
-                new_url,
-                ..
-            }) => {
+            Some(
+                SessionHistoryDiff::Pipeline {
+                    new_history_state_id,
+                    new_url,
+                    ..
+                }
+                | SessionHistoryDiff::Hash {
+                    new_history_state_id,
+                    new_url,
+                    ..
+                },
+            ) => {
                 *new_history_state_id = history_state_id;
                 *new_url = url.clone();
             },
-            Some(SessionHistoryDiff::Hash { new_url, .. }) => *new_url = url.clone(),
             _ => {},
         }
         match self.future.iter_mut().rfind(same_pipeline) {
-            Some(SessionHistoryDiff::Pipeline {
-                old_history_state_id,
-                old_url,
-                ..
-            }) => {
-                *old_history_state_id = Some(history_state_id);
+            Some(
+                SessionHistoryDiff::Pipeline {
+                    old_history_state_id,
+                    old_url,
+                    ..
+                }
+                | SessionHistoryDiff::Hash {
+                    old_history_state_id,
+                    old_url,
+                    ..
+                },
+            ) => {
+                *old_history_state_id = history_state_id;
                 *old_url = url;
             },
-            Some(SessionHistoryDiff::Hash { old_url, .. }) => *old_url = url,
             _ => {},
         }
     }
@@ -203,18 +214,39 @@ pub enum SessionHistoryDiff {
         /// The old url
         old_url: ServoUrl,
         /// The new history state id.
-        new_history_state_id: HistoryStateId,
+        new_history_state_id: Option<HistoryStateId>,
         /// The new url
         new_url: ServoUrl,
     },
     Hash {
         pipeline_reloader: NeedsToReload,
+        old_history_state_id: Option<HistoryStateId>,
         old_url: ServoUrl,
+        new_history_state_id: Option<HistoryStateId>,
         new_url: ServoUrl,
     },
 }
 
 impl SessionHistoryDiff {
+    pub(crate) fn new_live_history_state(&self) -> Option<(PipelineId, HistoryStateId)> {
+        match self {
+            Self::Pipeline {
+                pipeline_reloader,
+                new_history_state_id: Some(new_history_state_id),
+                ..
+            }
+            | Self::Hash {
+                pipeline_reloader,
+                new_history_state_id: Some(new_history_state_id),
+                ..
+            } => Some((
+                pipeline_reloader.alive_pipeline_id()?,
+                *new_history_state_id,
+            )),
+            _ => None,
+        }
+    }
+
     /// Returns the old pipeline id if that pipeline is still alive, otherwise returns `None`
     pub fn alive_old_pipeline(&self) -> Option<PipelineId> {
         match *self {

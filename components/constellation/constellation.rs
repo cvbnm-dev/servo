@@ -4619,10 +4619,15 @@ where
         new_url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
     ) {
-        let (webview_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
+        let (webview_id, old_url, old_history_state_id) = match self.pipelines.get_mut(&pipeline_id)
+        {
             Some(pipeline) => {
                 let old_url = replace(&mut pipeline.url, new_url.clone());
-                (pipeline.webview_id, old_url)
+                (
+                    pipeline.webview_id,
+                    old_url,
+                    pipeline.history_state_id.take(),
+                )
             },
             None => {
                 return warn!("{}: Navigated to fragment after closure", pipeline_id);
@@ -4635,18 +4640,34 @@ where
         };
 
         match history_handling {
-            NavigationHistoryBehavior::Replace => {},
+            NavigationHistoryBehavior::Replace => {
+                webview
+                    .session_history
+                    .replace_history_state(pipeline_id, None, new_url);
+                if let Some(old_history_state_id) = old_history_state_id {
+                    self.send_message_to_pipeline(
+                        pipeline_id,
+                        ScriptThreadMessage::RemoveHistoryStates(
+                            pipeline_id,
+                            vec![old_history_state_id],
+                        ),
+                        "Removed history state replaced by fragment navigation",
+                    );
+                }
+            },
             _ => {
                 let diff = SessionHistoryDiff::Hash {
                     pipeline_reloader: NeedsToReload::No(pipeline_id),
+                    old_history_state_id,
+                    new_history_state_id: None,
                     new_url,
                     old_url,
                 };
-
-                webview.session_history.push_diff(diff);
-                self.notify_history_changed(webview_id);
+                let pruned = webview.session_history.push_diff(diff);
+                self.remove_pruned_history_states(pruned);
             },
         }
+        self.notify_history_changed(webview_id);
     }
 
     /// Step 4 of <https://html.spec.whatwg.org/multipage/#traverse-the-history-by-a-delta>
@@ -4722,27 +4743,18 @@ where
                                 new_history_state_id,
                                 ref new_url,
                                 ..
-                            } => match *pipeline_reloader {
-                                NeedsToReload::No(pipeline_id) => {
-                                    pipeline_changes.insert(
-                                        pipeline_id,
-                                        (Some(new_history_state_id), new_url.clone()),
-                                    );
-                                },
-                                NeedsToReload::Yes(pipeline_id, ..) => {
-                                    url_to_load.insert(pipeline_id, new_url.clone());
-                                },
-                            },
-                            SessionHistoryDiff::Hash {
+                            }
+                            | SessionHistoryDiff::Hash {
                                 ref pipeline_reloader,
+                                new_history_state_id,
                                 ref new_url,
                                 ..
                             } => match *pipeline_reloader {
                                 NeedsToReload::No(pipeline_id) => {
-                                    let state = pipeline_changes
-                                        .get(&pipeline_id)
-                                        .and_then(|change| change.0);
-                                    pipeline_changes.insert(pipeline_id, (state, new_url.clone()));
+                                    pipeline_changes.insert(
+                                        pipeline_id,
+                                        (new_history_state_id, new_url.clone()),
+                                    );
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
                                     url_to_load.insert(pipeline_id, new_url.clone());
@@ -4779,27 +4791,18 @@ where
                                 old_history_state_id,
                                 ref old_url,
                                 ..
+                            }
+                            | SessionHistoryDiff::Hash {
+                                ref pipeline_reloader,
+                                old_history_state_id,
+                                ref old_url,
+                                ..
                             } => match *pipeline_reloader {
                                 NeedsToReload::No(pipeline_id) => {
                                     pipeline_changes.insert(
                                         pipeline_id,
                                         (old_history_state_id, old_url.clone()),
                                     );
-                                },
-                                NeedsToReload::Yes(pipeline_id, ..) => {
-                                    url_to_load.insert(pipeline_id, old_url.clone());
-                                },
-                            },
-                            SessionHistoryDiff::Hash {
-                                ref pipeline_reloader,
-                                ref old_url,
-                                ..
-                            } => match *pipeline_reloader {
-                                NeedsToReload::No(pipeline_id) => {
-                                    let state = pipeline_changes
-                                        .get(&pipeline_id)
-                                        .and_then(|change| change.0);
-                                    pipeline_changes.insert(pipeline_id, (state, old_url.clone()));
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
                                     url_to_load.insert(pipeline_id, old_url.clone());
@@ -5156,6 +5159,25 @@ where
         let _ = response_sender.send(length as u32);
     }
 
+    fn remove_pruned_history_states(&mut self, pruned: Vec<SessionHistoryDiff>) {
+        let mut states_by_pipeline = FxHashMap::default();
+        for diff in pruned {
+            if let Some((pipeline_id, state_id)) = diff.new_live_history_state() {
+                states_by_pipeline
+                    .entry(pipeline_id)
+                    .or_insert(Vec::new())
+                    .push(state_id);
+            }
+        }
+        for (pipeline_id, states) in states_by_pipeline {
+            self.send_message_to_pipeline(
+                pipeline_id,
+                ScriptThreadMessage::RemoveHistoryStates(pipeline_id, states),
+                "Removed pruned history states",
+            );
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_push_history_state_msg(
         &mut self,
@@ -5184,12 +5206,13 @@ where
 
         let diff = SessionHistoryDiff::Pipeline {
             pipeline_reloader: NeedsToReload::No(pipeline_id),
-            new_history_state_id: history_state_id,
+            new_history_state_id: Some(history_state_id),
             new_url: url,
             old_history_state_id: old_state_id,
             old_url,
         };
-        webview.session_history.push_diff(diff);
+        let pruned = webview.session_history.push_diff(diff);
+        self.remove_pruned_history_states(pruned);
         self.notify_history_changed(webview_id);
     }
 
@@ -5220,7 +5243,7 @@ where
 
         webview
             .session_history
-            .replace_history_state(pipeline_id, history_state_id, url);
+            .replace_history_state(pipeline_id, Some(history_state_id), url);
         self.notify_history_changed(webview_id);
     }
 
@@ -5863,18 +5886,14 @@ where
                                     pipelines_to_close.push(pipeline_id);
                                 }
                             },
-                            SessionHistoryDiff::Pipeline {
-                                pipeline_reloader,
-                                new_history_state_id,
-                                ..
-                            } => {
-                                if let Some(pipeline_id) = pipeline_reloader.alive_pipeline_id() {
+                            diff => {
+                                if let Some((pipeline_id, state_id)) = diff.new_live_history_state()
+                                {
                                     let states =
                                         states_to_close.entry(pipeline_id).or_insert(Vec::new());
-                                    states.push(new_history_state_id);
+                                    states.push(state_id);
                                 }
                             },
-                            _ => {},
                         }
                     }
 
