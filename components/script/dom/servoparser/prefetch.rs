@@ -32,6 +32,7 @@ use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
 use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, script_fetch_request};
+use crate::dom::html::links::relations::LinkRelations;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::fetch::create_a_potential_cors_request;
 use crate::scripting::fetching_options::ScriptFetchOptions;
@@ -234,7 +235,7 @@ impl TokenSink for PrefetchSink {
                 // network response. An inline script does not provide that
                 // overlap, and the main parser fetches the stylesheet itself.
                 if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
-                    rel.value.eq_ignore_ascii_case("stylesheet") &&
+                    is_speculative_stylesheet(&rel.value) &&
                     let Some(url) = self.get_url(tag, local_name!("href"))
                 {
                     debug!("Prefetch {} {}", tag.name, url);
@@ -284,6 +285,20 @@ impl TokenSink for PrefetchSink {
             _ => TokenSinkResult::Continue,
         }
     }
+}
+
+fn is_speculative_stylesheet(rel: &str) -> bool {
+    let relations = LinkRelations::from_keywords(rel);
+    // Leave alternate sheets, noreferrer links, and explicit resource hints
+    // to the main parser's corresponding processing paths.
+    relations.contains(LinkRelations::STYLESHEET) &&
+        !relations.intersects(
+            LinkRelations::ALTERNATE |
+                LinkRelations::NO_REFERRER |
+                LinkRelations::PREFETCH |
+                LinkRelations::PRELOAD |
+                LinkRelations::MODULE_PRELOAD,
+        )
 }
 
 impl PrefetchSink {

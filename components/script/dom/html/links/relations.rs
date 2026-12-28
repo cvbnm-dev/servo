@@ -186,13 +186,7 @@ impl LinkRelations {
         let rel = element.get_attribute_string_ref(&local_name!("rel"));
 
         let mut relations = rel
-            .map(|attribute| {
-                attribute
-                    .value()
-                    .split(HTML_SPACE_CHARACTERS)
-                    .map(Self::from_single_keyword)
-                    .collect()
-            })
+            .map(|attribute| Self::from_keywords(&attribute.value()))
             .unwrap_or(Self::empty());
 
         // For historical reasons, "rev=made" is treated as if the "author" relation was specified
@@ -214,6 +208,14 @@ impl LinkRelations {
         };
 
         relations & allowed_relations
+    }
+
+    /// Parse a space-separated list of link relation keywords.
+    pub(crate) fn from_keywords(keywords: &str) -> Self {
+        keywords
+            .split(HTML_SPACE_CHARACTERS)
+            .map(Self::from_single_keyword)
+            .collect()
     }
 
     /// Parse one single link relation keyword

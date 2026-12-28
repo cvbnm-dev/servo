@@ -68,8 +68,14 @@ def main(request, response):
         b"referrer-style": "referrer",
         b"redirect-style": "redirect",
     }
-    if part in (b"style-document", b"blocking-style") or part in variants:
+    if part in (b"style-document", b"blocking-style", b"relation-style") or part in variants:
         suffix = f"&amp;variant={variants[part]}" if part in variants else ""
+        relations = "help&#9;StYlEsHeEt" if part == b"relation-style" else "stylesheet"
+        near_matches = (
+            f'<link rel="not-stylesheet" href="?part=stylesheet&amp;key={key}&amp;near=1">'
+            f'<link rel="help&nbsp;stylesheet" href="?part=stylesheet&amp;key={key}&amp;near=2">'
+            if part == b"relation-style" else ""
+        )
         blocker = (
             f'<script src="?part=blocker&amp;key={key}{suffix}"></script>'
             if part != b"style-document"
@@ -84,7 +90,8 @@ def main(request, response):
           parent.postMessage(style, location.origin);
         }});
         </script>
-        <link rel="stylesheet" href="?part=stylesheet&amp;key={key}{suffix}">
+        {near_matches}
+        <link rel="{relations}" href="?part=stylesheet&amp;key={key}{suffix}">
         <body>Owned stylesheet fixture</body>
         """
         return headers + [(b"Content-Type", b"text/html")], document
