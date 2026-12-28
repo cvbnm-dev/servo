@@ -67,7 +67,7 @@ use crate::dom::window::Window;
 #[cfg(feature = "webxr")]
 use crate::dom::xrsystem::XRSystem;
 use crate::fetch::body::Extractable;
-use crate::fetch::fetch::RequestWithGlobalScope;
+use crate::fetch::fetch::{KEEP_ALIVE_BODY_LIMIT, RequestWithGlobalScope};
 use crate::fetch::network_listener::{
     FetchResponseListener, ResourceTimingListener, submit_timing,
 };
@@ -569,9 +569,16 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
             // is exceeded by the size of transmittedData (as defined in HTTP-network-or-cache fetch),
             // set the return value to false and terminate these steps.
             if let Some(total_bytes) = extracted_body.total_bytes {
-                let in_flight_keep_alive_bytes =
-                    global.total_size_of_in_flight_keep_alive_records();
-                if total_bytes as u64 + in_flight_keep_alive_bytes > 64 * 1024 {
+                let total_bytes = total_bytes as u64;
+                if !global.fetch_group().has_keep_alive_capacity(total_bytes) {
+                    return Ok(false);
+                }
+                // The resource thread independently accounts for requests that have reached it.
+                // Checking both limits independently avoids counting a request twice.
+                if global
+                    .total_size_of_in_flight_keep_alive_records()
+                    .saturating_add(total_bytes) > KEEP_ALIVE_BODY_LIMIT
+                {
                     return Ok(false);
                 }
             }

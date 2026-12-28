@@ -82,6 +82,8 @@ impl Default for DeferredFetchRecordId {
 
 pub(crate) type QueuedDeferredFetchRecord = Rc<DeferredFetchRecord>;
 
+pub(crate) const KEEP_ALIVE_BODY_LIMIT: u64 = 64 * 1024;
+
 /// <https://fetch.spec.whatwg.org/#fetch-record>
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -92,6 +94,8 @@ pub(crate) struct FetchRecord {
     /// If this record was created by a call to `fetch()`, this holds the [`Request`]
     /// that started this operation.
     request: Option<Dom<Request>>,
+    /// Bytes charged while a keepalive request is queued or in flight, through EOF.
+    keep_alive_body_length: u64,
     /// Whether canceling this fetch when aborting a document should mark
     /// the document as unsalvageable for the back-forward cache (BFCache).
     cancelling_invalidates_salvageability: bool,
@@ -143,6 +147,13 @@ impl FetchGroup {
         }
     }
 
+    pub(crate) fn has_keep_alive_capacity(&self, bytes: u64) -> bool {
+        let total = self.fetch_records.values().fold(bytes, |total, record| {
+            total.saturating_add(record.keep_alive_body_length)
+        });
+        total <= KEEP_ALIVE_BODY_LIMIT
+    }
+
     pub(crate) fn fetch<Listener: FetchResponseListener>(
         &mut self,
         global: &GlobalScope,
@@ -170,6 +181,11 @@ impl FetchGroup {
                     self.core_resource_thread.clone(),
                 )),
                 request: request_object.map(Dom::from_ref),
+                keep_alive_body_length: if request.keep_alive {
+                    request.keep_alive_body_length()
+                } else {
+                    0
+                },
                 cancelling_invalidates_salvageability,
             },
         );
@@ -414,7 +430,23 @@ pub(crate) fn Fetch(
 
     // Step 5. Let globalObject be request’s client’s global object.
     // NOTE:   We already get the global object as an argument
-    let mut request_builder = request_init_from_request(request, global);
+    let keep_alive = request.keep_alive;
+    let mut request_builder = request_init_from_request(request, global).keep_alive(keep_alive);
+
+    // Reserve against the owning fetch group before dispatch. The network also checks the quota
+    // when sending the request, but its in-flight records do not include every queued request.
+    if keep_alive &&
+        request_builder.body.is_some() &&
+        matches!(request_builder.url.url().scheme(), "http" | "https") &&
+        !global
+            .fetch_group()
+            .has_keep_alive_capacity(request_builder.keep_alive_body_length())
+    {
+        let error = Error::Type(c"Keepalive request exceeds the fetch group's quota".to_owned());
+        response.error_stream(cx, error.clone());
+        promise.reject_error(cx, error);
+        return promise;
+    }
 
     // Step 6. If globalObject is a ServiceWorkerGlobalScope object, then set request’s
     //         service-workers mode to "none".
