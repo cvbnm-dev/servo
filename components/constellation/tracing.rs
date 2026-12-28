@@ -186,6 +186,8 @@ mod from_script {
                 Self::CreateAuxiliaryWebView(..) => target!("ScriptNewAuxiliary"),
                 Self::ActivateDocument => target!("ActivateDocument"),
                 Self::SetFinalUrl(..) => target!("SetFinalUrl"),
+                Self::ConfirmReloadHistoryState(..) => target!("ConfirmReloadHistoryState"),
+                Self::ReloadHistoryStateRestored(..) => target!("ReloadHistoryStateRestored"),
                 Self::LogEntry(..) => target!("LogEntry"),
                 Self::DiscardDocument => target!("DiscardDocument"),
                 Self::DiscardTopLevelBrowsingContext => target!("DiscardTopLevelBrowsingContext"),

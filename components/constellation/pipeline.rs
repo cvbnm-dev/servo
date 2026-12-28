@@ -100,6 +100,8 @@ impl Pipeline {
             return Err(error);
         }
 
+        let mut load_data = new_pipeline_info.load_data;
+        load_data.reload_history_state = None;
         Ok(Self::new_already_spawned(
             new_pipeline_info.new_pipeline_id,
             new_pipeline_info.browsing_context_id,
@@ -108,7 +110,7 @@ impl Pipeline {
             event_loop,
             constellation.paint_proxy.clone(),
             webview_hidden,
-            new_pipeline_info.load_data,
+            load_data,
         ))
     }
 

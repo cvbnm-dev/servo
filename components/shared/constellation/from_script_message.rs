@@ -121,6 +121,14 @@ pub enum ServiceWorkerState {
     Redundant,
 }
 
+/// The classic history state associated with the entry being reloaded.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReloadHistoryState {
+    pub source: PipelineId,
+    pub id: HistoryStateId,
+    pub origin: ImmutableOrigin,
+}
+
 /// can be passed to `LoadUrl` to load a page with GET/POST
 /// parameters or headers
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -150,6 +158,8 @@ pub struct LoadData {
     /// <https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag>
     /// A request has an associated reload-navigation flag. Unless stated otherwise, it is unset.
     pub reload_navigation: bool,
+    /// The current classic history state can accompany a direct reload only.
+    pub reload_history_state: Option<ReloadHistoryState>,
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
@@ -213,6 +223,7 @@ impl LoadData {
             headers: HeaderMap::new(),
             data: None,
             reload_navigation: false,
+            reload_history_state: None,
             history_navigation: false,
             js_eval_result: None,
             referrer,
@@ -842,6 +853,10 @@ pub enum ScriptToConstellationMessage {
     ActivateDocument,
     /// Update the pipeline Url, which can change after redirections.
     SetFinalUrl(ServoUrl),
+    /// Verify that a new pipeline is still replacing the entry that owns this state.
+    ConfirmReloadHistoryState(PipelineId, HistoryStateId, GenericSender<bool>),
+    /// Record a classic state installed before the new document began parsing.
+    ReloadHistoryStateRestored(HistoryStateId),
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Discard the document.

@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Classic history state across location.reload()</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/browsing-the-web.html#classic-history-api-state">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const resource = "resources/location-reload-classic-history-state.html";
+
+function withFrame(t, onDocument) {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  frame.onNewDocument = t.step_func(onDocument);
+  frame.src = resource;
+  document.body.append(frame);
+}
+
+async_test(t => {
+  let visit = 0;
+  withFrame(t, (child, initialState) => {
+    switch (++visit) {
+      case 1:
+        assert_equals(initialState, null, "New frame starts with null state");
+        child.history.replaceState({chapter: {pages: [1, 2]}}, "");
+        break;
+      case 2:
+        assert_not_equals(initialState, null, "Reload must retain structured state");
+        assert_array_equals(initialState.chapter.pages, [1, 2],
+                            "First author script sees the structured state");
+        break;
+      case 3:
+        assert_array_equals(initialState.chapter.pages, [1, 2],
+                            "An intervening reload retains the same state");
+        child.history.replaceState({chapter: {pages: [3]}}, "");
+        break;
+      case 4:
+        assert_array_equals(initialState.chapter.pages, [3],
+                            "The next reload retains the first script's updated state");
+        t.done();
+        return;
+    }
+    child.addEventListener("load", () => child.location.reload(), {once: true});
+  });
+}, "Direct reloads restore the entry's classic history state before the first author script");
+
+async_test(t => {
+  withFrame(t, (child, initialState) => {
+    assert_equals(initialState, null);
+    if (child.location.search === "?replacement") {
+      t.done();
+      return;
+    }
+    child.history.replaceState({chapter: 1}, "");
+    const replacement = new URL("?replacement", child.location.href);
+    child.addEventListener("load", () => child.location.replace(replacement), {once: true});
+  });
+}, "A new document loaded by location.replace() starts with null classic history state");
+</script>

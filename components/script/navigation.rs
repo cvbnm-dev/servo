@@ -32,7 +32,7 @@ use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{
-    LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
+    LoadData, LoadOrigin, NavigationHistoryBehavior, ReloadHistoryState, ScriptToConstellationMessage,
     TargetSnapshotParams,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
@@ -553,6 +553,20 @@ pub(crate) fn navigate(
         // TODO
         // Step 24.2.2. Abort these steps.
         return;
+    }
+
+    if force_reload &&
+        history_handling == NavigationHistoryBehavior::Replace &&
+        matches!(load_data.url.scheme(), "http" | "https") &&
+        load_data.url == document.url() &&
+        let origin @ ImmutableOrigin::Tuple(..) = document.origin().immutable().clone() &&
+        let Some(id) = document.history(cx).state_id()
+    {
+        load_data.reload_history_state = Some(ReloadHistoryState {
+            source: pipeline_id,
+            id,
+            origin,
+        });
     }
 
     // Step 24.4. Queue a global task on the navigation and traversal task source given

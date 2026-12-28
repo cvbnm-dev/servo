@@ -1874,6 +1874,19 @@ where
                     warn!("constellation got set final url message for dead pipeline");
                 }
             },
+            ScriptToConstellationMessage::ConfirmReloadHistoryState(previous, id, reply) => {
+                let _ = reply.send(self.is_current_reload_history_state(
+                    webview_id,
+                    source_pipeline_id,
+                    previous,
+                    id,
+                ));
+            },
+            ScriptToConstellationMessage::ReloadHistoryStateRestored(id) => {
+                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                    pipeline.history_state_id = Some(id);
+                }
+            },
             ScriptToConstellationMessage::PostMessage {
                 target: browsing_context_id,
                 source: source_pipeline_id,
@@ -5086,6 +5099,32 @@ where
         }
 
         None
+    }
+
+    fn is_current_reload_history_state(
+        &self,
+        webview_id: WebViewId,
+        reloading: PipelineId,
+        previous: PipelineId,
+        state: HistoryStateId,
+    ) -> bool {
+        let Some(change) = self.webviews.get(&webview_id).and_then(|webview| {
+            webview.pending_changes.iter().find(|change| change.new_pipeline_id == reloading)
+        }) else {
+            return false;
+        };
+        let Some(reloading) = self.pipelines.get(&reloading) else {
+            return false;
+        };
+        change.replace.as_ref().and_then(NeedsToReload::alive_pipeline_id) == Some(previous) &&
+            self.get_activity(previous) == DocumentActivity::FullyActive &&
+            self.browsing_contexts
+                .get(&change.browsing_context_id)
+                .is_some_and(|context| context.pipeline_id == previous) &&
+            reloading.load_data.reload_navigation &&
+            self.pipelines.get(&previous).is_some_and(|pipeline| {
+                pipeline.history_state_id == Some(state) && pipeline.url == reloading.load_data.url
+            })
     }
 
     #[servo_tracing::instrument(skip_all)]
