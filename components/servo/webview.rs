@@ -14,8 +14,8 @@ use dpi::PhysicalSize;
 use embedder_traits::{
     ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest, Image,
     InputEvent, InputEventAndId, InputEventId, JSValue, JavaScriptEvaluationError, LoadStatus,
-    MediaSessionActionType, NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll,
-    Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
+    MediaSessionActionType, NewWebViewDetails, PageVisibility, ScreenGeometry, ScreenshotCaptureError,
+    Scroll, Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Scale, Size2D};
 use image::RgbaImage;
@@ -226,6 +226,7 @@ impl WebView {
             webview_id: webview.id(),
             viewport_details,
             user_content_manager_id,
+            initial_page_visibility: builder.initial_page_visibility,
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -1168,6 +1169,7 @@ pub struct WebViewBuilder {
     rendering_context: Rc<dyn RenderingContext>,
     delegate: Rc<dyn WebViewDelegate>,
     url: Option<Url>,
+    initial_page_visibility: PageVisibility,
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     create_new_webview_responder: Option<AutomaticResponder<Option<NewWebViewDetails>>>,
     user_content_manager: Option<Rc<UserContentManager>>,
@@ -1187,6 +1189,7 @@ impl WebViewBuilder {
             servo: servo.clone(),
             rendering_context,
             url: None,
+            initial_page_visibility: PageVisibility::default(),
             hidpi_scale_factor: Scale::new(1.0),
             delegate: Rc::new(DefaultWebViewDelegate),
             create_new_webview_responder: None,
@@ -1218,6 +1221,15 @@ impl WebViewBuilder {
     /// Set the initial URL to load in the [`WebView`] being created.
     pub fn url(mut self, url: Url) -> Self {
         self.url = Some(url);
+        self
+    }
+
+    /// Set the page visibility used throughout the new [`WebView`]'s lifetime.
+    ///
+    /// Permanently offscreen embedders can set [`PageVisibility::Hidden`].
+    /// This setting is independent of compositor visibility and system focus.
+    pub fn initial_page_visibility(mut self, visibility: PageVisibility) -> Self {
+        self.initial_page_visibility = visibility;
         self
     }
 

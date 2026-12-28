@@ -28,7 +28,7 @@ use dom_struct::dom_struct;
 use embedder_traits::navigation_observation::{Step, Work, followup_work, record};
 use embedder_traits::{
     AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
-    Theme,
+    PageVisibility, Theme,
 };
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::{LocalName, QualName, local_name, ns};
@@ -1228,8 +1228,8 @@ impl Document {
                 }
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
-                // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                // A permanently offscreen WebView stays hidden when reactivated.
+                document.update_visibility_state(cx, Self::webview_visibility(window));
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -4520,10 +4520,11 @@ impl Document {
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
             fonts: Default::default(),
-            // TODO: This is intended to workaround the issue where `visibilityState`
-            // is always hidden. This should really be hooked with system visibility
-            // which involves more work.
-            visibility_state: Cell::new(DocumentVisibilityState::Visible),
+            visibility_state: Cell::new(if has_browsing_context {
+                Self::webview_visibility(window)
+            } else {
+                DocumentVisibilityState::Visible
+            }),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
@@ -5512,6 +5513,13 @@ impl Document {
     }
     pub(crate) fn set_declarative_refresh(&self, refresh: DeclarativeRefresh) {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
+    }
+
+    fn webview_visibility(window: &Window) -> DocumentVisibilityState {
+        match window.webview_state().initial_page_visibility {
+            PageVisibility::Visible => DocumentVisibilityState::Visible,
+            PageVisibility::Hidden => DocumentVisibilityState::Hidden,
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
