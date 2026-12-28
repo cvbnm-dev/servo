@@ -65,7 +65,7 @@ pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
 pub use resource_fetch_timing::{
-    RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
+    NextHopProtocol, RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
 };
 
