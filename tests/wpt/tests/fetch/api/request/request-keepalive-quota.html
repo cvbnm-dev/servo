@@ -11,9 +11,11 @@
         <meta name="variant" content="?include=slow-1">
         <meta name="variant" content="?include=slow-2">
         <meta name="variant" content="?include=slow-3">
+        <meta name="variant" content="?include=held">
         <script src="/resources/testharness.js"></script>
         <script src="/resources/testharnessreport.js"></script>
         <script src="/common/subset-tests-by-key.js"></script>
+        <script src="/common/utils.js"></script>
     </head>
     <body>
         <script>
@@ -32,10 +34,10 @@
             // We should expect 64KiB of rolling quota for any type of keep-alive request sent.
             const expectedQuota = 65536;
 
-            function fetchKeepAliveRequest(delay, bodySize) {
+            function fetchKeepAliveRequest(delay, bodySize, keepalive = true) {
                 // Create a body of the specified size that's filled with *'s
                 const body = '*'.repeat(bodySize);
-                return fetch(trickleURL + delay, {keepalive: true, body, method: 'POST'}).then(res => {
+                return fetch(trickleURL + delay, {keepalive, body, method: 'POST'}).then(res => {
                     return res.text();
                 }).then(() => {
                     return wait(1);
@@ -56,6 +58,35 @@
             subsetTestByKey("fast", promise_test, function(test) {
                 return promise_rejects_js(test, TypeError, fetchKeepAliveRequest(noDelay, expectedQuota + 1));
             }, 'A Keep-Alive fetch() with a body over the Quota Limit should reject.');
+
+            subsetTestByKey("fast", promise_test, () => {
+                return fetchKeepAliveRequest(noDelay, expectedQuota + 1, false);
+            }, 'A fetch() with keepalive disabled should accept a body over the keepalive quota.');
+
+            async function withHeldFetch(check) {
+                const stopKey = token();
+                const body = new Uint8Array(40 * 1024);
+                const first = await fetch(`../resources/infinite-slow-response.py?abortKey=${stopKey}`, {
+                    keepalive: true,
+                    method: 'POST',
+                    body
+                });
+                try {
+                    assert_true(first.ok, 'The held fetch must have reached the server');
+                    await check();
+                } finally {
+                    await fetch(`../resources/stash-put.py?key=${stopKey}&value=stop`);
+                    await first.text();
+                }
+            }
+
+            subsetTestByKey("held", promise_test, test => withHeldFetch(() =>
+                promise_rejects_js(test, TypeError, fetchKeepAliveRequest(noDelay, 40 * 1024))
+            ), 'An in-flight keepalive fetch consumes quota when a second fetch starts.');
+
+            subsetTestByKey("held", promise_test, () => withHeldFetch(() => {
+                assert_false(navigator.sendBeacon(trickleURL + noDelay, new Uint8Array(40 * 1024)));
+            }), 'An in-flight keepalive fetch also consumes quota for sendBeacon().');
 
             // Test the Quota becomes available upon promise completion.
             subsetTestByKey("slow-1", promise_test, function (test) {

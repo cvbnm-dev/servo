@@ -414,7 +414,8 @@ pub(crate) fn Fetch(
 
     // Step 5. Let globalObject be request’s client’s global object.
     // NOTE:   We already get the global object as an argument
-    let mut request_builder = request_init_from_request(request, global);
+    let keep_alive = request.keep_alive;
+    let mut request_builder = request_init_from_request(request, global).keep_alive(keep_alive);
 
     // Step 6. If globalObject is a ServiceWorkerGlobalScope object, then set request’s
     //         service-workers mode to "none".
