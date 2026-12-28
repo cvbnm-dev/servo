@@ -44,6 +44,7 @@ pub struct FetchParams {
     pub request: Request,
     /// <https://fetch.spec.whatwg.org/#fetch-params-preloaded-response-candidate>
     pub preload_response_candidate: PreloadResponseCandidate,
+    pub speculative_stylesheet: Option<TokioReceiver<Response>>,
     /// <https://fetch.spec.whatwg.org/#fetch-params-controller>
     pub controller: FetchController,
     /// <https://fetch.spec.whatwg.org/#fetch-params-timing-info>
@@ -56,6 +57,7 @@ impl FetchParams {
             request,
             timing_info,
             preload_response_candidate: PreloadResponseCandidate::None,
+            speculative_stylesheet: None,
             controller: Default::default(),
         }
     }

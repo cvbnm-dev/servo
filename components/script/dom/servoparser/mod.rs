@@ -29,6 +29,7 @@ use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
 use net_traits::policy_container::PolicyContainer;
+use net_traits::request::{RequestBuilder, RequestId};
 use net_traits::response::RedirectTaint;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
@@ -514,7 +515,7 @@ impl ServoParser {
         self.network_input.replace_with(BufferQueue::default());
 
         // Step 2. Stop the speculative HTML parser for this HTML parser.
-        // TODO: Implement this.
+        self.prefetch_tokenizer.discard_stylesheets();
 
         // Step 3. Update the current document readiness to "interactive".
         self.document
@@ -790,6 +791,10 @@ impl ServoParser {
         self.stopped.get()
     }
 
+    pub(crate) fn take_prefetched_stylesheet(&self, request: &RequestBuilder) -> Option<RequestId> {
+        self.prefetch_tokenizer.take_stylesheet(request)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-end>
     fn finish(&self, cx: &mut JSContext) {
         assert!(!self.suspended.get());
@@ -800,11 +805,10 @@ impl ServoParser {
 
         self.stopped.set(true);
 
-        // Step 1. If the active speculative HTML parser is not null,
-        // then stop the speculative HTML parser and return.
-        // TODO
         // Step 2. Set the insertion point to undefined.
         self.tokenizer.end(cx);
+        // The last tokens can claim stylesheets before unclaimed loads are discarded.
+        self.prefetch_tokenizer.discard_stylesheets();
         // Step 3. Update the current document readiness to "interactive".
         self.document
             .update_the_current_document_readiness(cx, DocumentReadyState::Interactive);

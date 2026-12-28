@@ -4,15 +4,16 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crossbeam_channel::bounded;
+use crossbeam_channel::{bounded, unbounded};
 use net::connector::CACertificates;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_core_resource_thread;
 use net::test::parse_hostsfile;
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::request::{Referrer, RequestBuilder};
+use net_traits::request::{Destination, Referrer, RequestBuilder};
 use net_traits::{CoreResourceMsg, FetchChannels, FetchResponseMsg, NetworkError};
 use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan;
@@ -20,7 +21,7 @@ use servo_base::generic_channel::{self, GenericCallback};
 use servo_base::id::TEST_PIPELINE_ID;
 use servo_url::ServoUrl;
 
-use crate::create_generic_embedder_proxy;
+use crate::{create_generic_embedder_proxy, make_body, make_server};
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -126,6 +127,85 @@ fn test_cancel_before_http_response_headers_reports_eof() {
     exited.recv().unwrap();
 
     assert_eq!(eof, Ok((request_id, Err(NetworkError::LoadCancelled))));
+}
+
+#[test]
+fn discarded_speculative_stylesheet_is_fetched_again() {
+    let timeout = Duration::from_secs(10);
+    let (request_seen, requests) = bounded(2);
+    let counter = AtomicUsize::new(0);
+    let (server, url) = make_server(move |_, response| {
+        let request = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        *response.body_mut() = make_body(format!("/* request {request} */").into_bytes());
+        request_seen.send(request).unwrap();
+    });
+    let (profiler, _profiler_rx) = generic_channel::channel().unwrap();
+    let (memory_profiler, _memory_profiler_rx) = generic_channel::channel().unwrap();
+    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
+        None,
+        ProfilerChan(Some(profiler)),
+        MemProfilerChan(memory_profiler),
+        create_generic_embedder_proxy(),
+        None,
+        CACertificates::Default,
+        false,
+        std::sync::Arc::new(ProtocolRegistry::default()),
+    );
+    let stylesheet = || {
+        RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+            .destination(Destination::Style)
+            .origin(url.origin())
+            .policy_container(Default::default())
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+    };
+    let speculative = stylesheet();
+    let speculative_id = speculative.id;
+    resource_thread
+        .send(CoreResourceMsg::Fetch(
+            speculative,
+            FetchChannels::PrefetchStylesheet,
+        ))
+        .unwrap();
+    assert_eq!(requests.recv_timeout(timeout), Ok(1));
+    resource_thread
+        .send(CoreResourceMsg::DiscardSpeculativeStylesheets(vec![
+            speculative_id,
+        ]))
+        .unwrap();
+
+    let (sent, received) = unbounded();
+    let callback = GenericCallback::new(move |message| {
+        let _ = sent.send(message);
+    })
+    .unwrap();
+    let mut actual = stylesheet();
+    actual.speculative_stylesheet = Some(speculative_id);
+    resource_thread
+        .send(CoreResourceMsg::Fetch(
+            actual,
+            FetchChannels::ResponseMsg(callback),
+        ))
+        .unwrap();
+    let mut body = Vec::new();
+    let outcome = loop {
+        match received.recv_timeout(timeout).unwrap().unwrap() {
+            FetchResponseMsg::ProcessResponseChunk(_, chunk) => body.extend_from_slice(&chunk),
+            FetchResponseMsg::ProcessResponseEOF(_, outcome, _) => break outcome,
+            _ => {},
+        }
+    };
+    let count = requests.try_recv();
+    let (exit, exited) = generic_channel::oneshot().unwrap();
+    resource_thread.send(CoreResourceMsg::Exit(exit)).unwrap();
+    exited.recv().unwrap();
+    server.close();
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(count, Ok(2));
+    assert_eq!(body, b"/* request 2 */");
 }
 
 #[test]

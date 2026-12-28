@@ -1,12 +1,12 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Servo fetches a deferred script or stylesheet once after an inline script</title>
+<title>Servo avoids duplicate parser resource fetches</title>
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <script src="/common/utils.js"></script>
 <body>
 <script>
-async function checkSingleRequest(t, page, expected) {
+async function checkRequests(t, page, expected, requests = 1) {
   const key = token();
   const url = new URL("resources/servo-deferred-script.py", location.href);
   url.searchParams.set("key", key);
@@ -27,11 +27,21 @@ async function checkSingleRequest(t, page, expected) {
   assert_array_equals(await result, expected);
   url.searchParams.set("part", "count");
   const count = await fetch(url, {cache: "no-store", credentials: "omit"});
-  assert_equals(await count.text(), "1", "HTTP requests for the parser resource");
+  assert_equals(await count.text(), String(requests), "HTTP requests for the parser resource");
 }
 
-promise_test(t => checkSingleRequest(t, "document", ["inline", "deferred", "DOMContentLoaded", "load"]),
+promise_test(t => checkRequests(t, "document", ["inline", "deferred", "DOMContentLoaded", "load"]),
   "A deferred script retains parser order with a single HTTP request");
-promise_test(t => checkSingleRequest(t, "style-document", ["rgb(12, 34, 56)"]),
+promise_test(t => checkRequests(t, "style-document", ["rgb(12, 34, 56)"]),
   "A stylesheet after an inline script applies with a single HTTP request");
+promise_test(t => checkRequests(t, "blocking-style", ["rgb(12, 34, 56)", true]),
+  "A stylesheet requested during a held external script applies with a single HTTP request");
+promise_test(t => checkRequests(t, "retry-style", ["rgb(12, 34, 56)", true], 2),
+  "The real stylesheet load retries an unsuccessful speculative response");
+promise_test(t => checkRequests(t, "decompress-style", ["rgb(12, 34, 56)", true], 2),
+  "The real stylesheet load retries a speculative decoding error");
+promise_test(t => checkRequests(t, "referrer-style", ["rgb(12, 34, 56)", true], 2),
+  "A changed document referrer policy requires a fresh stylesheet request");
+promise_test(t => checkRequests(t, "redirect-style", ["rgb(12, 34, 56)", true], 2),
+  "A redirected speculative stylesheet leaves its redirect chain to the real load");
 </script>

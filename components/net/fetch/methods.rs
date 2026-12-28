@@ -42,8 +42,8 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+use tokio::sync::{Mutex as TokioMutex, oneshot};
 
 use crate::connector::CACertificates;
 #[cfg(feature = "devtools")]
@@ -178,6 +178,15 @@ pub type DoneChannel = Option<(TokioSender<Data>, TokioReceiver<Data>)>;
 
 /// [Fetch](https://fetch.spec.whatwg.org#concept-fetch)
 pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext) -> Response {
+    fetch_with_speculative_stylesheet(request, target, context, None).await
+}
+
+pub(crate) async fn fetch_with_speculative_stylesheet(
+    request: Request,
+    target: Target<'_>,
+    context: &FetchContext,
+    speculative_stylesheet: Option<oneshot::Receiver<Response>>,
+) -> Response {
     // Step 7. Let timingInfo be a new fetch timing info whose start time
     // and post-redirect start time are the coarsened shared current time
     // given crossOriginIsolatedCapability,
@@ -201,6 +210,7 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
     // task destination is taskDestination,
     // and cross-origin isolated capability is crossOriginIsolatedCapability.
     let mut fetch_params = FetchParams::new(request, timing_info);
+    fetch_params.speculative_stylesheet = speculative_stylesheet;
     // Each net side fetch invocation owns closing its local deserialized request-body sender state
     // once this function returns, even if navigation redirect replay later starts a new fetch with
     // a fresh "RequestBody" copy.
@@ -668,6 +678,14 @@ pub async fn main_fetch(
                     .remove(&preload_id);
                 response
             }
+            // The real stylesheet load has reached the normal policy checks.
+            // A failed or redirected speculative response cannot satisfy it.
+            else if let Some(response) =
+                direct_speculative_stylesheet(fetch_params.speculative_stylesheet.take(), request)
+                    .await
+            {
+                response
+            }
             // request's current URL's origin is same origin with request's origin, and request's
             // response tainting is "basic"
             else if (same_origin && request.response_tainting == ResponseTainting::Basic) ||
@@ -983,6 +1001,19 @@ pub async fn main_fetch(
     // Steps 25-27.
     // TODO: remove this line when only asynchronous fetches are used
     response
+}
+
+async fn direct_speculative_stylesheet(
+    pending: Option<oneshot::Receiver<Response>>,
+    request: &Request,
+) -> Option<Response> {
+    let response = pending?.await.ok()?;
+    let actual = response.actual_response();
+    (!response.is_network_error() &&
+        !response.aborted.load(Ordering::Acquire) &&
+        actual.status.is_success() &&
+        actual.url_list.as_slice() == [request.current_url()])
+    .then_some(response)
 }
 
 async fn wait_for_response(

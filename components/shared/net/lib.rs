@@ -788,12 +788,15 @@ pub enum FetchChannels {
     /// If the fetch is just being done to populate the cache,
     /// not because the data is needed now.
     Prefetch,
+    /// Keep the response available to the same parser's eventual stylesheet load.
+    PrefetchStylesheet,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CoreResourceMsg {
     Fetch(RequestBuilder, FetchChannels),
     Cancel(Vec<RequestId>),
+    DiscardSpeculativeStylesheets(Vec<RequestId>),
     /// Initiate a fetch in response to processing a redirection
     FetchRedirect(
         RequestBuilder,
