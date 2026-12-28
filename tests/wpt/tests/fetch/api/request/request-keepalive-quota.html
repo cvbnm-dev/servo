@@ -12,6 +12,8 @@
         <meta name="variant" content="?include=slow-2">
         <meta name="variant" content="?include=slow-3">
         <meta name="variant" content="?include=held">
+        <meta name="variant" content="?include=queued">
+        <meta name="variant" content="?include=queued-beacon">
         <script src="/resources/testharness.js"></script>
         <script src="/resources/testharnessreport.js"></script>
         <script src="/common/subset-tests-by-key.js"></script>
@@ -63,20 +65,24 @@
                 return fetchKeepAliveRequest(noDelay, expectedQuota + 1, false);
             }, 'A fetch() with keepalive disabled should accept a body over the keepalive quota.');
 
-            async function withHeldFetch(check) {
+            async function withHeldFetch(check, checkQueued = false) {
                 const stopKey = token();
                 const body = new Uint8Array(40 * 1024);
-                const first = await fetch(`../resources/infinite-slow-response.py?abortKey=${stopKey}`, {
+                const first = fetch(`../resources/infinite-slow-response.py?abortKey=${stopKey}`, {
                     keepalive: true,
                     method: 'POST',
                     body
-                });
+                }).catch(() => null);
                 try {
-                    assert_true(first.ok, 'The held fetch must have reached the server');
+                    if (!checkQueued) {
+                        assert_true((await first)?.ok === true, 'The held fetch must have reached the server');
+                    }
                     await check();
                 } finally {
                     await fetch(`../resources/stash-put.py?key=${stopKey}&value=stop`);
-                    await first.text();
+                    const response = await first;
+                    assert_true(response?.ok === true, 'The first fetch must complete');
+                    await response.text();
                 }
             }
 
@@ -87,6 +93,20 @@
             subsetTestByKey("held", promise_test, () => withHeldFetch(() => {
                 assert_false(navigator.sendBeacon(trickleURL + noDelay, new Uint8Array(40 * 1024)));
             }), 'An in-flight keepalive fetch also consumes quota for sendBeacon().');
+
+            subsetTestByKey("queued", promise_test, test => withHeldFetch(() =>
+                promise_rejects_js(test, TypeError, fetchKeepAliveRequest(noDelay, 40 * 1024)), true
+            ), 'A queued keepalive fetch consumes quota before either fetch receives headers.');
+
+            subsetTestByKey("queued", promise_test, () => withHeldFetch(() => {
+                assert_false(navigator.sendBeacon(trickleURL + noDelay, new Uint8Array(40 * 1024)));
+            }, true), 'A queued keepalive fetch also consumes quota for a same-turn sendBeacon().');
+
+            subsetTestByKey("queued-beacon", test, () => {
+                const body = new Uint8Array(40 * 1024);
+                assert_true(navigator.sendBeacon(trickleURL + standardDelay, body), 'The first beacon fits');
+                assert_false(navigator.sendBeacon(trickleURL + noDelay, body), 'The second beacon exceeds the quota');
+            }, 'A queued beacon consumes quota for a same-turn sendBeacon().');
 
             // Test the Quota becomes available upon promise completion.
             subsetTestByKey("slow-1", promise_test, function (test) {
