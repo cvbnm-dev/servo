@@ -1065,12 +1065,14 @@ async fn wait_for_response(
         }
     }
 
-    // Restrict this projection to direct same-origin subresources. The
-    // transport records sizes for the selected body, including cached bodies.
-    if request.timing_type() == ResourceTimingType::Resource
-        && request.redirect_count == 0
-        && matches!(&request.origin, Origin::Origin(origin) if *origin == request.current_url().origin())
-    {
+    // A document receives metrics for its own selected response. The
+    // subresource projection remains limited to direct same-origin requests.
+    let timing_type = request.timing_type();
+    let navigation = timing_type == ResourceTimingType::Navigation;
+    let direct_same_origin = timing_type == ResourceTimingType::Resource &&
+        request.redirect_count == 0 &&
+        matches!(&request.origin, Origin::Origin(origin) if *origin == request.current_url().origin());
+    if navigation || direct_same_origin {
         let actual = response.actual_response();
         let sizes = actual
             .completed_body_sizes
@@ -1083,7 +1085,7 @@ async fn wait_for_response(
                 sizes = ResponseBodySizes::default();
             }
             let mut timing = response.resource_timing.inner();
-            if timing.timing_check_passed {
+            if navigation || timing.timing_check_passed {
                 timing.body_sizes = sizes;
                 timing.transfer_size = match actual.cache_state {
                     CacheState::Local => 0,

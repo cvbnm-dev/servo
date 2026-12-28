@@ -188,11 +188,15 @@ impl ResourceFetchTiming {
         }
     }
 
+    pub fn clear_body_sizes(&mut self) {
+        self.body_sizes = ResponseBodySizes::default();
+        self.transfer_size = 0;
+    }
+
     pub fn mark_timing_check_failed(&mut self) {
         self.timing_check_passed = false;
         self.next_hop_protocol = None;
-        self.body_sizes = ResponseBodySizes::default();
-        self.transfer_size = 0;
+        self.clear_body_sizes();
         self.domain_lookup_start = None;
         self.redirect_count = 0;
         self.request_start = None;

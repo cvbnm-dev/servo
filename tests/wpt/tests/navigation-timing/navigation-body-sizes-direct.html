@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Navigation Timing reports the loaded document's body sizes</title>
+<link rel="help" href="https://www.w3.org/TR/navigation-timing-2/#creating-a-navigation-timing-entry">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const url = new URL("resources/navigation-body-sizes.html", location.href);
+  const response = await fetch(url, {cache: "no-store", credentials: "omit"});
+  assert_equals(response.status, 200);
+  const size = (await response.arrayBuffer()).byteLength;
+  assert_greater_than(size, 0, "The fixture has a real body");
+  const frame = document.createElement("iframe");
+  frame.src = url.href;
+  t.add_cleanup(() => frame.remove());
+  const loaded = new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
+  document.body.append(frame);
+  await loaded;
+  const [entry] = frame.contentWindow.performance.getEntriesByType("navigation");
+  assert_equals(entry.name, url.href);
+  assert_equals(entry.encodedBodySize, size, "encodedBodySize");
+  assert_equals(entry.decodedBodySize, size, "decodedBodySize");
+  assert_equals(entry.transferSize, size + 300, "transferSize");
+}, "A completed document navigation reports its own response body sizes");
+</script>

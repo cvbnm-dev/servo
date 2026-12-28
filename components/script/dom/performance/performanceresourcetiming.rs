@@ -135,13 +135,15 @@ impl PerformanceResourceTiming {
         cx: &mut JSContext,
         live: impl FnOnce(&ResourceFetchTiming) -> Option<CrossProcessInstant>,
     ) -> DOMHighResTimeStamp {
-        let instant = match &self.timing {
-            TimingSource::Snapshot(resource_timing) => live(resource_timing),
-            TimingSource::Document(document) => {
-                document.resource_fetch_timing().as_ref().and_then(live)
-            },
-        };
+        let instant = self.read_timing(live).flatten();
         self.to_dom_high_res_time_stamp(cx, instant)
+    }
+
+    fn read_timing<T>(&self, read: impl FnOnce(&ResourceFetchTiming) -> T) -> Option<T> {
+        match &self.timing {
+            TimingSource::Snapshot(timing) => Some(read(timing)),
+            TimingSource::Document(document) => document.resource_fetch_timing().as_ref().map(read),
+        }
     }
 }
 
@@ -192,26 +194,20 @@ impl PerformanceResourceTimingMethods<crate::DomTypeHolder> for PerformanceResou
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-transfersize>
     fn TransferSize(&self) -> u64 {
-        match &self.timing {
-            TimingSource::Snapshot(timing) => timing.transfer_size,
-            TimingSource::Document(_) => 0,
-        }
+        self.read_timing(|timing| timing.transfer_size)
+            .unwrap_or_default()
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-encodedbodysize>
     fn EncodedBodySize(&self) -> u64 {
-        match &self.timing {
-            TimingSource::Snapshot(timing) => timing.body_sizes.encoded,
-            TimingSource::Document(_) => 0,
-        }
+        self.read_timing(|timing| timing.body_sizes.encoded)
+            .unwrap_or_default()
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-decodedbodysize>
     fn DecodedBodySize(&self) -> u64 {
-        match &self.timing {
-            TimingSource::Snapshot(timing) => timing.body_sizes.decoded,
-            TimingSource::Document(_) => 0,
-        }
+        self.read_timing(|timing| timing.body_sizes.decoded)
+            .unwrap_or_default()
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-requeststart>
