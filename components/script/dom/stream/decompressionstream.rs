@@ -152,24 +152,27 @@ pub(crate) fn decompress_and_enqueue_a_chunk(
             .decompress(get_buffer_source_slice(buffer_source, cx.no_gc()))
             .map_err(|_| Error::Type(c"Failed to decompress a chunk of compressed input".into()))?;
 
-        // Step 3. If buffer is empty, return.
+        // Convert non-empty output into a Uint8Array. Copy directly from the decoder,
+        // retaining its allocation for reuse.
         if buffer.is_empty() {
-            return Ok(());
+            None
+        } else {
+            Some(
+                create_buffer_source::<Uint8>(cx, buffer, js_object.handle_mut()).map_err(
+                    |_| Error::Type(c"Cannot convert byte sequence to Uint8Array".to_owned()),
+                )?,
+            )
         }
-        // Step 4. Let arrays be the result of splitting buffer into one or more non-empty pieces and
-        // converting them into Uint8Arrays.
-        // NOTE: We process the result in a single Uint8Array.
-        // Copy directly from the decoder, retaining its allocation for reuse.
-        create_buffer_source::<Uint8>(cx, buffer, js_object.handle_mut())
-            .map_err(|_| Error::Type(c"Cannot convert byte sequence to Uint8Array".to_owned()))?
     };
-    // Step 5. For each Uint8Array array of arrays, enqueue array in ds’s transform.
-    rooted!(&in(cx) let mut rval = UndefinedValue());
-    array.to_jsval(cx, rval.handle_mut());
-    controller.enqueue(cx, global, rval.handle())?;
 
-    // Step 6. If the end of the compressed input has been reached, and ds’s context has not fully
-    // consumed chunk, then throw a TypeError.
+    // Steps 3–5 enqueue any output before reporting trailing input.
+    if let Some(array) = array {
+        rooted!(&in(cx) let mut rval = UndefinedValue());
+        array.to_jsval(cx, rval.handle_mut());
+        controller.enqueue(cx, global, rval.handle())?;
+    }
+
+    // Step 6. An unconsumed input suffix is an error even if this chunk produced no output.
     if ds.context.borrow().is_ended {
         return Err(Error::Type(
             c"The end of the compressed input has been reached".to_owned(),
