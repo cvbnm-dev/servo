@@ -10475,7 +10475,7 @@ dependencies = [
 [[package]]
 name = "stylo"
 version = "0.25.0"
-source = "git+https://github.com/cvbnm-dev/stylo?rev=abadff8a5fc6adfd1071ca18167398752620614c#abadff8a5fc6adfd1071ca18167398752620614c"
+source = "git+https://github.com/cvbnm-dev/stylo?rev=1619fc9e610efc01287ed7b5522994f852f9b2b9#1619fc9e610efc01287ed7b5522994f852f9b2b9"
 dependencies = [
  "app_units",
  "arrayvec",
