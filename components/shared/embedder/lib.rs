@@ -1597,7 +1597,7 @@ pub mod navigation_observation {
 
 /// Aggregate only. One offscreen visit per process, with no shared profile.
 pub mod script_observation {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
     static CONTROL_KINDS: AtomicU32 = AtomicU32::new(0);
 
@@ -1641,5 +1641,46 @@ pub mod script_observation {
 
     pub fn snapshot() -> [u32; 12] {
         std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed))
+    }
+
+    // One measured visit per process. Source compilations, graph link calls,
+    // and HTML entry evaluations count distinct operations, not modules by URL.
+    static MODULES_ENABLED: AtomicBool = AtomicBool::new(false);
+    const MODULE_EVENTS: usize = ModuleEvent::EvaluationOther as usize + 1;
+    static MODULE_COUNTS: [AtomicU16; MODULE_EVENTS] =
+        [const { AtomicU16::new(0) }; MODULE_EVENTS];
+
+    #[repr(usize)]
+    pub enum ModuleEvent {
+        Compiled,
+        CompileFailed,
+        GraphLoadRejected,
+        Linked,
+        LinkFailed,
+        EvaluationStarted,
+        EvaluationFulfilled,
+        EvaluationRejected,
+        EvaluationPendingAtReturn,
+        EvaluationOther,
+    }
+
+    pub fn enable_modules() {
+        MODULES_ENABLED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn modules_enabled() -> bool {
+        MODULES_ENABLED.load(Ordering::Relaxed)
+    }
+
+    pub fn record_module(event: ModuleEvent) {
+        let _ = MODULE_COUNTS[event as usize].fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |count| count.checked_add(1),
+        );
+    }
+
+    pub fn module_snapshot() -> [u16; MODULE_EVENTS] {
+        std::array::from_fn(|index| MODULE_COUNTS[index].load(Ordering::Relaxed))
     }
 }

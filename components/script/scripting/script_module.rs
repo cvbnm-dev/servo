@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
+use embedder_traits::script_observation::{ModuleEvent, modules_enabled, record_module};
 use encoding_rs::UTF_8;
 use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use hyper_serde::Serde;
@@ -228,6 +229,14 @@ impl ModuleTree {
         unsafe {
             // Step 7. Let result be ParseModule(source, settings's realm, script).
             rooted!(&in(cx) let module_script = CompileModule1(cx, compile_options.ptr, &mut source));
+
+            if modules_enabled() && global.downcast::<Window>().is_some_and(Window::is_top_level) {
+                record_module(if module_script.is_null() {
+                    ModuleEvent::CompileFailed
+                } else {
+                    ModuleEvent::Compiled
+                });
+            }
 
             // Step 8. If result is a list of errors, then:
             if module_script.is_null() {
