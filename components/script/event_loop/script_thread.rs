@@ -1321,7 +1321,7 @@ impl ScriptThread {
             document.is_fully_active() &&
                 !document.window().throttled() &&
                 (document.animation_manager().running_animation_count() != 0 ||
-                    document.has_active_request_animation_frame_callbacks())
+                    document.has_runnable_request_animation_frame_callbacks())
         });
 
         // If we are not running animations and no rendering update is
@@ -1396,7 +1396,7 @@ impl ScriptThread {
     /// even after the current callback has started.
     pub(crate) fn idle_deadline(&self, limit: Instant) -> Instant {
         let animating = self.documents.borrow().iter().any(|(_, doc)| {
-            doc.is_fully_active() && doc.has_active_request_animation_frame_callbacks()
+            doc.is_fully_active() && doc.has_runnable_request_animation_frame_callbacks()
         });
         let limit = if animating {
             limit.min(Instant::now() + Duration::from_millis(16))

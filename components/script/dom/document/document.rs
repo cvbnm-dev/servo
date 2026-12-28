@@ -2034,8 +2034,18 @@ impl Document {
 
     /// Whether or not this `Document` has any active requestAnimationFrame callbacks
     /// registered.
-    pub(crate) fn has_active_request_animation_frame_callbacks(&self) -> bool {
-        !self.animation_frame_list.borrow().is_empty()
+    pub(crate) fn has_runnable_request_animation_frame_callbacks(&self) -> bool {
+        !self.is_hidden() && !self.animation_frame_list.borrow().is_empty()
+    }
+
+    fn notify_animation_frame_callbacks_present(&self, present: bool) {
+        let state = if present {
+            AnimationState::AnimationCallbacksPresent
+        } else {
+            AnimationState::AnimationCallbacksAbsent
+        };
+        self.window()
+            .send_to_constellation(ScriptToConstellationMessage::ChangeRunningAnimationsState(state));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
@@ -2055,12 +2065,11 @@ impl Document {
         //
         // This reduces CPU usage by avoiding needless thread wakeups in the common case of
         // repeated rAF.
-        if !self.running_animation_callbacks.get() && !had_animation_frame_callbacks {
-            self.window().send_to_constellation(
-                ScriptToConstellationMessage::ChangeRunningAnimationsState(
-                    AnimationState::AnimationCallbacksPresent,
-                ),
-            );
+        if !self.is_hidden() &&
+            !self.running_animation_callbacks.get() &&
+            !had_animation_frame_callbacks
+        {
+            self.notify_animation_frame_callbacks_present(true);
         }
 
         ident
@@ -2079,6 +2088,11 @@ impl Document {
 
     /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
     pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut CurrentRealm) {
+        // Hidden documents do not run frame callbacks. Keep them queued
+        // so they can run if this document becomes visible again.
+        if self.is_hidden() {
+            return;
+        }
         self.running_animation_callbacks.set(true);
         let timing = self.global().performance(cx).Now();
 
@@ -2097,11 +2111,7 @@ impl Document {
         self.running_animation_callbacks.set(false);
 
         if self.animation_frame_list.borrow().is_empty() {
-            self.window().send_to_constellation(
-                ScriptToConstellationMessage::ChangeRunningAnimationsState(
-                    AnimationState::AnimationCallbacksAbsent,
-                ),
-            );
+            self.notify_animation_frame_callbacks_present(false);
         }
     }
 
@@ -5522,6 +5532,10 @@ impl Document {
         }
     }
 
+    fn is_hidden(&self) -> bool {
+        self.visibility_state.get() == DocumentVisibilityState::Hidden
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     fn update_visibility_state(
         &self,
@@ -5534,6 +5548,9 @@ impl Document {
         }
         // Step 2 Set document's visibility state to visibilityState.
         self.visibility_state.set(visibility_state);
+        if !self.animation_frame_list.borrow().is_empty() {
+            self.notify_animation_frame_callbacks_present(!self.is_hidden());
+        }
         // Step 3 Queue a new VisibilityStateEntry whose visibility state is visibilityState and whose timestamp is
         // the current high resolution time given document's relevant global object.
         let entry = VisibilityStateEntry::new(
@@ -7648,7 +7665,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hidden>
     fn Hidden(&self) -> bool {
         embedder_traits::navigation_observation::Effect::Lifecycle.record();
-        self.visibility_state.get() == DocumentVisibilityState::Hidden
+        self.is_hidden()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-visibilitystate>
