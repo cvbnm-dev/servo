@@ -317,6 +317,9 @@ pub trait Layout {
     /// via the supplied channel.
     fn collect_reports(&self, reports: &mut Vec<Report>, ops: &mut MallocSizeOfOps);
 
+    /// Sets the document's scripting state for media query evaluation.
+    fn set_scripting_enabled(&mut self, enabled: bool);
+
     /// Sets quirks mode for the document, causing the quirks mode stylesheet to be used.
     fn set_quirks_mode(&mut self, quirks_mode: QuirksMode);
 

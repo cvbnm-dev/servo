@@ -3702,7 +3702,9 @@ impl Window {
         assert!(document.window() == self);
         self.document.set(Some(document));
         self.update_jsprincipals_from_document(document);
-        self.layout_mut().set_quirks_mode(document.quirks_mode());
+        let mut layout = self.layout_mut();
+        layout.set_quirks_mode(document.quirks_mode());
+        layout.set_scripting_enabled(document.scripting_enabled());
     }
 
     /// The `JSPrincipals` object inside a [`Window`] stores a mutable origin used for
