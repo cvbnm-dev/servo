@@ -1072,6 +1072,10 @@ impl ParserContext {
         document.set_policy_container(self.navigation_params.policy_container.clone());
         // active sandboxing flag: set navigationParams's final sandboxing flag set
         document.set_active_sandboxing_flag_set(self.navigation_params.final_sandboxing_flag_set);
+        document
+            .window()
+            .layout_mut()
+            .set_scripting_enabled(document.scripting_enabled());
         // current document readiness: "loading"
         document.set_document_readiness_to_loading_for_initialization();
         // about base URL: navigationParams's about base URL

@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Scripting media queries use each document's scripting state</title>
+<link rel="help" href="https://drafts.csswg.org/mediaqueries-5/#scripting">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-script">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const childURL = "resources/scripting-sandbox-child.html";
+
+function navigate(frame, address) {
+  const loaded = new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
+  frame.src = address;
+  return loaded;
+}
+
+function assertScripting(frame, enabled) {
+  const root = frame.contentDocument.documentElement;
+  const style = getComputedStyle(root);
+  assert_equals(root.hasAttribute("data-script-ran"), enabled, "The child's authored script ran");
+  assert_equals(style.getPropertyValue("--scripting").trim(), enabled ? "yes" : "no",
+                "CSS uses the child document's scripting state");
+}
+
+test(t => {
+  const frame = document.createElement("iframe");
+  document.body.append(frame);
+  t.add_cleanup(() => frame.remove());
+  assert_true(frame.contentWindow.matchMedia("(scripting: enabled)").matches);
+}, "An initial same-origin blank document reports enabled scripting");
+
+promise_test(async t => {
+  const frame = document.createElement("iframe");
+  frame.sandbox = "allow-same-origin";
+  const loaded = navigate(frame, childURL);
+  document.body.append(frame);
+  t.add_cleanup(() => frame.remove());
+  await loaded;
+  assertScripting(frame, false);
+
+  frame.removeAttribute("sandbox");
+  assertScripting(frame, false);
+
+  await navigate(frame, childURL + "?replacement");
+  assertScripting(frame, true);
+}, "The frame sandbox affects its current document until it navigates");
+
+promise_test(async t => {
+  const frame = document.createElement("iframe");
+  const sandboxed = childURL + "?pipe=header(Content-Security-Policy,sandbox%20allow-same-origin)";
+  const loaded = navigate(frame, sandboxed);
+  document.body.append(frame);
+  t.add_cleanup(() => frame.remove());
+  await loaded;
+  assertScripting(frame, false);
+}, "An enforcing response sandbox disables scripting in media queries");
+</script>

@@ -298,6 +298,14 @@ impl Layout for LayoutThread {
         true
     }
 
+    fn set_scripting_enabled(&mut self, enabled: bool) {
+        let media_data = self.stylist.device_mut().media_data_mut();
+        if media_data.scripting_enabled != enabled {
+            media_data.scripting_enabled = enabled;
+            self.device_has_changed = true;
+        }
+    }
+
     fn set_viewport_details(&mut self, viewport_details: ViewportDetails) -> bool {
         let device = self.stylist.device_mut();
         let device_pixel_ratio = Scale::new(viewport_details.hidpi_scale_factor.get());
@@ -919,6 +927,7 @@ impl LayoutThread {
                 device_size: config.viewport_details.device_size.cast_unit(),
                 device_pixel_ratio: Scale::new(config.viewport_details.hidpi_scale_factor.get()),
                 prefers_color_scheme: config.theme.into(),
+                scripting_enabled: false,
                 primary_pointer_capabilities: PointerCapabilities::default(),
                 all_pointer_capabilities: PointerCapabilities::default(),
                 // TODO: Obtain these from the embedder via a delegate or preferences.
