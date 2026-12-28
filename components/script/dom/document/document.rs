@@ -2311,6 +2311,7 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#update-document-for-history-step-application>
     pub(crate) fn update_document_for_history_step_application(
         &self,
+        cx: &mut JSContext,
         old_url: &ServoUrl,
         new_url: &ServoUrl,
     ) {
@@ -2323,18 +2324,9 @@ impl Document {
 
         // Step 6.2. Set document's latest entry to entry.
         // TODO
-        // Step 6.3. Restore the history object state given document and entry.
-        // TODO
-        // Step 6.4. If documentIsNew is false, then:
-        // TODO
-        // Step 6.4.1. Assert: navigationType is not null.
-        // TODO
-        // Step 6.4.2. Update the navigation API entries for a same-document navigation given navigation, entry, and navigationType.
-        // TODO
-        // Step 6.4.3. Fire an event named popstate at document's relevant global object, using PopStateEvent,
-        // with the state attribute initialized to document's history object's state and hasUAVisualTransition
-        // initialized to true if a visual transition, to display a cached rendered state of the latest entry, was done by the user agent.
-        // TODO
+        // Restore the fragment entry's null classic state before firing popstate.
+        self.owner_window().History(cx).activate_fragment_state(cx);
+        // TODO: Update navigation API entries for a same-document navigation.
         // Step 6.4.4. Restore persisted state given entry.
         // TODO
 
@@ -2343,8 +2335,8 @@ impl Document {
         // to fire an event named hashchange at document's relevant global object, using HashChangeEvent,
         // with the oldURL attribute initialized to the serialization of oldURL
         // and the newURL attribute initialized to the serialization of entry's URL.
-        if old_url.as_url()[Position::BeforeFragment..] !=
-            new_url.as_url()[Position::BeforeFragment..]
+        if old_url.as_url()[Position::BeforeFragment..]
+            != new_url.as_url()[Position::BeforeFragment..]
         {
             let window = Trusted::new(self.owner_window().deref());
             let old_url = old_url.to_string();

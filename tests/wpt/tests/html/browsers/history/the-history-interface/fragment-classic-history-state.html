@@ -1,0 +1,106 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Classic history state across same-document fragment navigations</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-fragid">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function stateValue(value) {
+  return value === null ? null : JSON.stringify(value);
+}
+
+async function ready(t) {
+  if (document.readyState !== "complete") {
+    await new Promise(resolve => window.addEventListener("load", resolve, {once: true}));
+  }
+  await new Promise(resolve => t.step_timeout(resolve, 0));
+  const initial = location.href;
+  t.add_cleanup(() => history.replaceState(null, "", initial));
+}
+
+async function fragmentStep(t, action, expectedHash, expectedState) {
+  const observed = [];
+  const oldURL = location.href;
+  const popstate = event => observed.push(["popstate", stateValue(event.state), stateValue(history.state)]);
+  const completed = new Promise(resolve => {
+    const hashchange = event => {
+      observed.push(["hashchange", stateValue(history.state)]);
+      resolve(event);
+    };
+    t.add_cleanup(() => window.removeEventListener("hashchange", hashchange));
+    window.addEventListener("hashchange", hashchange, {once: true});
+  });
+  t.add_cleanup(() => window.removeEventListener("popstate", popstate));
+  window.addEventListener("popstate", popstate);
+  action();
+  const event = await completed;
+  window.removeEventListener("popstate", popstate);
+  const serialized = stateValue(expectedState);
+  assert_array_equals(observed.map(item => item[0]), ["popstate", "hashchange"], "event order for " + expectedHash);
+  assert_array_equals(observed[0].slice(1), [serialized, serialized], "popstate state for " + expectedHash);
+  assert_equals(observed[1][1], serialized, "hashchange state for " + expectedHash);
+  assert_equals(event.oldURL, oldURL, "old hashchange URL");
+  assert_equals(event.newURL, location.href, "new hashchange URL");
+  assert_equals(location.hash, expectedHash, "active fragment");
+  assert_equals(stateValue(history.state), serialized, "state after traversal");
+}
+
+promise_test(async t => {
+  await ready(t);
+  const initialLength = history.length;
+  const first = {entry: "first", nested: [1]};
+  history.replaceState(first, "", location.pathname + ".virtual?entry=first");
+  first.nested[0] = 99;
+  assert_equals(history.state.nested[0], 1, "first state is cloned from its input");
+  const last = {entry: "last", nested: [2]};
+  history.replaceState(last, "", "#stored");
+  last.nested[0] = 99;
+  assert_equals(history.state.nested[0], 2, "second state is cloned from its input");
+  assert_equals(history.length, initialLength, "two replaceState calls preserve the length");
+  history.state.nested[0] = 77;
+
+  await fragmentStep(t, () => { location.hash = "new"; }, "#new", null);
+  assert_equals(history.length, initialLength + 1, "fragment navigation adds one entry");
+  await fragmentStep(t, () => history.back(), "#stored", {entry: "last", nested: [2]});
+  await fragmentStep(t, () => history.forward(), "#new", null);
+}, "Fragment navigation starts with null state and Back restores the stored clone");
+
+promise_test(async t => {
+  await ready(t);
+  history.pushState("anchor", "", "#anchor");
+  await fragmentStep(t, () => { location.hash = "middle"; }, "#middle", null);
+  await fragmentStep(t, () => { location.hash = "last"; }, "#last", null);
+  history.replaceState({entry: "discarded"}, "", "#last");
+  await fragmentStep(t, () => history.back(), "#middle", null);
+  const length = history.length;
+  history.replaceState({entry: "replacement"}, "", "#replacement");
+  assert_equals(history.length, length, "replacement retains forward entries");
+
+  await fragmentStep(t, () => history.back(), "#anchor", "anchor");
+  await fragmentStep(t, () => history.forward(), "#replacement", {entry: "replacement"});
+  await fragmentStep(t, () => history.forward(), "#last", {entry: "discarded"});
+  await fragmentStep(t, () => history.back(), "#replacement", {entry: "replacement"});
+  await fragmentStep(t, () => { location.hash = "branch"; }, "#branch", null);
+  assert_equals(history.length, length, "new branch replaces the one pruned forward entry");
+  await fragmentStep(t, () => history.back(), "#replacement", {entry: "replacement"});
+  await fragmentStep(t, () => history.forward(), "#branch", null);
+}, "A replacement fragment state survives traversal while a new branch prunes the forward state");
+
+promise_test(async t => {
+  await ready(t);
+  history.pushState("anchor", "", "#replace-anchor");
+  await fragmentStep(t, () => { location.hash = "current"; }, "#current", null);
+  history.replaceState({entry: "replacement"}, "", "#replacement");
+  await fragmentStep(t, () => { location.hash = "branch"; }, "#branch", null);
+  await fragmentStep(t, () => history.back(), "#replacement", {entry: "replacement"});
+  const length = history.length;
+  await fragmentStep(t, () => location.replace("#cleared"), "#cleared", null);
+  assert_equals(history.length, length, "fragment replacement retains forward entries");
+  await fragmentStep(t, () => history.forward(), "#branch", null);
+  await fragmentStep(t, () => history.back(), "#cleared", null);
+  await fragmentStep(t, () => history.back(), "#replace-anchor", "anchor");
+  await fragmentStep(t, () => history.forward(), "#cleared", null);
+}, "A replacement navigation starts with null state and leaves neighboring entries intact");
+</script>
