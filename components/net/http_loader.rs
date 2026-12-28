@@ -50,12 +50,14 @@ use net_traits::request::{
     is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
     is_cors_safelisted_request_header,
 };
-use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
+use net_traits::response::{
+    CacheState, CompletedBodySizes, RedirectTaint, Response, ResponseBody, ResponseType,
+};
 use net_traits::{
     CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, NextHopProtocol,
     RedirectEndValue, RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
-    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
-    ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
+    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ResponseBodySizes,
+    ServoCipherSuite, ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -2385,6 +2387,9 @@ async fn http_network_fetch(
     }
 
     let response_body = response.body.clone();
+    let completed_body_sizes = CompletedBodySizes::new(Mutex::new(None));
+    response.completed_body_sizes = Some(completed_body_sizes.clone());
+    let encoded_size = response_stream.body().encoded_size();
 
     // We're about to spawn a future to be waited on here
     let (done_sender, done_receiver) = unbounded_channel();
@@ -2461,6 +2466,10 @@ async fn http_network_fetch(
                     ResponseBody::Receiving(ref mut body) => std::mem::take(body),
                     _ => vec![],
                 };
+                *completed_body_sizes.lock() = Some(ResponseBodySizes {
+                    encoded: encoded_size.load(Ordering::Relaxed),
+                    decoded: completed_body.len() as u64,
+                });
                 // This allocation may be retained by the http-cache.
                 completed_body.shrink_to_fit();
                 // If devtools is disabled avoid cloning, since the result would

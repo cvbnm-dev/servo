@@ -79,6 +79,9 @@ pub enum CacheState {
     Partial,
 }
 
+/// Set only after the underlying HTTP response body completes successfully.
+pub type CompletedBodySizes = Arc<Mutex<Option<crate::ResponseBodySizes>>>;
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ResponseInit {
     pub url: ServoUrl,
@@ -107,6 +110,9 @@ pub struct Response {
     pub headers: HeaderMap,
     #[conditional_malloc_size_of]
     pub body: Arc<Mutex<ResponseBody>>,
+    #[conditional_malloc_size_of]
+    #[serde(skip)]
+    pub completed_body_sizes: Option<CompletedBodySizes>,
     pub cache_state: CacheState,
     pub tls_security_info: Option<TlsSecurityInfo>,
     pub referrer: Option<ServoUrl>,
@@ -146,6 +152,7 @@ impl Response {
             status: HttpStatus::default(),
             headers: HeaderMap::new(),
             body: Arc::new(Mutex::new(ResponseBody::Empty)),
+            completed_body_sizes: None,
             cache_state: CacheState::None,
             tls_security_info: None,
             referrer: None,
@@ -180,6 +187,7 @@ impl Response {
             status: HttpStatus::new_error(),
             headers: HeaderMap::new(),
             body: Arc::new(Mutex::new(ResponseBody::Empty)),
+            completed_body_sizes: None,
             cache_state: CacheState::None,
             tls_security_info: None,
             referrer: None,

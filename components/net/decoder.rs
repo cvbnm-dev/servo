@@ -20,6 +20,8 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
 use bytes::Bytes;
@@ -81,6 +83,7 @@ pub fn map_decode_error(err: io::Error) -> io::Error {
 /// The inner decoder may be constructed asynchronously.
 pub struct Decoder {
     inner: Inner,
+    encoded_size: Arc<AtomicU64>,
 }
 
 #[derive(PartialEq)]
@@ -128,8 +131,10 @@ impl Decoder {
         is_secure_scheme: bool,
         content_length: Option<ContentLength>,
     ) -> Decoder {
+        let body = BodyStream::new(body, is_secure_scheme, content_length);
         Decoder {
-            inner: Inner::PlainText(BodyStream::new(body, is_secure_scheme, content_length)),
+            encoded_size: body.total_read.clone(),
+            inner: Inner::PlainText(body),
         }
     }
 
@@ -143,9 +148,11 @@ impl Decoder {
         is_secure_scheme: bool,
         content_length: Option<ContentLength>,
     ) -> Decoder {
+        let body = BodyStream::new(body, is_secure_scheme, content_length);
         Decoder {
+            encoded_size: body.total_read.clone(),
             inner: Inner::Pending(Pending {
-                body: BodyStream::new(body, is_secure_scheme, content_length).peekable(),
+                body: body.peekable(),
                 type_,
             }),
         }
@@ -154,6 +161,11 @@ impl Decoder {
     /// Returns true if the content is encoded
     pub fn is_encoded(&self) -> bool {
         !matches!(self.inner, Inner::PlainText(_))
+    }
+
+    /// Counts received payload bytes before content decoding.
+    pub fn encoded_size(&self) -> Arc<AtomicU64> {
+        self.encoded_size.clone()
     }
 
     /// Constructs a Decoder from a hyper response.
@@ -290,7 +302,7 @@ struct BodyStream {
     body: BoxedBody,
     is_secure_scheme: bool,
     content_length: Option<ContentLength>,
-    total_read: u64,
+    total_read: Arc<AtomicU64>,
 }
 
 impl BodyStream {
@@ -301,7 +313,7 @@ impl BodyStream {
                 .boxed(),
             is_secure_scheme: false,
             content_length: None,
-            total_read: 0,
+            total_read: Arc::default(),
         }
     }
 
@@ -310,7 +322,7 @@ impl BodyStream {
             body,
             is_secure_scheme,
             content_length,
-            total_read: 0,
+            total_read: Arc::default(),
         }
     }
 }
@@ -324,7 +336,8 @@ impl Stream for BodyStream {
                 let Ok(bytes) = bytes.into_data() else {
                     return Poll::Ready(None);
                 };
-                self.total_read += bytes.len() as u64;
+                self.total_read
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 Poll::Ready(Some(Ok(bytes)))
             },
             Some(Err(err)) => {
@@ -334,7 +347,9 @@ impl Stream for BodyStream {
                 //
                 // The error can be safely ignored if we known that all content was received or is explicitly
                 // set in preferences.
-                let all_content_read = self.content_length.is_some_and(|c| c.0 == self.total_read);
+                let all_content_read = self
+                    .content_length
+                    .is_some_and(|c| c.0 == self.total_read.load(Ordering::Relaxed));
                 if self.is_secure_scheme && all_content_read {
                     let source = err.source();
                     let is_unexpected_eof = source

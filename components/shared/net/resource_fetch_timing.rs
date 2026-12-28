@@ -14,6 +14,8 @@ pub struct ResourceFetchTiming {
     pub timing_check_passed: bool,
     pub timing_type: ResourceTimingType,
     pub next_hop_protocol: Option<NextHopProtocol>,
+    pub body_sizes: ResponseBodySizes,
+    pub transfer_size: u64,
     /// Number of redirects until final resource (currently limited to 20)
     pub redirect_count: u16,
     /// <https://fetch.spec.whatwg.org/#fetch-timing-info-start-time>
@@ -33,6 +35,13 @@ pub struct ResourceFetchTiming {
     /// <https://fetch.spec.whatwg.org/#fetch-timing-info-final-service-worker-start-time>
     pub final_service_worker_start_time: Option<CrossProcessInstant>,
     pub preloaded: bool,
+}
+
+/// Payload lengths before and after applying content codings.
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+pub struct ResponseBodySizes {
+    pub encoded: u64,
+    pub decoded: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -105,6 +114,8 @@ impl ResourceFetchTiming {
             timing_type,
             timing_check_passed: true,
             next_hop_protocol: None,
+            body_sizes: ResponseBodySizes::default(),
+            transfer_size: 0,
             domain_lookup_start: None,
             redirect_count: 0,
             secure_connection_start: None,
@@ -180,6 +191,8 @@ impl ResourceFetchTiming {
     pub fn mark_timing_check_failed(&mut self) {
         self.timing_check_passed = false;
         self.next_hop_protocol = None;
+        self.body_sizes = ResponseBodySizes::default();
+        self.transfer_size = 0;
         self.domain_lookup_start = None;
         self.redirect_count = 0;
         self.request_start = None;

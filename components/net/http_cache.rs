@@ -23,7 +23,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{CacheMode, Request};
-use net_traits::response::{Response, ResponseBody};
+use net_traits::response::{CompletedBodySizes, Response, ResponseBody};
 use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
 use quick_cache::sync::{Cache, PlaceholderGuard};
@@ -136,6 +136,9 @@ pub struct CachedResource {
     request_headers: Serde<HeaderMap>,
     #[conditional_malloc_size_of]
     body: Arc<ParkingLotMutex<ResponseBody>>,
+    #[conditional_malloc_size_of]
+    #[serde(skip)]
+    completed_body_sizes: Option<CompletedBodySizes>,
     #[conditional_malloc_size_of]
     aborted: Arc<AtomicBool>,
     #[conditional_malloc_size_of]
@@ -636,6 +639,7 @@ fn create_cached_response(
     let mut response = Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
     response.headers = cached_headers.clone();
     response.body = cached_resource.body.clone();
+    response.completed_body_sizes = cached_resource.completed_body_sizes.clone();
     if let ResponseBody::Receiving(_) = *cached_resource.body.lock() {
         debug!("existing body is in progress");
         let (done_sender, done_receiver) = unbounded();
@@ -697,6 +701,7 @@ fn create_resource_with_bytes_from_resource(
     CachedResource {
         request_headers: resource.request_headers.clone(),
         body: Arc::new(ParkingLotMutex::new(ResponseBody::Done(bytes.to_owned()))),
+        completed_body_sizes: None,
         aborted: Arc::new(AtomicBool::new(false)),
         awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
         metadata: resource.metadata.clone(),
@@ -972,6 +977,7 @@ pub fn refresh(
             Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
 
         constructed_response.body = cached_resource.body.clone();
+        constructed_response.completed_body_sizes = cached_resource.completed_body_sizes.clone();
 
         constructed_response
             .status
@@ -1221,6 +1227,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
         let entry_resource = CachedResource {
             request_headers: Serde(request.headers.clone()),
             body: response.body.clone(),
+            completed_body_sizes: response.completed_body_sizes.clone(),
             aborted: response.aborted.clone(),
             awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
             metadata: cacheable_metadata,

@@ -121,6 +121,14 @@ impl TokenSink for PrefetchSink {
         };
         match (tag.kind, &tag.name) {
             (TagKind::StartTag, &local_name!("script")) if self.prefetching.get() => {
+                // This scanner discards the response. Deferred scripts can wait
+                // for the main parser, which fetches them with the document's
+                // final policy and can use the response even with no-store.
+                if self.get_attr(tag, local_name!("defer")).is_some() &&
+                    self.get_attr(tag, local_name!("async")).is_none()
+                {
+                    return TokenSinkResult::RawData(RawKind::ScriptData);
+                }
                 if let Some(url) = self.get_url(tag, local_name!("src")) {
                     debug!("Prefetch script {}", url);
                     let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));

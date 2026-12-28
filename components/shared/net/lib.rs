@@ -66,7 +66,7 @@ pub(crate) mod resource_fetch_timing;
 pub mod response;
 pub use resource_fetch_timing::{
     NextHopProtocol, RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
-    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
+    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ResponseBodySizes,
 };
 
 /// <https://fetch.spec.whatwg.org/#document-accept-header-value>
