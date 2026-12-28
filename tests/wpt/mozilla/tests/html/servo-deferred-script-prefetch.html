@@ -36,6 +36,8 @@ promise_test(t => checkRequests(t, "style-document", ["rgb(12, 34, 56)"]),
   "A stylesheet after an inline script applies with a single HTTP request");
 promise_test(t => checkRequests(t, "blocking-style", ["rgb(12, 34, 56)", true]),
   "A stylesheet requested during a held external script applies with a single HTTP request");
+promise_test(t => checkRequests(t, "relation-style", ["rgb(12, 34, 56)", true]),
+  "A stylesheet in a space-separated relationship list starts during a held external script");
 promise_test(t => checkRequests(t, "retry-style", ["rgb(12, 34, 56)", true], 2),
   "The real stylesheet load retries an unsuccessful speculative response");
 promise_test(t => checkRequests(t, "decompress-style", ["rgb(12, 34, 56)", true], 2),
