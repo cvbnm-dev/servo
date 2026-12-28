@@ -14,7 +14,9 @@ use dpi::PhysicalSize;
 use embedder_traits::RefreshDriver;
 use euclid::default::Size2D as UntypedSize2D;
 use image::RgbaImage;
-use servo::{InputEvent, JSValue, MouseMoveEvent, RenderingContext, WebView, WebViewBuilder};
+use servo::{
+    InputEvent, JSValue, MouseMoveEvent, PageVisibility, RenderingContext, WebView, WebViewBuilder,
+};
 use surfman::{Error, Surface, SurfaceTexture};
 use url::Url;
 use webrender_api::units::{DeviceIntRect, DevicePoint};
@@ -175,6 +177,63 @@ impl<'a> AnimatingWebView<'a> {
 
 /// How many paints [`AnimatingWebView::frames_run_over_paints`] does in a row.
 const PAINTS: u32 = 100;
+
+#[test]
+fn test_window_animation_callbacks_at_hidden_and_visible_rendering_updates() {
+    let servo_test = ServoTest::new();
+    for (visibility, expected) in [
+        (Some(PageVisibility::Hidden), "raf-checkpoint:hidden:0:0"),
+        (None, "raf-checkpoint:visible:1:0"),
+    ] {
+        let delegate = Rc::new(WebViewDelegateImpl::default());
+        let builder = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+            .delegate(delegate.clone())
+            .url(Url::parse("data:text/html,<!doctype html><body><div></div>").unwrap());
+        let builder = match visibility {
+            Some(visibility) => builder.initial_page_visibility(visibility),
+            None => builder,
+        };
+        let webview = builder.build();
+
+        evaluate_javascript(
+            &servo_test,
+            webview.clone(),
+            r#"{
+                const box = document.querySelector('div');
+                let called = 0;
+                let canceled = 0;
+                const observer = new ResizeObserver(([entry]) => {
+                    if (entry.contentRect.width !== 137) return;
+                    observer.disconnect();
+                    console.log(`raf-checkpoint:${document.visibilityState}:${called}:${canceled}`);
+                });
+                observer.observe(box);
+                setTimeout(() => {
+                    requestAnimationFrame(() => ++called);
+                    cancelAnimationFrame(requestAnimationFrame(() => ++canceled));
+                    // The observed resize marks a rendering update after the callbacks were queued.
+                    box.style.width = '137px';
+                }, 0);
+            }"#,
+        )
+        .expect("Could not schedule the rendering checkpoint");
+
+        // Resize observers run after the animation frame step in the same rendering update.
+        servo_test
+            .spin(|| delegate.console_messages.borrow().is_empty() && delegate.crashes.get() == 0);
+        assert_eq!(delegate.crashes.get(), 0);
+        let messages = delegate.console_messages.borrow();
+        assert_eq!(
+            messages.len(),
+            1,
+            "Expected the rendering checkpoint: {messages:?}"
+        );
+        assert!(
+            messages[0].1.contains(expected),
+            "Expected {expected}, got {messages:?}"
+        );
+    }
+}
 
 #[test]
 fn test_paints_between_frames_do_not_advance_animations() {

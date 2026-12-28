@@ -3506,6 +3506,7 @@ where
             webview_id,
             viewport_details,
             user_content_manager_id,
+            initial_page_visibility,
         }: NewWebViewDetails,
     ) {
         let pipeline_id = PipelineId::new();
@@ -3521,6 +3522,7 @@ where
             Rc::new(RefCell::new(BrowsingContextGroup::default())),
             browsing_context_id,
             user_content_manager_id,
+            initial_page_visibility,
         );
         new_webview.add_pending_change(SessionHistoryChange {
             webview_id,
@@ -3882,6 +3884,7 @@ where
             webview_id: new_webview_id,
             viewport_details,
             user_content_manager_id,
+            initial_page_visibility,
         } = match webview_id_receiver.recv() {
             Ok(Some(new_webview_details)) => new_webview_details,
             Ok(None) | Err(_) => {
@@ -3933,6 +3936,7 @@ where
             new_webview_id,
             new_pipeline_id,
             user_content_manager_id,
+            initial_page_visibility,
         }));
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
@@ -3943,6 +3947,7 @@ where
             browsing_context_group,
             new_browsing_context_id,
             user_content_manager_id,
+            initial_page_visibility,
         );
 
         // Inherit the opener's theme, which is also what script does. This

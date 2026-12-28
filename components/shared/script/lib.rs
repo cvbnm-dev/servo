@@ -20,7 +20,7 @@ use devtools_traits::ScriptToDevtoolsControlMsg;
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
-    JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
+    JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PageVisibility, PaintHitTestResult,
     ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
 };
 use euclid::{Scale, Size2D};
@@ -75,6 +75,8 @@ pub struct WebViewState {
     /// Whether or not the `WebView` has system focus. More than one `WebView` may have
     /// system focus at one time.
     pub has_system_focus: Cell<bool>,
+    /// The fixed presentation visibility for documents created by this WebView.
+    pub initial_page_visibility: PageVisibility,
 }
 
 /// The initial data required to create a new `Pipeline` attached to an existing `ScriptThread`.

@@ -1211,6 +1211,16 @@ impl ScriptToEmbedderChan {
     }
 }
 
+/// Presentation visibility supplied by the embedder for a WebView.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum PageVisibility {
+    /// The WebView is presented to the viewer.
+    #[default]
+    Visible,
+    /// The WebView is offscreen or otherwise never presented to the viewer.
+    Hidden,
+}
+
 /// Used for communicating the details of a new `WebView` created by the embedder
 /// back to the constellation.
 #[derive(Deserialize, Serialize)]
@@ -1218,6 +1228,7 @@ pub struct NewWebViewDetails {
     pub webview_id: WebViewId,
     pub viewport_details: ViewportDetails,
     pub user_content_manager_id: Option<UserContentManagerId>,
+    pub initial_page_visibility: PageVisibility,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

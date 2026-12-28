@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
-use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
+use embedder_traits::{InputEvent, MouseLeftViewportEvent, PageVisibility, Theme, ViewportDetails};
 use euclid::Size2D;
 use log::{debug, warn};
 use paint_api::{PaintMessage, PaintProxy};
@@ -91,6 +91,9 @@ pub(crate) struct ConstellationWebView {
     /// tracks the frame with focus regardless of system focus state.
     has_system_focus: bool,
 
+    /// The fixed presentation visibility supplied when the WebView was created.
+    initial_page_visibility: PageVisibility,
+
     /// Whether accessibility is active for this webview.
     ///
     /// Set by [`crate::Constellation::set_accessibility_active()`], and forwarded to the
@@ -111,6 +114,7 @@ impl ConstellationWebView {
         browsing_context_group: Rc<RefCell<BrowsingContextGroup>>,
         focused_browsing_context_id: BrowsingContextId,
         user_content_manager_id: Option<UserContentManagerId>,
+        initial_page_visibility: PageVisibility,
     ) -> Self {
         Self {
             webview_id,
@@ -128,6 +132,7 @@ impl ConstellationWebView {
             theme: Theme::Light,
             hidden: false,
             has_system_focus: true,
+            initial_page_visibility,
             accessibility_active: false,
             screenshot_readiness_requests: Default::default(),
         }
@@ -160,6 +165,7 @@ impl ConstellationWebView {
             id: self.webview_id,
             theme: Cell::new(self.theme),
             has_system_focus: Cell::new(self.has_system_focus),
+            initial_page_visibility: self.initial_page_visibility,
         }
     }
 
