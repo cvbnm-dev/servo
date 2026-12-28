@@ -1256,6 +1256,7 @@ mod test {
         let web_resource_request = || WebResourceRequest {
             policy: Default::default(),
             credentials_mode: Default::default(),
+            cache_only: false,
             observed_cross_origin_image_csp: false,
             internal_data_image: false,
             method: Method::GET,

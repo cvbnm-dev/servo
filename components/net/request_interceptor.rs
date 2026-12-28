@@ -8,7 +8,7 @@ use embedder_traits::{
 };
 use log::error;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CredentialsMode, Request};
+use net_traits::request::{CacheMode, CredentialsMode, Request};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
 
@@ -41,6 +41,7 @@ impl RequestInterceptor {
                 CredentialsMode::CredentialsSameOrigin => ResourceCredentialsMode::SameOrigin,
                 CredentialsMode::Include => ResourceCredentialsMode::Include,
             },
+            cache_only: request.cache_mode == CacheMode::OnlyIfCached,
             observed_cross_origin_image_csp,
             internal_data_image: request.is_internal_request == net_traits::request::InternalRequest::Yes &&
                 request.destination == Destination::Image && request.url().scheme() == "data",

@@ -728,6 +728,8 @@ pub struct WebResourceRequest {
     pub policy: PolicyDecision,
     #[serde(default)]
     pub credentials_mode: ResourceCredentialsMode,
+    /// The request may use a cached response but must not reach the network.
+    pub cache_only: bool,
     /// The combined CSP pre-request check allowed this initial cross-origin
     /// HTTPS image and the container had an enforcing `img-src` directive.
     /// This does not establish the policy's provenance, a response decision,
