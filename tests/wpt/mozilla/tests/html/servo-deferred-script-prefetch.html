@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Servo fetches a deferred script once after an inline script</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/utils.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const key = token();
+  const url = new URL("resources/servo-deferred-script.py", location.href);
+  url.searchParams.set("key", key);
+  const frame = document.createElement("iframe");
+  frame.src = url.href;
+  t.add_cleanup(() => frame.remove());
+  const result = new Promise(resolve => {
+    const receive = t.step_func(event => {
+      if (event.source === frame.contentWindow && event.origin === location.origin) {
+        resolve(event.data);
+      }
+    });
+    window.addEventListener("message", receive);
+    t.add_cleanup(() => window.removeEventListener("message", receive));
+  });
+  document.body.append(frame);
+  assert_array_equals(await result, ["inline", "deferred", "DOMContentLoaded", "load"]);
+  url.searchParams.set("part", "count");
+  const count = await fetch(url, {cache: "no-store", credentials: "omit"});
+  assert_equals(await count.text(), "1", "HTTP requests for the deferred script");
+}, "A deferred script retains parser order with a single HTTP request");
+</script>
