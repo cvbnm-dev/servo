@@ -1426,6 +1426,8 @@ pub mod navigation_observation {
         Observe, MutationQueued, ObserverCall,
         Timeout, Interval, Rearm, Clear, TimeoutFire, IntervalFire,
         Returned, Failed, Truncated,
+        MicrotaskScheduled, RafScheduled, RafDispatched, RafCanceled,
+        PostMessageRequested, PostMessageDelivered, PostMessageError,
     }
 
     type Entry = (u8, bool, Work);
@@ -1441,13 +1443,24 @@ pub mod navigation_observation {
         if let Some(visit) = VISIT.get() {
             let top = top();
             let mut visit = visit.lock().unwrap();
+            let second = visit.started.elapsed().as_secs().min(20) as u8;
+            visit.record_followup(second, top, kind);
             let kind = match visit.activity.len() {
                 0..128 => kind,
                 128 => Work::Truncated,
                 _ => return,
             };
-            let second = visit.started.elapsed().as_secs().min(20) as u8;
             visit.activity.push((second, top, kind));
+        }
+    }
+
+    // These hooks are specific to the follow-up trace.
+    pub fn followup_work(top: impl FnOnce() -> bool, kind: Work) {
+        if let Some(visit) = VISIT.get() {
+            let top = top();
+            let mut visit = visit.lock().unwrap();
+            let second = visit.started.elapsed().as_secs().min(20) as u8;
+            visit.record_followup(second, top, kind);
         }
     }
 
@@ -1552,7 +1565,34 @@ pub mod navigation_observation {
         timers: [u16; 4],
         started: std::time::Instant,
         activity: Vec<Entry>,
+        followup: Vec<Entry>,
         calls: Vec<Option<Call>>,
+    }
+
+    impl Visit {
+        fn record_followup(&mut self, second: u8, top: bool, kind: Work) {
+            if self.followup.is_empty() && !matches!(kind, Work::ScriptReturn) {
+                return;
+            }
+            if !matches!(
+                kind,
+                Work::ScriptReturn |
+                    Work::Timeout | Work::Interval | Work::Rearm | Work::Clear |
+                    Work::TimeoutFire | Work::IntervalFire | Work::Returned | Work::Failed |
+                    Work::MicrotaskScheduled | Work::Microtask | Work::JsJob |
+                    Work::RafScheduled | Work::RafDispatched | Work::RafCanceled |
+                    Work::PostMessageRequested | Work::PostMessageDelivered | Work::PostMessageError |
+                    Work::MutationQueued | Work::ObserverCall
+            ) {
+                return;
+            }
+            // Startup or a full activity trace cannot hide the first return.
+            match self.followup.len() {
+                0..128 => self.followup.push((second, top, kind)),
+                128 => self.followup.push((second, top, Work::Truncated)),
+                _ => {},
+            }
+        }
     }
 
     static VISIT: OnceLock<Mutex<Visit>> = OnceLock::new();
@@ -1563,6 +1603,7 @@ pub mod navigation_observation {
             steps: Vec::new(),
             timers: [0; 4],
             activity: Vec::new(),
+            followup: Vec::new(),
             calls: Vec::new(),
         }));
     }
@@ -1592,6 +1633,10 @@ pub mod navigation_observation {
     pub fn snapshot() -> (Vec<Step>, [u16; 4], Vec<Entry>, Vec<Option<Call>>) {
         let visit = VISIT.get().unwrap().lock().unwrap();
         (visit.steps.clone(), visit.timers, visit.activity.clone(), visit.calls.clone())
+    }
+
+    pub fn followup_snapshot() -> Vec<Entry> {
+        VISIT.get().unwrap().lock().unwrap().followup.clone()
     }
 }
 
