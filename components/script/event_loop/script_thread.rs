@@ -3907,6 +3907,31 @@ impl ScriptThread {
             }
         }
 
+        // The old document's classic state belongs to its current entry and origin.
+        // Check the actual response before consulting its state storage, and restore
+        // before the parser can run author scripts. This is not a history traversal.
+        if let Some(reload) = &incomplete.load_data.reload_history_state &&
+            metadata.headers.is_some() &&
+            !metadata.redirected &&
+            metadata.final_url.as_url()[..Position::AfterQuery] ==
+                incomplete.load_data.url.as_url()[..Position::AfterQuery] &&
+            document.origin().immutable() == &reload.origin &&
+            let Some((response, confirmed)) = generic_channel::channel() &&
+            script_to_constellation_chan
+                .send(ScriptToConstellationMessage::ConfirmReloadHistoryState(
+                    reload.source,
+                    reload.id,
+                    response,
+                ))
+                .is_ok() &&
+            confirmed.recv().is_ok_and(|current| current) &&
+            document.history(cx).restore_reload_state(cx, reload.id)
+        {
+            let _ = script_to_constellation_chan.send(
+                ScriptToConstellationMessage::ReloadHistoryStateRestored(reload.id),
+            );
+        }
+
         let refresh_header = metadata.headers.as_deref().and_then(|h| h.get(REFRESH));
         // Step 17. If navigationParams's response has a `Refresh` header:
         if let Some(refresh_val) = refresh_header {

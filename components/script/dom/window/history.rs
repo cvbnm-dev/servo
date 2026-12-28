@@ -90,6 +90,55 @@ impl History {
         Ok(())
     }
 
+    pub(crate) fn state_id(&self) -> Option<HistoryStateId> {
+        self.state_id.get()
+    }
+
+    /// Initialize the new document without performing a traversal or dispatching events.
+    pub(crate) fn restore_reload_state(&self, cx: &mut JSContext, id: HistoryStateId) -> bool {
+        if !self.restore_stored_state(cx, Some(id)) {
+            self.state.set(NullValue());
+            return false;
+        }
+        self.state_id.set(Some(id));
+        true
+    }
+
+    fn restore_stored_state(&self, cx: &mut JSContext, state_id: Option<HistoryStateId>) -> bool {
+        let serialized_data = state_id.and_then(|id| {
+            let (tx, rx) =
+                generic_channel::channel(self.global().time_profiler_chan().clone())?;
+            self.window
+                .as_global_scope()
+                .resource_threads()
+                .send(CoreResourceMsg::GetHistoryState(id, tx))
+                .ok()?;
+            rx.recv().ok().flatten()
+        });
+
+        let Some(serialized) = serialized_data else {
+            self.state.set(NullValue());
+            return false;
+        };
+        let data = StructuredSerializedData {
+            serialized,
+            ..Default::default()
+        };
+        rooted!(&in(cx) let mut state = UndefinedValue());
+        let decoded = structuredclone::read(
+            cx,
+            self.window.as_global_scope(),
+            data,
+            state.handle_mut(),
+        )
+        .is_ok();
+        if !decoded {
+            warn!("Error reading structuredclone data");
+        }
+        self.state.set(state.get());
+        decoded
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#history-traversal>
     /// Steps 5-16
     pub(crate) fn activate_state(
@@ -114,43 +163,7 @@ impl History {
         // Step 11
         let state_changed = state_id != self.state_id.get();
         self.state_id.set(state_id);
-        let serialized_data = match state_id {
-            Some(state_id) => {
-                let (tx, rx) =
-                    generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-                let _ = self
-                    .window
-                    .as_global_scope()
-                    .resource_threads()
-                    .send(CoreResourceMsg::GetHistoryState(state_id, tx));
-                rx.recv().unwrap()
-            },
-            None => None,
-        };
-
-        match serialized_data {
-            Some(data) => {
-                let data = StructuredSerializedData {
-                    serialized: data,
-                    ..Default::default()
-                };
-                rooted!(&in(cx) let mut state = UndefinedValue());
-                if structuredclone::read(
-                    cx,
-                    self.window.as_global_scope(),
-                    data,
-                    state.handle_mut(),
-                )
-                .is_err()
-                {
-                    warn!("Error reading structuredclone data");
-                }
-                self.state.set(state.get());
-            },
-            None => {
-                self.state.set(NullValue());
-            },
-        }
+        self.restore_stored_state(cx, state_id);
 
         // TODO: Queue events on DOM Manipulation task source if non-blocking flag is set.
         // Step 16.1
