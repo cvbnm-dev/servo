@@ -26,7 +26,7 @@ use http::header::{
     CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE, HeaderValue, RANGE,
     WWW_AUTHENTICATE,
 };
-use http::{HeaderMap, Method, Request as HyperRequest, StatusCode};
+use http::{HeaderMap, Method, Request as HyperRequest, StatusCode, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::Response as HyperResponse;
@@ -52,8 +52,8 @@ use net_traits::request::{
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
 use net_traits::{
-    CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, RedirectEndValue,
-    RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
+    CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, NextHopProtocol,
+    RedirectEndValue, RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
     ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
 };
@@ -1093,6 +1093,17 @@ pub(crate) async fn http_fetch(
                 .await
             },
         };
+    } else if request.timing_type() == ResourceTimingType::Resource
+        && request.redirect_count == 0
+        && matches!(&request.origin, Origin::Origin(origin) if *origin == request.current_url().origin())
+    {
+        // Only the selected network response has a measured protocol. Cache and synthetic
+        // responses have independent timing, and navigation needs separate owner timing checks.
+        let protocol = response.resource_timing.inner().next_hop_protocol;
+        let mut timing = fetch_params.timing_info.inner();
+        if timing.timing_check_passed {
+            timing.next_hop_protocol = protocol;
+        }
     }
 
     // set back to default
@@ -1676,6 +1687,9 @@ async fn http_network_or_cache_fetch(
                 match &mut response {
                     Some(response) => {
                         response.cache_state = CacheState::Validated;
+                        // Revalidation used the network even though the body comes from cache.
+                        response.resource_timing.inner().next_hop_protocol =
+                            forward_response.resource_timing.inner().next_hop_protocol;
                     },
                     // The validated entry was no longer in the cache when we expected it to be.
                     None => {
@@ -2316,7 +2330,14 @@ async fn http_network_fetch(
         _ => warn!("Failed to receive confirmation request was streamed without error."),
     }
 
-    let timing = fetch_params.timing_info.inner().clone();
+    // Keep the actual HTTP version on this response until HTTP fetch selects its final response.
+    let mut timing = fetch_params.timing_info.inner().clone();
+    timing.next_hop_protocol = match response_stream.version() {
+        Version::HTTP_10 => Some(NextHopProtocol::Http10),
+        Version::HTTP_11 => Some(NextHopProtocol::Http11),
+        Version::HTTP_2 => Some(NextHopProtocol::Http2),
+        _ => None,
+    };
     let mut response = Response::new(url.clone(), timing);
 
     if let Some(handshake_info) = response_stream.extensions().get::<TlsHandshakeInfo>() {

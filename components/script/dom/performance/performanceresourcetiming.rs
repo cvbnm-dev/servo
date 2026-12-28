@@ -61,7 +61,6 @@ pub(crate) struct PerformanceResourceTiming {
     entry: PerformanceEntry,
     initiator_type: InitiatorType,
     timing: TimingSource,
-    next_hop: Option<TracedDOMString>,
     #[no_trace]
     domain_lookup_end: Option<CrossProcessInstant>,
     transfer_size: u64,     // size in octets
@@ -69,7 +68,6 @@ pub(crate) struct PerformanceResourceTiming {
     decoded_body_size: u64, // size in octets
 }
 
-// TODO(#21269): next_hop
 // TODO(#21260): domain_lookup_end
 impl PerformanceResourceTiming {
     pub(super) fn new_inherited(
@@ -100,7 +98,6 @@ impl PerformanceResourceTiming {
                     TimingSource::Document(Dom::from_ref(document))
                 },
             },
-            next_hop: None,
             domain_lookup_end: None,
             transfer_size: 0,
             encoded_body_size: 0,
@@ -170,14 +167,16 @@ impl PerformanceResourceTimingMethods<crate::DomTypeHolder> for PerformanceResou
         }
     }
 
-    // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-nexthopprotocol
-    // returns the ALPN protocol ID of the network protocol used to fetch the resource
-    // when a proxy is configured
+    /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-nexthopprotocol>
     fn NextHopProtocol(&self) -> DOMString {
-        match self.next_hop {
-            Some(ref protocol) => protocol.clone().root(),
-            None => DOMString::new(),
-        }
+        let TimingSource::Snapshot(timing) = &self.timing else {
+            return DOMString::new();
+        };
+        timing
+            .next_hop_protocol
+            .map_or_else(DOMString::new, |protocol| {
+                DOMString::from_static(protocol.as_str())
+            })
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-domainlookupstart>
