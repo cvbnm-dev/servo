@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Body sizes for direct same-origin resources</title>
+<link rel="help" href="https://www.w3.org/TR/resource-timing/#dom-performanceresourcetiming-encodedbodysize">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+async function fetchWithTiming(t, url, options) {
+  const entry = new Promise(resolve => {
+    const observer = new PerformanceObserver(list => {
+      const match = list.getEntriesByName(url.href)[0];
+      if (match) {
+        observer.disconnect();
+        resolve(match);
+      }
+    });
+    observer.observe({type: "resource"});
+    t.add_cleanup(() => observer.disconnect());
+  });
+  const response = await fetch(url, {...options, credentials: "omit"});
+  assert_equals(response.status, 200);
+  return [await response.arrayBuffer(), await entry];
+}
+
+function assertSizes(entry, encoded, decoded, transfer) {
+  assert_equals(entry.encodedBodySize, encoded, "encodedBodySize");
+  assert_equals(entry.decodedBodySize, decoded, "decodedBodySize");
+  assert_equals(entry.transferSize, transfer, "transferSize");
+}
+
+promise_test(async t => {
+  const url = new URL("resources/foo.text.gz", location.href);
+  const [body, entry] = await fetchWithTiming(t, url, {cache: "no-store"});
+  assert_equals(body.byteLength, 10500);
+  assertSizes(entry, 57, 10500, 357);
+}, "A completed gzip response reports the payload length before and after decoding");
+
+promise_test(async t => {
+  const url = new URL("resources/cacheable-and-validated.py", location.href);
+  url.searchParams.set("content", "owned resource");
+  url.searchParams.set("run", Math.random().toString());
+  const [first, cold] = await fetchWithTiming(t, url, {});
+  const [second, warm] = await fetchWithTiming(t, url, {cache: "force-cache"});
+  const [third, validated] = await fetchWithTiming(t, url, {headers: {"Cache-Control": "max-age=0"}});
+  for (const body of [first, second, third]) {
+    assert_equals(new TextDecoder().decode(body), "owned resource");
+  }
+  assertSizes(cold, 14, 14, 314);
+  assertSizes(warm, 14, 14, 0);
+  assertSizes(validated, 14, 14, 300);
+}, "A cache hit and a revalidation preserve the selected body sizes");
+</script>

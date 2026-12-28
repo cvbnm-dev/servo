@@ -63,9 +63,6 @@ pub(crate) struct PerformanceResourceTiming {
     timing: TimingSource,
     #[no_trace]
     domain_lookup_end: Option<CrossProcessInstant>,
-    transfer_size: u64,     // size in octets
-    encoded_body_size: u64, // size in octets
-    decoded_body_size: u64, // size in octets
 }
 
 // TODO(#21260): domain_lookup_end
@@ -99,9 +96,6 @@ impl PerformanceResourceTiming {
                 },
             },
             domain_lookup_end: None,
-            transfer_size: 0,
-            encoded_body_size: 0,
-            decoded_body_size: 0,
         }
     }
 
@@ -198,17 +192,26 @@ impl PerformanceResourceTimingMethods<crate::DomTypeHolder> for PerformanceResou
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-transfersize>
     fn TransferSize(&self) -> u64 {
-        self.transfer_size
+        match &self.timing {
+            TimingSource::Snapshot(timing) => timing.transfer_size,
+            TimingSource::Document(_) => 0,
+        }
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-encodedbodysize>
     fn EncodedBodySize(&self) -> u64 {
-        self.encoded_body_size
+        match &self.timing {
+            TimingSource::Snapshot(timing) => timing.body_sizes.encoded,
+            TimingSource::Document(_) => 0,
+        }
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-decodedbodysize>
     fn DecodedBodySize(&self) -> u64 {
-        self.decoded_body_size
+        match &self.timing {
+            TimingSource::Snapshot(timing) => timing.body_sizes.decoded,
+            TimingSource::Document(_) => 0,
+        }
     }
 
     /// <https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-requeststart>

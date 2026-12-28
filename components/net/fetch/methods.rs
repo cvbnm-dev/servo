@@ -28,11 +28,11 @@ use net_traits::request::{
     Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
     is_cors_safelisted_method, is_cors_safelisted_request_header,
 };
-use net_traits::response::{Response, ResponseBody, ResponseType, TerminationReason};
+use net_traits::response::{CacheState, Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
     FetchTaskTarget, NetworkError, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
-    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, WebSocketDomAction,
-    WebSocketNetworkEvent, set_default_accept_language,
+    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ResponseBodySizes,
+    WebSocketDomAction, WebSocketNetworkEvent, set_default_accept_language,
 };
 use parking_lot::Mutex;
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
@@ -1062,6 +1062,35 @@ async fn wait_for_response(
             },
             ResponseBody::Done(_) | ResponseBody::Empty => {},
             _ => unreachable!(),
+        }
+    }
+
+    // Restrict this projection to direct same-origin subresources. The
+    // transport records sizes for the selected body, including cached bodies.
+    if request.timing_type() == ResourceTimingType::Resource
+        && request.redirect_count == 0
+        && matches!(&request.origin, Origin::Origin(origin) if *origin == request.current_url().origin())
+    {
+        let actual = response.actual_response();
+        let sizes = actual
+            .completed_body_sizes
+            .as_ref()
+            .and_then(|sizes| *sizes.lock());
+        if let Some(mut sizes) = sizes {
+            if is_null_body_status(&actual.status) ||
+                matches!(request.method, Method::HEAD | Method::CONNECT)
+            {
+                sizes = ResponseBodySizes::default();
+            }
+            let mut timing = response.resource_timing.inner();
+            if timing.timing_check_passed {
+                timing.body_sizes = sizes;
+                timing.transfer_size = match actual.cache_state {
+                    CacheState::Local => 0,
+                    CacheState::Validated => 300,
+                    _ => sizes.encoded.saturating_add(300),
+                };
+            }
         }
     }
 }
