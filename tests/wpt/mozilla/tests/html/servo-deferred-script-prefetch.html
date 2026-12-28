@@ -1,15 +1,16 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Servo fetches a deferred script once after an inline script</title>
+<title>Servo fetches a deferred script or stylesheet once after an inline script</title>
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <script src="/common/utils.js"></script>
 <body>
 <script>
-promise_test(async t => {
+async function checkSingleRequest(t, page, expected) {
   const key = token();
   const url = new URL("resources/servo-deferred-script.py", location.href);
   url.searchParams.set("key", key);
+  url.searchParams.set("part", page);
   const frame = document.createElement("iframe");
   frame.src = url.href;
   t.add_cleanup(() => frame.remove());
@@ -23,9 +24,14 @@ promise_test(async t => {
     t.add_cleanup(() => window.removeEventListener("message", receive));
   });
   document.body.append(frame);
-  assert_array_equals(await result, ["inline", "deferred", "DOMContentLoaded", "load"]);
+  assert_array_equals(await result, expected);
   url.searchParams.set("part", "count");
   const count = await fetch(url, {cache: "no-store", credentials: "omit"});
-  assert_equals(await count.text(), "1", "HTTP requests for the deferred script");
-}, "A deferred script retains parser order with a single HTTP request");
+  assert_equals(await count.text(), "1", "HTTP requests for the parser resource");
+}
+
+promise_test(t => checkSingleRequest(t, "document", ["inline", "deferred", "DOMContentLoaded", "load"]),
+  "A deferred script retains parser order with a single HTTP request");
+promise_test(t => checkSingleRequest(t, "style-document", ["rgb(12, 34, 56)"]),
+  "A stylesheet after an inline script applies with a single HTTP request");
 </script>
