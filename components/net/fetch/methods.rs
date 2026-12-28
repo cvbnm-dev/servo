@@ -496,6 +496,7 @@ pub async fn main_fetch(
     use embedder_traits::PolicyDecision;
     let mut policy = PolicyDecision::Unavailable;
     let mut observed_cross_origin_image_csp = false;
+    let mut debug_cross_origin_script = false;
     if let Some(csp_request) = csp_request.as_ref() {
         // Step 7. If should request be blocked due to a bad port, should fetching request be blocked
         // as mixed content, or should request be blocked by Content Security Policy returns blocked,
@@ -521,6 +522,23 @@ pub async fn main_fetch(
 
         if !violations.is_empty() {
             target.process_csp_violations(request, violations);
+        }
+
+        if csp_request.destination == csp::Destination::Script
+            && check_result == csp::CheckResult::Allowed
+            && request.method == Method::GET
+            && request.mode == RequestMode::NoCors
+            && request.integrity_metadata.is_empty()
+            && csp_request.parser_metadata != csp::ParserMetadata::None
+            && csp_request.redirect_count == 0
+            && csp_request.current_url == csp_request.url
+            && csp_request.url.scheme() == "https"
+            && let Origin::Origin(origin) = &request.origin
+        {
+            debug_cross_origin_script = embedder_traits::debug_request_session::script_origins(
+                origin,
+                &request.current_url().origin(),
+            );
         }
 
         // Only scripts need parser provenance for this policy decision.
@@ -640,6 +658,7 @@ pub async fn main_fetch(
         {
             policy = PolicyDecision::Unavailable;
             observed_cross_origin_image_csp = false;
+            debug_cross_origin_script = false;
         }
         context
             .request_interceptor
@@ -650,6 +669,7 @@ pub async fn main_fetch(
                 &mut response,
                 policy,
                 observed_cross_origin_image_csp,
+                debug_cross_origin_script,
                 &fetch_params.timing_info,
             )
             .await;

@@ -416,6 +416,10 @@ impl ExtractedBody {
             BodySource::Object => NetBodySource::Object,
         };
 
+        let mut request_body = RequestBody::new(chunk_request_sender, net_source, total_bytes);
+        if let Some(bytes) = &in_memory {
+            request_body.set_debug_snapshot(bytes);
+        }
         let body = match in_memory {
             Some(data) => SendableBody::InMemory { data, done: false },
             None => {
@@ -444,11 +448,7 @@ impl ExtractedBody {
             }),
         );
 
-        // Return `components::net` view into this request body,
-        // which can be used by `net` to transmit it over the network.
-        let request_body = RequestBody::new(chunk_request_sender, net_source, total_bytes);
-
-        // Also return the stream for this body, which can be used by script to consume it.
+        // Return both the network body and the script consumer's own stream.
         (request_body, stream)
     }
 

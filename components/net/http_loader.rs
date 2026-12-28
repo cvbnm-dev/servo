@@ -2874,7 +2874,7 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
     clippy::collapsible_match,
     reason = "The current way follows the spec more closely"
 )]
-fn append_a_request_origin_header(request: &mut Request) {
+pub(crate) fn append_a_request_origin_header(request: &mut Request) {
     // Step 1. Assert: request’s origin is not "client".
     let Origin::Origin(request_origin) = &request.origin else {
         panic!("origin cannot be \"client\" at this point in time");
