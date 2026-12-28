@@ -25,7 +25,7 @@ use servo_url::ServoUrl;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
-use crate::dom::html::htmlscriptelement::script_fetch_request;
+use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, script_fetch_request};
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::fetch::create_a_potential_cors_request;
 use crate::scripting::fetching_options::ScriptFetchOptions;
@@ -75,6 +75,7 @@ impl Tokenizer {
             // true after the first script tag, since that is what will
             // block the main parser.
             prefetching: Cell::new(false),
+            saw_external_blocking_script: Cell::new(false),
             request_client: global.request_client(None),
         };
         let options = Default::default();
@@ -104,6 +105,7 @@ struct PrefetchSink {
     #[no_trace]
     resource_threads: ResourceThreads,
     prefetching: Cell<bool>,
+    saw_external_blocking_script: Cell<bool>,
     #[no_trace]
     request_client: RequestClient,
 }
@@ -120,16 +122,30 @@ impl TokenSink for PrefetchSink {
             _ => return TokenSinkResult::Continue,
         };
         match (tag.kind, &tag.name) {
-            (TagKind::StartTag, &local_name!("script")) if self.prefetching.get() => {
+            (TagKind::StartTag, &local_name!("script")) => {
+                let src = self.get_url(tag, local_name!("src"));
+                let deferred = self.get_attr(tag, local_name!("defer")).is_some();
+                let asynchronous = self.get_attr(tag, local_name!("async")).is_some();
+                if src.is_some() &&
+                    !deferred &&
+                    !asynchronous &&
+                    self.get_attr(tag, local_name!("type"))
+                        .is_none_or(|attribute| {
+                            attribute.value.is_empty() ||
+                                SCRIPT_JS_MIMES.iter().any(|mime| {
+                                    attribute.value.trim_ascii().eq_ignore_ascii_case(mime)
+                                })
+                        })
+                {
+                    self.saw_external_blocking_script.set(true);
+                }
                 // This scanner discards the response. Deferred scripts can wait
                 // for the main parser, which fetches them with the document's
                 // final policy and can use the response even with no-store.
-                if self.get_attr(tag, local_name!("defer")).is_some() &&
-                    self.get_attr(tag, local_name!("async")).is_none()
-                {
+                if !self.prefetching.get() || (deferred && !asynchronous) {
                     return TokenSinkResult::RawData(RawKind::ScriptData);
                 }
-                if let Some(url) = self.get_url(tag, local_name!("src")) {
+                if let Some(url) = src {
                     debug!("Prefetch script {}", url);
                     let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
                     let integrity_metadata = self
@@ -184,7 +200,12 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::Continue
             },
-            (TagKind::StartTag, &local_name!("link")) if self.prefetching.get() => {
+            (TagKind::StartTag, &local_name!("link"))
+                if self.saw_external_blocking_script.get() =>
+            {
+                // Only speculate when a preceding script may be awaiting a
+                // network response. An inline script does not provide that
+                // overlap, and the main parser fetches the stylesheet itself.
                 if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
                     rel.value.eq_ignore_ascii_case("stylesheet") &&
                     let Some(url) = self.get_url(tag, local_name!("href"))
@@ -217,9 +238,6 @@ impl TokenSink for PrefetchSink {
                         .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
                 }
                 TokenSinkResult::Continue
-            },
-            (TagKind::StartTag, &local_name!("script")) => {
-                TokenSinkResult::RawData(RawKind::ScriptData)
             },
             (TagKind::EndTag, &local_name!("script")) => {
                 // After the first script tag, the main parser is blocked, so it's worth prefetching.

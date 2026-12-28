@@ -4405,6 +4405,9 @@ impl ScriptThread {
                 // submit_timing will only accept timing that is of type ResourceTimingType::Resource
                 let mut resource_timing = timing.clone();
                 resource_timing.timing_type = ResourceTimingType::Resource;
+                // The child's own document timing includes its selected response.
+                // The owner entry has a separate timing-visibility policy.
+                resource_timing.clear_body_sizes();
                 submit_timing(
                     cx,
                     &frame_element.owner_global(),
