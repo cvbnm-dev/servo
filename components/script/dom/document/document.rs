@@ -25,7 +25,7 @@ use data_url::mime::Mime;
 #[cfg(feature = "devtools")]
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
-use embedder_traits::navigation_observation::{Step, record};
+use embedder_traits::navigation_observation::{Step, Work, followup_work, record};
 use embedder_traits::{
     AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
     Theme,
@@ -2070,6 +2070,9 @@ impl Document {
     pub(crate) fn cancel_animation_frame(&self, ident: u32) {
         let mut list = self.animation_frame_list.borrow_mut();
         if let Some(pair) = list.iter_mut().find(|pair| pair.0 == ident) {
+            if matches!(pair.1.as_ref(), Some(AnimationFrameCallback::FrameRequestCallback { .. })) {
+                followup_work(|| self.window().is_top_level(), Work::RafCanceled);
+            }
             pair.1 = None;
         }
     }
@@ -7759,6 +7762,7 @@ impl AnimationFrameCallback {
                 devtools_sender.send(msg).unwrap();
             },
             AnimationFrameCallback::FrameRequestCallback { ref callback } => {
+                followup_work(|| document.window().is_top_level(), Work::RafDispatched);
                 // TODO(jdm): The spec says that any exceptions should be suppressed:
                 // https://github.com/servo/servo/issues/6928
                 let _ = callback.Call__(cx, Finite::wrap(now), ExceptionHandling::Report);

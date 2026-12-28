@@ -24,7 +24,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Sender, unbounded};
 use cssparser::SourceLocation;
 use dom_struct::dom_struct;
-use embedder_traits::navigation_observation::{Step, record};
+use embedder_traits::navigation_observation::{Step, Work, followup_work, record};
 use embedder_traits::user_contents::{UserContentManagerId, UserScript};
 use embedder_traits::{
     AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
@@ -1912,6 +1912,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                 global: Dom::from_ref(&self.globalscope),
             }),
         );
+        followup_work(|| self.is_top_level(), Work::MicrotaskScheduled);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-createimagebitmap>
@@ -2081,11 +2082,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         callback: RootedCallback<FrameRequestCallback>,
     ) -> Fallible<u32> {
         embedder_traits::navigation_observation::Effect::Rendering.record();
-        Ok(self
+        let id = self
             .Document()
             .request_animation_frame(AnimationFrameCallback::FrameRequestCallback {
                 callback: callback.to_traced(),
-            }))
+            });
+        followup_work(|| self.is_top_level(), Work::RafScheduled);
+        Ok(id)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-cancelanimationframe>
@@ -4648,6 +4651,7 @@ impl Window {
             rooted!(&in(cx) let mut message_clone = UndefinedValue());
             if let Ok(ports) = structuredclone::read(cx, this.upcast(), data, message_clone.handle_mut()) {
                 // Step 7.6, 7.7
+                followup_work(|| this.is_top_level(), Work::PostMessageDelivered);
                 MessageEvent::dispatch_jsval(
                     cx,
                     this.upcast(),
@@ -4659,6 +4663,7 @@ impl Window {
                 );
             } else {
                 // Step 4, fire messageerror.
+                followup_work(|| this.is_top_level(), Work::PostMessageError);
                 MessageEvent::dispatch_error(
                     cx,
                     this.upcast(),
@@ -4667,6 +4672,7 @@ impl Window {
             }
         });
         // TODO(#12718): Use the "posted message task source".
+        followup_work(|| self.is_top_level(), Work::PostMessageRequested);
         self.as_global_scope()
             .task_manager()
             .dom_manipulation_task_source()
