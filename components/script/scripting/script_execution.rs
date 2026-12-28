@@ -8,19 +8,20 @@ use std::rc::Rc;
 
 use bitflags::bitflags;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+use embedder_traits::script_observation::{ModuleEvent, modules_enabled, record_module};
 use js::context::JSContext;
 use js::gc::Handle;
 use js::jsapi::{
     ExceptionStackBehavior, HadFrontendErrors, Heap, JSObject, JSScript, ModuleErrorBehaviour,
-    SetScriptPrivate,
+    PromiseState, SetScriptPrivate,
 };
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
 use js::panic::maybe_resume_unwind;
 use js::rust::wrappers2::{
-    Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
-    JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
-    ThrowOnModuleEvaluationFailure,
+    Compile1, ConvertFrontendErrorsToRuntimeErrors, GetPromiseState, InstantiateGlobalStencil,
+    IsPromiseObject, JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
+    ModuleEvaluate, ThrowOnModuleEvaluationFailure,
 };
 use js::rust::{
     CompileOptionsWrapper, HandleValue, MutableHandleValue, transform_str_to_source_text,
@@ -369,6 +370,8 @@ impl GlobalScope {
         // Step 3. Record module script execution start time given script.
         // TODO
 
+        let observe =
+            modules_enabled() && self.downcast::<Window>().is_some_and(Window::is_top_level);
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm.current_realm();
 
@@ -387,12 +390,35 @@ impl GlobalScope {
 
             // Step 7.2. Set evaluationPromise to record.Evaluate().
             rooted!(&in(cx) let mut rval = UndefinedValue());
+            if observe {
+                record_module(ModuleEvent::EvaluationStarted);
+            }
             let ok = unsafe { ModuleEvaluate(cx, record.handle(), rval.handle_mut()) };
+            if observe && !ok {
+                record_module(ModuleEvent::EvaluationOther);
+            }
             assert!(ok, "module evaluation failed");
 
             rooted!(&in(cx) let mut evaluation_promise = std::ptr::null_mut::<JSObject>());
             if rval.is_object() {
                 evaluation_promise.set(rval.to_object());
+            }
+
+            // Read only the immediate state. Adding a reaction would change
+            // the page's job queue and could mark a rejection as handled.
+            if observe {
+                let event = if !evaluation_promise.is_null() &&
+                    unsafe { IsPromiseObject(evaluation_promise.handle()) }
+                {
+                    match unsafe { GetPromiseState(evaluation_promise.handle()) } {
+                        PromiseState::Fulfilled => ModuleEvent::EvaluationFulfilled,
+                        PromiseState::Rejected => ModuleEvent::EvaluationRejected,
+                        PromiseState::Pending => ModuleEvent::EvaluationPendingAtReturn,
+                    }
+                } else {
+                    ModuleEvent::EvaluationOther
+                };
+                record_module(event);
             }
 
             // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise

@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
 
+use embedder_traits::script_observation::{ModuleEvent, modules_enabled, record_module};
 use js::context::{JSContext, RawJSContext};
 use js::error::throw_type_error;
 use js::jsapi::{
@@ -115,7 +116,15 @@ unsafe extern "C" fn on_load_requested_modules_resolved(
     // Step 6. Upon fulfillment of loadingPromise, run the following steps:
 
     // Step 6.1. Perform record.Link().
+    let observe = observe_top_window_module(cx);
     let link = unsafe { ModuleLink(cx, record.handle()) };
+    if observe {
+        record_module(if link {
+            ModuleEvent::Linked
+        } else {
+            ModuleEvent::LinkFailed
+        });
+    }
 
     // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
     if !link {
@@ -150,6 +159,9 @@ unsafe extern "C" fn on_load_requested_modules_rejected(
 
     // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
     // Step 7. Upon rejection of loadingPromise, run the following steps:
+    if observe_top_window_module(cx) {
+        record_module(ModuleEvent::GraphLoadRejected);
+    }
 
     // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to
     // state.[[ErrorToRethrow]] and run onComplete given moduleScript.
@@ -162,6 +174,13 @@ unsafe extern "C" fn on_load_requested_modules_rejected(
     }
 
     true
+}
+
+fn observe_top_window_module(cx: &mut CurrentRealm) -> bool {
+    modules_enabled() &&
+        GlobalScope::from_current_realm(cx)
+            .downcast::<Window>()
+            .is_some_and(Window::is_top_level)
 }
 
 struct ImportRequest {
