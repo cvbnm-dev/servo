@@ -40,7 +40,8 @@ use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::http_status::HttpStatus;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    CredentialsMode, Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
+    CacheMode, CredentialsMode, Destination, RedirectMode, Referrer, Request, RequestBuilder,
+    RequestMode,
 };
 use net_traits::response::{CacheState, Response, ResponseBody, ResponseType};
 use net_traits::{
@@ -1566,6 +1567,54 @@ async fn interception_reports_fetch_credentials_mode() {
         drop(context);
         assert!(response.is_network_error());
         assert_eq!(observer.join().unwrap(), Some(expected), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn interception_reports_cache_only_requests() {
+    use embedder_traits::WebResourceResponseMsg;
+    use net::embedder::NetToEmbedderMsg;
+
+    let url = ServoUrl::parse("data:text/plain,fixture").unwrap();
+    let origin = ServoUrl::parse("https://reader.example.invalid/").unwrap().origin();
+    for (cache_mode, expected) in [
+        (CacheMode::Default, false),
+        (CacheMode::NoStore, false),
+        (CacheMode::Reload, false),
+        (CacheMode::NoCache, false),
+        (CacheMode::ForceCache, false),
+        (CacheMode::OnlyIfCached, true),
+    ] {
+        let (sender, receiver) = create_generic_embedder_proxy_and_receiver();
+        let mut context = new_fetch_context(None, Some(sender));
+        let observer = std::thread::spawn(move || {
+            let Ok(NetToEmbedderMsg::WebResourceRequested(_, request, response, _)) =
+                receiver.recv()
+            else {
+                return None;
+            };
+            response.send(WebResourceResponseMsg::CancelLoad).unwrap();
+            Some(request.cache_only)
+        });
+        let request = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            UrlWithBlobClaim::new(url.clone(), None),
+            Referrer::NoReferrer,
+        )
+        .mode(RequestMode::SameOrigin)
+        .origin(origin.clone())
+        .cache_mode(cache_mode)
+        .policy_container(Default::default())
+        .build();
+        let (sender, response) = tokio::sync::oneshot::channel();
+        let mut target = crate::FetchResponseCollector {
+            sender: Some(sender),
+        };
+        methods::fetch(request, &mut target, &mut context).await;
+        let response = response.await.unwrap();
+        drop(context);
+        assert!(response.is_network_error());
+        assert_eq!(observer.join().unwrap(), Some(expected), "{cache_mode:?}");
     }
 }
 
