@@ -2358,16 +2358,16 @@ async fn http_network_fetch(
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
 
+    let cancellation_listener = context.cancellation_listener.clone();
+    if cancellation_listener.cancelled() {
+        return Response::network_error(NetworkError::LoadCancelled);
+    }
+
     let response_body = response.body.clone();
 
     // We're about to spawn a future to be waited on here
     let (done_sender, done_receiver) = unbounded_channel();
     *done_chan = Some((done_sender.clone(), done_receiver));
-
-    let cancellation_listener = context.cancellation_listener.clone();
-    if cancellation_listener.cancelled() {
-        return Response::network_error(NetworkError::LoadCancelled);
-    }
 
     #[cfg(feature = "devtools")]
     let (devtools_request, status, headers, devtools_chan) = {

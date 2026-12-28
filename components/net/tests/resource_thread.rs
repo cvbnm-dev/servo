@@ -2,16 +2,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::net::IpAddr;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, TcpListener};
+use std::time::Duration;
 
+use crossbeam_channel::bounded;
 use net::connector::CACertificates;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_core_resource_thread;
 use net::test::parse_hostsfile;
-use net_traits::CoreResourceMsg;
+use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::request::{Referrer, RequestBuilder};
+use net_traits::{CoreResourceMsg, FetchChannels, FetchResponseMsg, NetworkError};
 use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan;
-use servo_base::generic_channel;
+use servo_base::generic_channel::{self, GenericCallback};
+use servo_base::id::TEST_PIPELINE_ID;
+use servo_url::ServoUrl;
 
 use crate::create_generic_embedder_proxy;
 
@@ -39,6 +46,86 @@ fn test_exit() {
     // Workaround for https://github.com/servo/servo/issues/32912
     #[cfg(windows)]
     std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+#[test]
+fn test_cancel_before_http_response_headers_reports_eof() {
+    let timeout = Duration::from_secs(10);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = ServoUrl::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (received, request_at_server) = bounded(1);
+    let (release, send_response) = bounded(1);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        for header in BufReader::new(&stream).lines() {
+            if header.unwrap().is_empty() {
+                break;
+            }
+        }
+        received.send(()).unwrap();
+        send_response.recv_timeout(timeout).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+
+    let (profiler, _profiler_rx) = generic_channel::channel().unwrap();
+    let (memory_profiler, _memory_profiler_rx) = generic_channel::channel().unwrap();
+    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
+        None,
+        ProfilerChan(Some(profiler)),
+        MemProfilerChan(memory_profiler),
+        create_generic_embedder_proxy(),
+        None,
+        CACertificates::Default,
+        false, /* ignore_certificate_errors */
+        std::sync::Arc::new(ProtocolRegistry::default()),
+    );
+    let request = RequestBuilder::new(
+        None,
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .origin(url.origin())
+    .policy_container(Default::default())
+    .pipeline_id(Some(TEST_PIPELINE_ID));
+    let request_id = request.id;
+    let (sent_eof, received_eof) = bounded(1);
+    let callback = GenericCallback::new(move |message| {
+        if let Ok(FetchResponseMsg::ProcessResponseEOF(id, result, _)) = message {
+            let _ = sent_eof.send((id, result));
+        }
+    })
+    .unwrap();
+    resource_thread
+        .send(CoreResourceMsg::Fetch(
+            request,
+            FetchChannels::ResponseMsg(callback),
+        ))
+        .unwrap();
+    request_at_server.recv_timeout(timeout).unwrap();
+    resource_thread
+        .send(CoreResourceMsg::Cancel(vec![request_id]))
+        .unwrap();
+
+    // Wait until the resource thread has handled the cancel before sending response headers.
+    let (barrier, processed) = generic_channel::channel().unwrap();
+    resource_thread
+        .send(CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(
+            TEST_PIPELINE_ID,
+            barrier,
+        ))
+        .unwrap();
+    assert_eq!(processed.try_recv_timeout(timeout).ok(), Some(0));
+    release.send(()).unwrap();
+    let eof = received_eof.recv_timeout(timeout);
+    server.join().unwrap();
+    let (exit, exited) = generic_channel::oneshot().unwrap();
+    resource_thread.send(CoreResourceMsg::Exit(exit)).unwrap();
+    exited.recv().unwrap();
+
+    assert_eq!(eof, Ok((request_id, Err(NetworkError::LoadCancelled))));
 }
 
 #[test]
