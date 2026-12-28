@@ -360,7 +360,7 @@ fn navigate_to_fragment(
     doc.set_url(url.clone());
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
-    doc.update_document_for_history_step_application(&old_url, url);
+    doc.update_document_for_history_step_application(cx, &old_url, url);
     // Step 15. Scroll to the fragment given navigable's active document.
     let Some(fragment) = url.fragment() else {
         unreachable!("Must always have a fragment");

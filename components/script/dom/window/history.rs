@@ -139,6 +139,22 @@ impl History {
         decoded
     }
 
+    /// Each new fragment navigation entry starts with null classic history state.
+    pub(crate) fn activate_fragment_state(&self, cx: &mut JSContext) {
+        self.state_id.set(None);
+        self.state.set(NullValue());
+        self.dispatch_popstate(cx);
+    }
+
+    fn dispatch_popstate(&self, cx: &mut JSContext) {
+        PopStateEvent::dispatch_jsval(
+            cx,
+            self.window.upcast::<EventTarget>(),
+            &self.window,
+            self.state.as_handle_value(),
+        );
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#history-traversal>
     /// Steps 5-16
     pub(crate) fn activate_state(
@@ -167,13 +183,8 @@ impl History {
 
         // TODO: Queue events on DOM Manipulation task source if non-blocking flag is set.
         // Step 16.1
-        if state_changed {
-            PopStateEvent::dispatch_jsval(
-                cx,
-                self.window.upcast::<EventTarget>(),
-                &self.window,
-                self.state.as_handle_value(),
-            );
+        if state_changed || hash_changed {
+            self.dispatch_popstate(cx);
         }
 
         // Step 16.3
