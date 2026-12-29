@@ -265,6 +265,15 @@ impl History {
             None => document.url(),
         };
 
+        // URL and history update steps, step 4. An initial about:blank
+        // document updates its current entry even when the caller pushes state.
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+        let push_or_replace = if document.is_initial_about_blank() {
+            PushOrReplace::Replace
+        } else {
+            push_or_replace
+        };
+
         // Step 8
         let state_id = match push_or_replace {
             PushOrReplace::Push => {

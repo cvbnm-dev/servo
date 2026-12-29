@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>History pushes replace the initial about:blank entry</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  document.body.append(frame);
+
+  const child = frame.contentWindow;
+  const initialDocument = child.document;
+  const initialLength = history.length;
+  assert_equals(child.location.href, "about:blank");
+
+  child.history.pushState(1, "", "about:blank#first");
+  assert_equals(history.length, initialLength, "The first push replaces the initial entry");
+  assert_equals(child.history.state, 1);
+  assert_equals(child.location.href, "about:blank#first");
+
+  child.history.pushState(2, "", "about:blank#second");
+  assert_equals(history.length, initialLength, "The second push also replaces the initial entry");
+  assert_equals(child.history.state, 2);
+  assert_equals(child.location.href, "about:blank#second");
+  assert_equals(child.document, initialDocument);
+}, "Pushes in a blank iframe replace its initial history entry and preserve its document");
+</script>
