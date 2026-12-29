@@ -4,6 +4,8 @@
 <meta name="variant" content="?loaded">
 <meta name="variant" content="?queued">
 <meta name="variant" content="?waiting">
+<meta name="variant" content="?navigated">
+<meta name="variant" content="?adopted">
 <link rel="help" href="https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
@@ -21,7 +23,7 @@ promise_test(async t => {
   const image = frame.contentDocument.createElement("img");
   frame.contentDocument.body.append(image);
   const imageLoaded = new Promise(resolve => image.addEventListener("load", resolve, { once: true }));
-  const held = `resources/image-decode-held.py?key=${token()}`;
+  const held = new URL(`resources/image-decode-held.py?key=${token()}&signal=${token()}`, location.href);
   const release = () => fetch(held + "&release", { credentials: "omit" });
   if (mode === "loaded") {
     image.src = "/images/green.png";
@@ -39,14 +41,36 @@ promise_test(async t => {
   const second = image.decode();
   const firstResult = first.then(() => "resolved", error => error.name);
   const secondResult = second.then(() => "resolved", error => error.name);
-  if (mode === "waiting") {
-    await Promise.resolve();
-    await Promise.resolve();
+  if (["waiting", "navigated", "adopted"].includes(mode)) {
+    assert_equals((await fetch(held + "&started", { credentials: "omit" })).status, 204);
     assert_false(image.complete, "The resource is still held at destruction");
   }
-  if (frame.isConnected) frame.remove();
-  assert_equals(frame.contentWindow, null);
+  if (mode === "navigated") {
+    const previous = frame.contentDocument;
+    const replacement = new Promise(resolve => frame.addEventListener("load", resolve, { once: true }));
+    frame.src = "/common/blank.html?replacement";
+    await replacement;
+    assert_not_equals(frame.contentDocument, previous);
+  } else if (mode === "adopted") {
+    document.adoptNode(image);
+    document.body.append(image);
+    t.add_cleanup(() => image.remove());
+    assert_equals(image.ownerDocument, document);
+  } else {
+    if (frame.isConnected) frame.remove();
+    assert_equals(frame.contentWindow, null);
+  }
   assert_equals(await firstResult, "EncodingError");
   assert_equals(await secondResult, "EncodingError");
-}, "Decode rejects after image document removal");
+  if (mode === "adopted") {
+    const next = new URL(`resources/image-decode-held.py?key=${token()}&signal=${token()}`, location.href);
+    image.src = next;
+    const replacement = image.decode();
+    const result = replacement.then(() => "decoded", error => error.name);
+    assert_equals((await fetch(next + "&started", { credentials: "omit" })).status, 204);
+    frame.remove();
+    assert_equals((await fetch(next + "&release", { credentials: "omit" })).status, 204);
+    assert_equals(await result, "decoded", "Destroying the original document leaves the new request intact");
+  }
+}, "Decode rejects after its original request or active document is lost");
 </script>
