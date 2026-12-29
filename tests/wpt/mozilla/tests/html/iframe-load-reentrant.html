@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Navigation in an iframe load handler delays the parent load</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event">
+<meta name="variant" content="?initial">
+<meta name="variant" content="?network">
+<meta name="variant" content="?reinsert">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/utils.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const mode = location.search.slice(1);
+  const key = token();
+  const held = `resources/iframe-load-reentrant.py?key=${key}`;
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  const events = [];
+  const ready = new Promise(resolve => addEventListener("DOMContentLoaded", resolve, {once: true}));
+  const parentLoaded = new Promise(resolve => addEventListener("load", () => {
+    events.push("parent load");
+    resolve();
+  }, {once: true}));
+  const firstLoaded = new Promise(resolve => frame.addEventListener("load", () => {
+    events.push("first frame load");
+    if (mode === "reinsert") frame.remove();
+    frame.src = held;
+    if (mode === "reinsert") document.body.append(frame);
+    resolve();
+  }, {once: true}));
+  const replacementLoaded = new Promise(resolve => frame.addEventListener("load", () => {
+    if (frame.contentWindow.location.href !== new URL(held, location.href).href) return;
+    events.push("replacement frame load");
+    resolve(frame.contentDocument.body.textContent);
+  }));
+
+  if (mode === "network") frame.src = "/common/blank.html";
+  document.body.append(frame);
+  await Promise.all([ready, firstLoaded]);
+  // Let queued load tasks run before releasing the response from a separate task.
+  await new Promise(resolve => {
+    const {port1, port2} = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+  const release = await fetch(`${held}&release`, {credentials: "omit"});
+  assert_true(release.ok, "the test released the replacement response");
+  assert_equals(await replacementLoaded, "released", "the held document loaded successfully");
+  await parentLoaded;
+  assert_array_equals(events, ["first frame load", "replacement frame load", "parent load"]);
+}, "The parent load waits for navigation from the iframe load handler");
+</script>

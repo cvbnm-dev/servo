@@ -883,12 +883,14 @@ impl HTMLIFrameElement {
         // Step 2. Let childDocument be element's content navigable's active document.
         let child_document = self.GetContentDocument();
 
+        // Release the completed navigation's blocker before dispatch. A load
+        // listener can install a new blocker by navigating or reinserting the iframe.
+        LoadBlocker::terminate(cx, &self.load_blocker);
+
         // Step 3. If childDocument has its mute iframe load flag set, then return.
         // Step 5. Set childDocument's iframe load in progress flag.
-        if let Some(document) = child_document {
+        if let Some(document) = &child_document {
             if document.mute_iframe_load_flag() {
-                let blocker = &self.load_blocker;
-                LoadBlocker::terminate(cx, blocker);
                 return;
             }
             document.set_iframe_load_in_progress(true);
@@ -911,11 +913,8 @@ impl HTMLIFrameElement {
             self.blank_dispatch.set(Some(false));
         }
 
-        let blocker = &self.load_blocker;
-        LoadBlocker::terminate(cx, blocker);
-
         // Step 7. Unset childDocument's iframe load in progress flag
-        if let Some(child_document) = self.GetContentDocument() {
+        if let Some(child_document) = child_document {
             child_document.set_iframe_load_in_progress(false);
         }
     }
