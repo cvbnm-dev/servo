@@ -104,20 +104,22 @@ impl JointSessionHistory {
 
     pub fn remove_entries_for_browsing_context(&mut self, context_id: BrowsingContextId) {
         debug!("{}: Removing entries for browsing context", context_id);
-        self.past.retain(|diff| match diff {
+        let survives = |diff: &SessionHistoryDiff| match diff {
             SessionHistoryDiff::BrowsingContext {
                 browsing_context_id,
                 ..
-            } => *browsing_context_id != context_id,
-            _ => true,
-        });
-        self.future.retain(|diff| match diff {
-            SessionHistoryDiff::BrowsingContext {
+            }
+            | SessionHistoryDiff::Pipeline {
+                browsing_context_id,
+                ..
+            }
+            | SessionHistoryDiff::Hash {
                 browsing_context_id,
                 ..
             } => *browsing_context_id != context_id,
-            _ => true,
-        });
+        };
+        self.past.retain(survives);
+        self.future.retain(survives);
     }
 }
 
@@ -207,6 +209,8 @@ pub enum SessionHistoryDiff {
     },
     /// Represents a diff where the active state of a pipeline changed.
     Pipeline {
+        /// The browsing context that owns the history state, even after its pipeline is evicted.
+        browsing_context_id: BrowsingContextId,
         /// The pipeline whose history state changed.
         pipeline_reloader: NeedsToReload,
         /// The old history state id.
@@ -219,6 +223,8 @@ pub enum SessionHistoryDiff {
         new_url: ServoUrl,
     },
     Hash {
+        /// The browsing context that owns this fragment navigation.
+        browsing_context_id: BrowsingContextId,
         pipeline_reloader: NeedsToReload,
         old_history_state_id: Option<HistoryStateId>,
         old_url: ServoUrl,

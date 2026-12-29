@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Superseded iframe JavaScript URL navigation does not run</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const reinsert of [false, true]) {
+  promise_test(async t => {
+    const frame = document.createElement("iframe");
+    t.add_cleanup(() => frame.remove());
+    const replacement = new URL("/common/blank.html?replacement", location.href).href;
+    frame.src = "javascript:void(frameElement.dataset.stale = 'ran')";
+    document.body.append(frame);
+
+    const loaded = new Promise(resolve => frame.addEventListener("load", () => {
+      if (frame.contentWindow.location.href === replacement) resolve();
+    }));
+    if (reinsert) frame.remove();
+    frame.src = replacement;
+    if (reinsert) document.body.append(frame);
+
+    await loaded;
+    assert_false(frame.hasAttribute("data-stale"), "the superseded script did not execute");
+  }, reinsert ? "An old JavaScript URL cannot run in a reinserted frame"
+              : "A superseded JavaScript URL cannot run in its frame");
+}
+
+promise_test(async t => {
+  const frame = document.createElement("iframe");
+  frame.src = "javascript:void(parent.document.body.dataset.removedFrameRan = 'yes')";
+  document.body.append(frame);
+  frame.remove();
+
+  const sentinel = document.createElement("iframe");
+  t.add_cleanup(() => sentinel.remove());
+  const loaded = new Promise(resolve => sentinel.addEventListener("load", resolve, {once: true}));
+  sentinel.src = "/common/blank.html?sentinel";
+  document.body.append(sentinel);
+  await loaded;
+
+  assert_equals(frame.contentWindow, null, "the removed frame has no child navigable");
+  assert_false(document.body.hasAttribute("data-removed-frame-ran"), "the cancelled script did not execute");
+}, "Removing a frame cancels a queued JavaScript URL");
+</script>

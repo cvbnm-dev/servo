@@ -11,7 +11,7 @@ use content_security_policy::sandboxing_directive::{
 use dom_struct::dom_struct;
 use embedder_traits::ViewportDetails;
 use html5ever::{LocalName, Prefix, local_name, ns};
-use js::context::{JSContext, NoGC};
+use js::context::JSContext;
 use js::rust::HandleObject;
 use net_traits::ReferrerPolicy;
 use net_traits::request::Destination;
@@ -32,7 +32,6 @@ use crate::browsing_context::{
     InitialBrowsingContextDetails, create_a_new_browsing_context_and_document,
 };
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
@@ -105,6 +104,12 @@ pub(crate) struct HTMLIFrameElement {
     #[no_trace]
     sandboxing_flag_set: Cell<Option<SandboxingFlagSet>>,
     load_blocker: DomRefCell<Option<LoadBlocker>>,
+    /// Owns the delay until this attempt finishes or is superseded.
+    #[no_trace]
+    load_blocker_pipeline_id: Cell<Option<PipelineId>>,
+    /// Cleared before a queued JavaScript URL runs. Its load delay can outlive it.
+    #[no_trace]
+    queued_javascript_navigation: Cell<Option<PipelineId>>,
     #[conditional_malloc_size_of]
     script_window_proxies: Rc<ScriptWindowProxies>,
     /// <https://html.spec.whatwg.org/multipage/#current-navigation-was-lazy-loaded>
@@ -187,9 +192,25 @@ impl HTMLIFrameElement {
             })
             // Step 1. Let url be the URL record about:blank.
             .unwrap_or_else(|| ServoUrl::parse("about:blank").unwrap());
-        // Step 3. If the inclusive ancestor navigables of element's node navigable contains
-        // a navigable whose active document's URL equals url with exclude fragments set to true, then return null.
-        // TODO
+        // Step 3. Check the owner document before processing the initial blank URL.
+        let owner = self.owner_document();
+        if owner.url().is_equal_excluding_fragments(&url) {
+            return None;
+        }
+        let window = owner.window();
+        if window.window_proxy().parent().is_some() {
+            // The constellation can see ancestors whose documents are on another script thread.
+            // Only the match is returned to the renderer.
+            let (sender, receiver) =
+                channel(window.as_global_scope().time_profiler_chan().clone()).unwrap();
+            window.send_to_constellation(ScriptToConstellationMessage::AncestorHasDocumentUrl(
+                url.clone(),
+                sender,
+            ));
+            if receiver.recv().unwrap_or(false) {
+                return None;
+            }
+        }
 
         // Step 4. If url matches about:blank and initialInsertion is true, then perform the URL and history update steps
         // given element's content navigable's active document and url.
@@ -273,53 +294,100 @@ impl HTMLIFrameElement {
             });
         }
 
-        {
-            let load_blocker = &self.load_blocker;
-            // Any oustanding load is finished from the point of view of the blocked
-            // document; the new navigation will continue blocking it.
-            LoadBlocker::terminate(cx, load_blocker);
-
-            *load_blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
-                &document,
-                LoadType::Subframe(load_data.url.clone()),
-            ));
-        }
+        self.cancel_load_delay(cx);
+        // Reserve the pipeline identity before queueing any work. A JavaScript
+        // URL which produces no document will never use the reserved pipeline.
+        let new_pipeline_id = PipelineId::new();
+        *self.load_blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
+            &document,
+            LoadType::Subframe(load_data.url.clone()),
+        ));
+        self.load_blocker_pipeline_id.set(Some(new_pipeline_id));
 
         if load_data.url.scheme() != "javascript" {
-            self.continue_navigation(cx, load_data, history_handling, target_snapshot_params);
+            self.continue_navigation(
+                cx,
+                new_pipeline_id,
+                load_data,
+                history_handling,
+                target_snapshot_params,
+            );
             return;
         }
 
-        // TODO(jdm): The spec uses the navigate algorithm here, but
-        //   our iframe navigation is not yet unified enough to follow that.
-        //   Eventually we should remove the task and invoke ScriptThread::navigate instead.
+        let Some(window_proxy) = self.GetContentWindow() else {
+            self.cancel_load_delay(cx);
+            return;
+        };
+        self.queued_javascript_navigation.set(Some(new_pipeline_id));
         let iframe = Trusted::new(self);
         let doc = Trusted::new(&*document);
-        document
+        window_proxy
             .global()
             .task_manager()
-            .networking_task_source()
+            .navigation_and_traversal_task_source()
             .queue(task!(navigate_to_javascript: move |cx| {
                 let this = iframe.root();
-                let window_proxy = this.GetContentWindow();
-                if let Some(window_proxy) = window_proxy {
-                    // If this method returns false we are not creating a new
-                    // document and the frame can be considered loaded.
-                    if !ScriptThread::navigate_to_javascript_url(
-                        cx,
-                        &this.owner_global(),
-                        &window_proxy.global(),
-                        &mut load_data,
-                        Some(this.upcast()),
-                        Some(mode == ProcessingMode::FirstTime),
-                    ) {
-                        LoadBlocker::terminate(cx, &this.load_blocker);
-                        return;
-                    }
-                    load_data.about_base_url = doc.root().about_base_url();
+                if this.queued_javascript_navigation.get() != Some(new_pipeline_id) {
+                    return;
                 }
-                this.continue_navigation(cx, load_data, history_handling, target_snapshot_params);
+                // The ongoing marker is cleared before any author code runs.
+                this.queued_javascript_navigation.set(None);
+                let Some(window_proxy) = this.GetContentWindow() else {
+                    this.cancel_load_delay(cx);
+                    return;
+                };
+                let target_global = window_proxy.global();
+                let allowed = ScriptThread::can_navigate_to_javascript_url(
+                    cx,
+                    &this.owner_global(),
+                    &target_global,
+                    &mut load_data,
+                    Some(this.upcast()),
+                );
+                // Policy checks can invoke a Trusted Types default policy.
+                if this.load_blocker_pipeline_id.get() != Some(new_pipeline_id) {
+                    return;
+                }
+                if !allowed {
+                    this.cancel_load_delay(cx);
+                    return;
+                }
+
+                let creates_document =
+                    ScriptThread::evaluate_a_javascript_url(cx, &target_global, &mut load_data);
+                if this.load_blocker_pipeline_id.get() != Some(new_pipeline_id) {
+                    return;
+                }
+                if !creates_document {
+                    this.cancel_load_delay(cx);
+                    if mode == ProcessingMode::FirstTime &&
+                        this.GetContentDocument().is_some_and(|doc| doc.is_initial_about_blank())
+                    {
+                        this.run_iframe_load_event_steps(cx);
+                    }
+                    return;
+                }
+                load_data.about_base_url = doc.root().about_base_url();
+                this.continue_navigation(
+                    cx,
+                    new_pipeline_id,
+                    load_data,
+                    history_handling,
+                    target_snapshot_params,
+                );
             }));
+    }
+
+    fn cancel_load_delay(&self, cx: &mut JSContext) {
+        self.queued_javascript_navigation.set(None);
+        self.load_blocker_pipeline_id.set(None);
+        LoadBlocker::terminate(cx, &self.load_blocker);
+    }
+
+    fn matches_pending_pipeline(&self, pipeline_id: PipelineId) -> bool {
+        self.pending_pipeline_id.get() == Some(pipeline_id) &&
+            self.load_blocker_pipeline_id.get().is_none_or(|owner| owner == pipeline_id)
     }
 
     fn frame_name(&self) -> Option<String> {
@@ -334,6 +402,7 @@ impl HTMLIFrameElement {
     fn continue_navigation(
         &self,
         cx: &mut JSContext,
+        new_pipeline_id: PipelineId,
         load_data: LoadData,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
@@ -350,7 +419,6 @@ impl HTMLIFrameElement {
 
         let window = self.owner_window();
         let old_pipeline_id = self.pipeline_id();
-        let new_pipeline_id = PipelineId::new();
         self.pending_pipeline_id.set(Some(new_pipeline_id));
 
         let load_info = IFrameLoadInfo {
@@ -479,8 +547,7 @@ impl HTMLIFrameElement {
     fn mark_navigation_as_lazy_loaded(&self, cx: &mut JSContext) {
         // > An iframe element whose current navigation was lazy loaded boolean is false potentially delays the load event.
         self.current_navigation_was_lazy_loaded.set(true);
-        let blocker = &self.load_blocker;
-        LoadBlocker::terminate(cx, blocker);
+        self.cancel_load_delay(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
@@ -517,8 +584,6 @@ impl HTMLIFrameElement {
             return;
         }
 
-        let window = self.owner_window();
-
         // Step 2.1. Let url be the result of running the shared attribute processing steps
         // for iframe and frame elements given element and initialInsertion.
         let Some(url) = self.shared_attribute_processing_steps_for_iframe_and_frame_elements(mode)
@@ -548,30 +613,6 @@ impl HTMLIFrameElement {
             ReferrerPolicy::EmptyString => document.get_referrer_policy(),
             policy => policy,
         };
-
-        // TODO(#25748):
-        // By spec, we return early if there's an ancestor browsing context
-        // "whose active document's url, ignoring fragments, is equal".
-        // However, asking about ancestor browsing contexts is more nuanced than
-        // it sounds and not implemented here.
-        // Within a single origin, we can do it by walking window proxies,
-        // and this check covers only that single-origin case, protecting
-        // against simple typo self-includes but nothing more elaborate.
-        let mut ancestor = window.GetParent();
-        while let Some(a) = ancestor {
-            if let Some(ancestor_url) = a.document().map(|d| d.url()) &&
-                ancestor_url.scheme() == url.scheme() &&
-                ancestor_url.username() == url.username() &&
-                ancestor_url.password() == url.password() &&
-                ancestor_url.host() == url.host() &&
-                ancestor_url.port() == url.port() &&
-                ancestor_url.path() == url.path() &&
-                ancestor_url.query() == url.query()
-            {
-                return;
-            }
-            ancestor = a.parent().map(DomRoot::from_ref);
-        }
 
         // Step 2.5. Set element's current navigation was lazy loaded boolean to false.
         self.current_navigation_was_lazy_loaded.set(false);
@@ -758,14 +799,15 @@ impl HTMLIFrameElement {
         // TODO
     }
 
-    fn destroy_nested_browsing_context(&self, no_gc: &NoGC) {
+    fn destroy_nested_browsing_context(&self, cx: &mut JSContext) {
+        self.cancel_load_delay(cx);
         self.pipeline_id.set(None);
         self.pending_pipeline_id.set(None);
         self.about_blank_pipeline_id.set(None);
         self.webview_id.set(None);
         if let Some(browsing_context_id) = self.browsing_context_id.take() {
             self.script_window_proxies
-                .remove(no_gc, browsing_context_id)
+                .remove(cx.no_gc(), browsing_context_id)
         }
     }
 
@@ -778,6 +820,11 @@ impl HTMLIFrameElement {
         new_pipeline_id: PipelineId,
         reason: UpdatePipelineIdReason,
     ) -> bool {
+        if reason == UpdatePipelineIdReason::Navigation &&
+            !self.matches_pending_pipeline(new_pipeline_id)
+        {
+            return false;
+        }
         // For all updates except the one for the initial blank document,
         // we need to set the flag back to false because the navigation is complete,
         // because the goal is to, when a navigation is pending, to skip the async load
@@ -785,19 +832,12 @@ impl HTMLIFrameElement {
         if !self.is_initial_blank_document() {
             self.pending_navigation.set(false);
         }
-        if self.pending_pipeline_id.get() != Some(new_pipeline_id) &&
-            reason == UpdatePipelineIdReason::Navigation
-        {
-            return false;
-        }
-
         self.pipeline_id.set(Some(new_pipeline_id));
 
         // Only terminate the load blocker if the pipeline id was updated due to a traversal.
-        // The load blocker will be terminated for a navigation in iframe_load_event_steps.
+        // The load blocker for a navigation is terminated in load_finished.
         if reason == UpdatePipelineIdReason::Traversal {
-            let blocker = &self.load_blocker;
-            LoadBlocker::terminate(cx, blocker);
+            self.cancel_load_delay(cx);
         }
 
         self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
@@ -822,6 +862,8 @@ impl HTMLIFrameElement {
             sandbox: Default::default(),
             sandboxing_flag_set: Cell::new(None),
             load_blocker: DomRefCell::new(None),
+            load_blocker_pipeline_id: Cell::new(None),
+            queued_javascript_navigation: Cell::new(None),
             script_window_proxies: ScriptThread::window_proxies(),
             current_navigation_was_lazy_loaded: Default::default(),
             lazy_load_resumption_steps: Default::default(),
@@ -889,15 +931,14 @@ impl HTMLIFrameElement {
     ) {
         // TODO(#9592): assert that the load blocker is present at all times when we
         //              can guarantee that it's created for the case of iframe.reload().
-        if Some(loaded_pipeline) != self.pending_pipeline_id.get() {
+        if !self.matches_pending_pipeline(loaded_pipeline) {
             return;
         }
 
         // We never execute the loading steps when a load is aborted, but we still must
         // stop blocking the load on this `<iframe>`.
         if aborted {
-            let blocker = &self.load_blocker;
-            LoadBlocker::terminate(cx, blocker);
+            self.cancel_load_delay(cx);
             return;
         }
 
@@ -906,6 +947,8 @@ impl HTMLIFrameElement {
         let should_fire_event = !initial_about_blank && !self.pending_navigation.get();
 
         if should_fire_event {
+            // Release this load before a listener can install another delay.
+            self.cancel_load_delay(cx);
             self.run_iframe_load_event_steps(cx);
         } else {
             debug!(
@@ -916,15 +959,11 @@ impl HTMLIFrameElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#iframe-load-event-steps>
-    pub(crate) fn run_iframe_load_event_steps(&self, cx: &mut JSContext) {
+    fn run_iframe_load_event_steps(&self, cx: &mut JSContext) {
         // TODO 1. Assert: element's content navigable is not null.
 
         // Step 2. Let childDocument be element's content navigable's active document.
         let child_document = self.GetContentDocument();
-
-        // Release the completed navigation's blocker before dispatch. A load
-        // listener can install a new blocker by navigating or reinserting the iframe.
-        LoadBlocker::terminate(cx, &self.load_blocker);
 
         // Step 3. If childDocument has its mute iframe load flag set, then return.
         // Step 5. Set childDocument's iframe load in progress flag.
@@ -990,9 +1029,6 @@ impl HTMLIFrameElement {
 
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-child-navigable>
     fn destroy_child_navigable(&self, cx: &mut JSContext) {
-        let blocker = &self.load_blocker;
-        LoadBlocker::terminate(cx, blocker);
-
         // Step 1. Let navigable be container's content navigable.
         let Some(browsing_context_id) = self.browsing_context_id() else {
             // Step 2. If navigable is null, then return.
