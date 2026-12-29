@@ -747,7 +747,7 @@ impl HTMLIFrameElement {
             frame_element: Some(self),
             new_pipeline_id,
             browsing_context_id,
-            user_content_manager_id: None,
+            user_content_manager_id: window.user_content_manager_id(),
             inherited_upgrade_insecure_navigations_set,
             has_trustworthy_ancestor_origin: creator_document
                 .has_trustworthy_ancestor_or_current_origin(),
