@@ -408,8 +408,6 @@ impl FetchResponseListener for ClassicContext {
         // Step 5.5. Let sourceText be the result of decoding bodyBytes to Unicode, using encoding as the fallback encoding.
         let (mut source_text, _, _) = encoding.decode(&self.data);
 
-        let global = elem.global();
-
         if let Some(window) = global.downcast::<Window>() &&
             let Some(script_source) = window.local_script_source()
         {
@@ -544,7 +542,9 @@ fn fetch_a_classic_script(
 ) {
     // Step 1, 2.
     let doc = script.owner_document();
-    let global = script.global();
+    // The document preparing the script supplies the settings object, even
+    // if the element was created in another document.
+    let global = doc.global();
     let referrer = global.get_referrer();
     let request = script_fetch_request(
         doc.webview_id(),
