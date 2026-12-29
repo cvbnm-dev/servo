@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Changing iframe src after load uses automatic history handling</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/iframe-embed-object.html#navigate-an-iframe-or-frame">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  const waitForLoad = () => new Promise(resolve => {
+    frame.addEventListener("load", resolve, { once: true });
+  });
+  const navigate = async src => {
+    const loaded = waitForLoad();
+    frame.src = src;
+    await loaded;
+  };
+
+  const initialLength = history.length;
+  const initialLoad = waitForLoad();
+  frame.src = "/common/blank.html?first";
+  document.body.append(frame);
+  await initialLoad;
+  assert_equals(history.length, initialLength, "The initial blank entry is replaced");
+
+  const firstDocument = frame.contentDocument;
+  await navigate("/common/blank.html?second");
+  assert_not_equals(frame.contentDocument, firstDocument);
+  assert_equals(frame.contentWindow.location.search, "?second");
+  assert_equals(history.length, initialLength + 1, "A different URL pushes after load");
+
+  const secondDocument = frame.contentDocument;
+  await navigate(new URL(frame.src).href);
+  assert_not_equals(frame.contentDocument, secondDocument, "Navigating to the same URL creates a document");
+  assert_equals(history.length, initialLength + 1, "The same URL and origin replace after load");
+}, "History handling for a loaded same-origin iframe");
+</script>
