@@ -5,6 +5,10 @@
 <meta name="variant" content="?initial">
 <meta name="variant" content="?network">
 <meta name="variant" content="?reinsert">
+<meta name="variant" content="?javascript">
+<meta name="variant" content="?javascript-reinsert">
+<meta name="variant" content="?javascript-string">
+<meta name="variant" content="?javascript-sibling">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <script src="/common/utils.js"></script>
@@ -14,6 +18,7 @@ promise_test(async t => {
   const mode = location.search.slice(1);
   const key = token();
   const held = `resources/iframe-load-reentrant.py?key=${key}`;
+  const reinsert = mode === "reinsert" || mode === "javascript-reinsert";
   const frame = document.createElement("iframe");
   t.add_cleanup(() => frame.remove());
   const events = [];
@@ -24,10 +29,11 @@ promise_test(async t => {
   }, {once: true}));
   const firstLoaded = new Promise(resolve => frame.addEventListener("load", () => {
     events.push("first frame load");
-    if (mode === "reinsert") frame.remove();
+    const text = frame.contentDocument.body?.textContent;
+    if (reinsert) frame.remove();
     frame.src = held;
-    if (mode === "reinsert") document.body.append(frame);
-    resolve();
+    if (reinsert) document.body.append(frame);
+    resolve(text);
   }, {once: true}));
   const replacementLoaded = new Promise(resolve => frame.addEventListener("load", () => {
     if (frame.contentWindow.location.href !== new URL(held, location.href).href) return;
@@ -35,9 +41,38 @@ promise_test(async t => {
     resolve(frame.contentDocument.body.textContent);
   }));
 
+  let heldSibling;
+  let siblingLoaded;
+  if (mode === "javascript-sibling") {
+    heldSibling = `resources/iframe-load-reentrant.py?key=${token()}`;
+    const sibling = document.createElement("iframe");
+    t.add_cleanup(() => sibling.remove());
+    sibling.src = heldSibling;
+    siblingLoaded = new Promise(resolve => sibling.addEventListener("load", () => {
+      events.push("sibling frame load");
+      resolve(sibling.contentDocument.body.textContent);
+    }, {once: true}));
+    document.body.append(sibling);
+  }
+
   if (mode === "network") frame.src = "/common/blank.html";
+  if (mode.startsWith("javascript")) {
+    frame.src = mode === "javascript-string"
+      ? `javascript:${encodeURIComponent(JSON.stringify("<!doctype html><body>script result"))}`
+      : "javascript:void(0)";
+  }
   document.body.append(frame);
-  await Promise.all([ready, firstLoaded]);
+  const [firstText] = await Promise.all([firstLoaded, ready]);
+  if (mode === "javascript-string") {
+    assert_equals(firstText, "script result", "the JavaScript URL created a document");
+  }
+  const expected = ["first frame load"];
+  if (heldSibling) {
+    const releaseSibling = await fetch(`${heldSibling}&release`, {credentials: "omit"});
+    assert_true(releaseSibling.ok, "the test released the sibling response");
+    assert_equals(await siblingLoaded, "released", "the sibling loaded successfully");
+    expected.push("sibling frame load");
+  }
   // Let queued load tasks run before releasing the response from a separate task.
   await new Promise(resolve => {
     const {port1, port2} = new MessageChannel();
@@ -52,6 +87,6 @@ promise_test(async t => {
   assert_true(release.ok, "the test released the replacement response");
   assert_equals(await replacementLoaded, "released", "the held document loaded successfully");
   await parentLoaded;
-  assert_array_equals(events, ["first frame load", "replacement frame load", "parent load"]);
+  assert_array_equals(events, [...expected, "replacement frame load", "parent load"]);
 }, "The parent load waits for navigation from the iframe load handler");
 </script>

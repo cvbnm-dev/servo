@@ -694,42 +694,14 @@ impl ScriptThread {
         initiator_global: &GlobalScope,
         target_global: &GlobalScope,
         load_data: &mut LoadData,
-        container: Option<&Element>,
-        initial_insertion: Option<bool>,
     ) -> bool {
-        // Step 6. If the result of should navigation request of type be blocked by Content
-        // Security Policy? given request and cspNavigationType is "Blocked", then return.
-        if !Self::can_navigate_to_javascript_url(
+        Self::can_navigate_to_javascript_url(
             cx,
             initiator_global,
             target_global,
             load_data,
-            container,
-        ) {
-            return false;
-        }
-
-        // Step 7. Let newDocument be the result of evaluating a javascript: URL given targetNavigable,
-        // url, initiatorOrigin, and userInvolvement.
-        if !Self::evaluate_a_javascript_url(cx, target_global, load_data) {
-            // Step 8. If newDocument is null:
-            let window_proxy = target_global.as_window().window_proxy();
-            if let Some(frame_element) = window_proxy
-                .frame_element()
-                .and_then(Castable::downcast::<HTMLIFrameElement>)
-            {
-                // Step 8.1 If initialInsertion is true and targetNavigable's active document's
-                // is initial about:blank is true, then run the iframe load event steps given
-                // targetNavigable's container.
-                if initial_insertion == Some(true) && frame_element.is_initial_blank_document() {
-                    frame_element.run_iframe_load_event_steps(cx);
-                }
-            }
-            // Step 8.2. Return.
-            return false;
-        }
-
-        true
+            None,
+        ) && Self::evaluate_a_javascript_url(cx, target_global, load_data)
     }
 
     pub(crate) fn get_top_level_for_browsing_context(
@@ -4187,7 +4159,7 @@ impl ScriptThread {
     ///
     /// This fills the provided [`LoadData`] with the result of evaluating the given
     /// JavaScript URL. Returns `true` if a result is produced and `false` otherwise.
-    fn evaluate_a_javascript_url(
+    pub(crate) fn evaluate_a_javascript_url(
         cx: &mut JSContext,
         global_scope: &GlobalScope,
         load_data: &mut LoadData,
