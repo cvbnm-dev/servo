@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Removing a child navigable removes its same-document history steps</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function nextEvent(t, target, type) {
+  return new Promise(resolve => target.addEventListener(type, t.step_func(resolve), { once: true }));
+}
+
+promise_test(async t => {
+  function insertFrame(parent, name) {
+    const frame = parent.createElement("iframe");
+    const loaded = nextEvent(t, frame, "load");
+    frame.src = "/common/blank.html?" + name;
+    parent.body.append(frame);
+    t.add_cleanup(() => frame.remove());
+    return loaded.then(() => frame);
+  }
+
+  const siblingFrame = await insertFrame(document, "sibling");
+  const removedFrame = await insertFrame(document, "removed");
+  const nestedFrame = await insertFrame(removedFrame.contentDocument, "nested");
+  const sibling = siblingFrame.contentWindow;
+  const nested = nestedFrame.contentWindow;
+  const initialLength = history.length;
+
+  sibling.history.pushState("sibling", "", "?sibling");
+  nested.history.pushState("nested", "", "?nested");
+  history.pushState("parent", "", "#parent");
+  const fragmentAdded = nextEvent(t, nested, "hashchange");
+  nested.location.hash = "nested";
+  await fragmentAdded;
+  assert_equals(history.length, initialLength + 4);
+
+  const fragmentRemoved = nextEvent(t, nested, "hashchange");
+  history.back();
+  await fragmentRemoved;
+  assert_equals(nested.location.hash, "");
+  assert_equals(nested.history.state, "nested");
+  assert_equals(history.state, "parent");
+
+  removedFrame.remove();
+  assert_equals(removedFrame.contentWindow, null);
+  assert_equals(history.length, initialLength + 2, "Only the parent and sibling steps survive");
+
+  let traversed = nextEvent(t, window, "popstate");
+  history.back();
+  await traversed;
+  assert_equals(history.state, null);
+  assert_equals(sibling.history.state, "sibling");
+
+  traversed = nextEvent(t, sibling, "popstate");
+  history.back();
+  await traversed;
+  assert_equals(sibling.history.state, null);
+
+  traversed = nextEvent(t, sibling, "popstate");
+  history.forward();
+  await traversed;
+  assert_equals(sibling.history.state, "sibling");
+
+  traversed = nextEvent(t, window, "popstate");
+  history.forward();
+  await traversed;
+  assert_equals(history.state, "parent");
+
+  const reinserted = nextEvent(t, removedFrame, "load");
+  document.body.append(removedFrame);
+  await reinserted;
+  assert_equals(removedFrame.contentWindow.length, 0);
+  assert_equals(history.length, initialLength + 2);
+}, "Back and Forward traverse only the parent and surviving sibling after nested removal");
+</script>
