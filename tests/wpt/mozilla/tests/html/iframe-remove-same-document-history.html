@@ -11,18 +11,18 @@ function nextEvent(t, target, type) {
 }
 
 promise_test(async t => {
-  function insertFrame(parent) {
+  function insertFrame(parent, name) {
     const frame = parent.createElement("iframe");
     const loaded = nextEvent(t, frame, "load");
-    frame.src = "/common/blank.html";
+    frame.src = "/common/blank.html?" + name;
     parent.body.append(frame);
     t.add_cleanup(() => frame.remove());
     return loaded.then(() => frame);
   }
 
-  const siblingFrame = await insertFrame(document);
-  const removedFrame = await insertFrame(document);
-  const nestedFrame = await insertFrame(removedFrame.contentDocument);
+  const siblingFrame = await insertFrame(document, "sibling");
+  const removedFrame = await insertFrame(document, "removed");
+  const nestedFrame = await insertFrame(removedFrame.contentDocument, "nested");
   const sibling = siblingFrame.contentWindow;
   const nested = nestedFrame.contentWindow;
   const initialLength = history.length;
