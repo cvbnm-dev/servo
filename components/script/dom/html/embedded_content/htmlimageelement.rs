@@ -76,8 +76,10 @@ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::messaging::CommonScriptMsg;
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
+use crate::tasks::task_source::TaskSourceName;
 
 /// <https://html.spec.whatwg.org/multipage/#img-req-state>
 #[derive(Clone, Copy, Default, JSTraceable, MallocSizeOf)]
@@ -1262,6 +1264,7 @@ impl HTMLImageElement {
                 )),
             );
         } else {
+            self.owner_document().register_waiting_image_decode(self);
             self.image_decode_promises
                 .safe_borrow_mut(cx.no_gc())
                 .push(promise.to_traced());
@@ -1270,28 +1273,17 @@ impl HTMLImageElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn resolve_image_decode_promises(&self, cx: &mut JSContext) {
-        if self.image_decode_promises.borrow().is_empty() {
+        let promises = self.take_image_decode_promises(cx);
+        if promises.is_empty() {
             return;
         }
-
-        // Step 2.3. If the decoding process completes successfully, then queue a global task on the
-        // DOM manipulation task source with global to resolve promise with undefined.
-        let trusted_image_decode_promises: Vec<TrustedPromise> = self
-            .image_decode_promises
-            .borrow()
-            .iter()
-            .map(|promise| TrustedPromise::from(&promise.root(cx)))
-            .collect();
-
-        self.image_decode_promises
-            .safe_borrow_mut(cx.no_gc())
-            .clear();
+        self.owner_document().unregister_waiting_image_decode(self);
 
         self.owner_global()
             .task_manager()
             .dom_manipulation_task_source()
             .queue(task!(fulfill_image_decode_promises: move |cx| {
-                for trusted_promise in trusted_image_decode_promises {
+                for trusted_promise in promises {
                     trusted_promise.root(cx).resolve_native(cx, &());
                 }
             }));
@@ -1299,31 +1291,59 @@ impl HTMLImageElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn reject_image_decode_promises(&self, cx: &mut JSContext) {
-        if self.image_decode_promises.borrow().is_empty() {
+        let promises = self.take_image_decode_promises(cx);
+        if promises.is_empty() {
             return;
         }
-
-        // Step 2.3. Queue a global task on the DOM manipulation task source with global to reject
-        // promise with an "EncodingError" DOMException.
-        let trusted_image_decode_promises: Vec<TrustedPromise> = self
-            .image_decode_promises
-            .borrow()
-            .iter()
-            .map(|promise| TrustedPromise::from(&promise.root(cx)))
-            .collect();
-
-        self.image_decode_promises
-            .safe_borrow_mut(cx.no_gc())
-            .clear();
+        self.owner_document().unregister_waiting_image_decode(self);
 
         self.owner_global()
             .task_manager()
             .dom_manipulation_task_source()
             .queue(task!(reject_image_decode_promises: move |cx| {
-                for trusted_promise in trusted_image_decode_promises {
+                for trusted_promise in promises {
                     trusted_promise.root(cx).reject_error(cx, Error::Encoding(Some("Image could not be decoded".into())));
                 }
             }));
+    }
+
+    fn take_image_decode_promises(&self, cx: &mut JSContext) -> Vec<TrustedPromise> {
+        let promises = self
+            .image_decode_promises
+            .borrow()
+            .iter()
+            .map(|promise| TrustedPromise::from(&promise.root(cx)))
+            .collect();
+        self.image_decode_promises
+            .safe_borrow_mut(cx.no_gc())
+            .clear();
+        promises
+    }
+
+    pub(crate) fn reject_image_decodes_for_document_change(&self, cx: &mut JSContext) {
+        let promises = self.take_image_decode_promises(cx);
+        if promises.is_empty() {
+            return;
+        }
+        // A document-bound task would be deferred for an inactive pipeline or
+        // removed when the document is destroyed. Only settle the outstanding
+        // promises in this task. Their reactions have their own JS realms.
+        let task = task!(reject_image_decodes_for_document_change: move |cx| {
+            for promise in promises {
+                promise.root(cx).reject_error(cx, Error::Encoding(Some(
+                    "Image element's node document changed or became inactive".into(),
+                )));
+            }
+        });
+        let global = self.owner_global();
+        if let Some(sender) = global.task_manager().sender().as_ref() {
+            let _ = sender.send(CommonScriptMsg::Task(
+                TaskSourceName::DOMManipulation.into(),
+                Box::new(task),
+                None,
+                TaskSourceName::DOMManipulation,
+            ));
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#reacting-to-environment-changes>
@@ -2041,6 +2061,10 @@ impl VirtualMethods for HTMLImageElement {
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
         self.super_type().unwrap().adopting_steps(cx, old_doc);
+        if !self.image_decode_promises.borrow().is_empty() {
+            old_doc.unregister_waiting_image_decode(self);
+            self.reject_image_decodes_for_document_change(cx);
+        }
         // Stopping intersection-observing goes through the element's node document, which is now
         // the new document, so the old document's observer would never stop observing the element.
         old_doc.stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), self.upcast());
