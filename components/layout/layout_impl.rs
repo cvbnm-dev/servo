@@ -1936,7 +1936,7 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
             .get_or_init(|| {
                 // FIXME: presentational-hints.css should be at author origin with zero specificity.
                 //        (Does it make a difference?)
-                let user_agent_stylesheets = vec![
+                let mut user_agent_stylesheets = vec![
                     parse_ua_stylesheet(shared_lock, "user-agent.css", USER_AGENT_CSS),
                     parse_ua_stylesheet(shared_lock, "servo.css", SERVO_CSS),
                     parse_ua_stylesheet(
@@ -1945,6 +1945,13 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
                         PRESENTATIONAL_HINTS_CSS,
                     ),
                 ];
+                if pref!(dom_svg_basic_geometry_enabled) {
+                    user_agent_stylesheets.push(parse_ua_stylesheet(
+                        shared_lock,
+                        "svg-basic-geometry.css",
+                        include_bytes!("./stylesheets/svg-basic-geometry.css"),
+                    ));
+                }
 
                 let html_mode_stylesheet =
                     parse_ua_stylesheet(shared_lock, "html-mode.css", HTML_MODE_CSS);

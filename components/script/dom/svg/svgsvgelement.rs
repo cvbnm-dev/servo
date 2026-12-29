@@ -9,6 +9,7 @@ use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
+use euclid::{Point2D, Rect, Size2D};
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -19,7 +20,7 @@ use style::parser::ParserContext;
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
 use style::values::specified::LengthPercentage;
-use style_traits::ParsingMode;
+use style_traits::{CSSPixel, ParsingMode};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
@@ -191,24 +192,11 @@ impl SVGSVGElement {
 
     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
     pub fn ratio_from_view_box(&self, view_box: Option<&DOMString>) -> Option<f32> {
-        let view_box = view_box?;
-
-        let view_box_str = view_box.str();
-        let mut iter = view_box_str
-            .split(|c| char_is_whitespace(c) || c == ',')
-            .filter(|part| !part.is_empty());
-        let _min_x = iter.next().and_then(|string| parse_double(string).ok())?;
-        let _min_y = iter.next().and_then(|string| parse_double(string).ok())?;
-
-        let width = iter.next().and_then(|string| parse_double(string).ok())?;
-        if width == 0f64 {
+        let Rect { size, .. } = parse_view_box(&view_box?.str())?;
+        if size.width == 0.0 || size.height == 0.0 {
             return None;
         }
-        let height = iter.next().and_then(|string| parse_double(string).ok())?;
-        if height == 0f64 {
-            return None;
-        }
-        if width < 0f64 || height < 0f64 {
+        if size.width < 0.0 || size.height < 0.0 {
             Console::error_to_console(
                 &self.global(),
                 "ViewBox does not have valid dimension".into(),
@@ -216,12 +204,30 @@ impl SVGSVGElement {
             return None;
         }
 
-        if iter.next().is_none() {
-            Some(width as f32 / height as f32)
-        } else {
-            None
-        }
+        Some(size.width as f32 / size.height as f32)
     }
+
+    pub(crate) fn geometry_view_box(&self) -> Option<Rect<f64, CSSPixel>> {
+        let value = self
+            .upcast::<Element>()
+            .get_attribute_string_value_with_namespace(&ns!(), &local_name!("viewBox"))?;
+        parse_view_box(&value).filter(|rect| rect.width() >= 0.0 && rect.height() >= 0.0)
+    }
+}
+
+fn parse_view_box(value: &str) -> Option<Rect<f64, CSSPixel>> {
+    let mut values = value
+        .split(|c| char_is_whitespace(c) || c == ',')
+        .filter(|part| !part.is_empty())
+        .map(|part| parse_double(part).ok().filter(|value| value.is_finite()));
+    let x = values.next()??;
+    let y = values.next()??;
+    let width = values.next()??;
+    let height = values.next()??;
+    values
+        .next()
+        .is_none()
+        .then(|| Rect::new(Point2D::new(x, y), Size2D::new(width, height)))
 }
 
 impl<'dom> LayoutDom<'dom, SVGSVGElement> {

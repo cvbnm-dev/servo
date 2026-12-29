@@ -14,7 +14,7 @@
 interface SVGGraphicsElement : SVGElement {
   //[SameObject] readonly attribute SVGAnimatedTransformList transform;
 
-  //DOMRect getBBox(optional SVGBoundingBoxOptions options);
+  [NewObject, Throws, Pref="dom_svg_basic_geometry_enabled"] DOMRect getBBox();
   //DOMMatrix? getCTM();
   //DOMMatrix? getScreenCTM();
 };
