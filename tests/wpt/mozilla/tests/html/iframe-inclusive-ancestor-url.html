@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Iframe shared attributes check the node navigable and its ancestors</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/iframe-embed-object.html#shared-attribute-processing-steps-for-iframe-and-frame-elements">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<body>
+<script>
+if (window === top) {
+  test(t => {
+    const outer = document.createElement("iframe");
+    t.add_cleanup(() => outer.remove());
+    document.body.append(outer);
+    const inner = outer.contentDocument.createElement("iframe");
+    let loads = 0;
+    inner.addEventListener("load", () => { ++loads; });
+    outer.contentDocument.body.append(inner);
+    assert_equals(inner.contentWindow.location.href, "about:blank");
+    assert_equals(loads, 0, "The inclusive check runs before the initial blank load steps");
+  }, "The owner document's about:blank prevents initial blank processing");
+
+  for (const remote of [false, true]) {
+    promise_test(async t => {
+      const host = get_host_info();
+      const origin = remote ? host.HTTP_REMOTE_ORIGIN : host.HTTP_ORIGIN;
+      const frame = document.createElement("iframe");
+      t.add_cleanup(() => frame.remove());
+      const result = new Promise(resolve => {
+        window.addEventListener("message", t.step_func(event => {
+          if (event.source === frame.contentWindow && event.origin === origin) {
+            resolve(event.data);
+          }
+        }));
+      });
+      const url = new URL("resources/iframe-inclusive-ancestor-url.html", location.href);
+      url.host = new URL(origin).host;
+      url.searchParams.set("ancestor", location.href);
+      frame.src = url.href;
+      document.body.append(frame);
+      assert_object_equals(await result, {
+        owner: "about:blank",
+        ancestor: "about:blank",
+        differentQuery: true,
+        srcdoc: "inline"
+      });
+    }, remote ? "A remote ancestor URL matches with its fragment excluded"
+              : "A same-origin owner and ancestor match with their fragments excluded");
+  }
+}
+</script>

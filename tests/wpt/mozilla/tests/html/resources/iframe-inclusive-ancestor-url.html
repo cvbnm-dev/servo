@@ -1,0 +1,30 @@
+<!doctype html>
+<body>
+<script>
+const owner = location.href;
+const ancestor = new URL(location.href).searchParams.get("ancestor");
+function frame(url, srcdoc) {
+  const iframe = document.createElement("iframe");
+  iframe.src = url;
+  if (srcdoc !== undefined) {
+    iframe.srcdoc = srcdoc;
+  }
+  document.body.append(iframe);
+  return iframe;
+}
+const sameOwner = frame(owner + "#owner");
+const sameAncestor = frame(ancestor + "#ancestor");
+const differentQuery = new URL(ancestor);
+differentQuery.searchParams.set("different", "yes");
+const different = frame(differentQuery);
+const inline = frame(owner, "");
+window.addEventListener("load", () => {
+  parent.postMessage({
+    owner: sameOwner.contentDocument?.URL ?? "cross-origin",
+    ancestor: sameAncestor.contentDocument?.URL ?? "cross-origin",
+    differentQuery: different.contentWindow !== null &&
+      (different.contentDocument?.URL === differentQuery.href || different.contentDocument === null),
+    srcdoc: inline.contentDocument?.URL === "about:srcdoc" ? "inline" : "other"
+  }, new URL(ancestor).origin);
+});
+</script>
