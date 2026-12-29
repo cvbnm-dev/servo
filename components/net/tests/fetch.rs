@@ -182,14 +182,14 @@ fn test_fetch_blob() {
         fn process_response_length_hint(&mut self, _: &Request, _: usize) {}
     }
 
-    let context = new_fetch_context(None, None);
+    let context = new_fetch_context(None, None, None);
 
     let bytes = b"content";
     let blob_buf = BlobBuf {
         filename: Some("test .txt".into()),
         type_string: "text/plain".into(),
         size: bytes.len() as u64,
-        bytes: bytes.to_vec(),
+        bytes: Bytes::from_owner(bytes),
     };
 
     let origin = ServoUrl::parse("http://www.example.org/").unwrap();
@@ -253,7 +253,7 @@ fn test_file() {
     .policy_container(Default::default())
     .build();
 
-    let mut context = new_fetch_context(None, None);
+    let mut context = new_fetch_context(None, None, None);
     let fetch_response = fetch_with_context(request, &mut context);
 
     // We should see an opaque-filtered response.
@@ -779,7 +779,7 @@ fn test_fetch_with_hsts() {
     let embedder_proxy = create_generic_embedder_proxy();
 
     let mut context = FetchContext {
-        state: Arc::new(create_http_state(None)),
+        state: Arc::new(create_http_state(None, None)),
         user_agent: DEFAULT_USER_AGENT.into(),
         devtools_chan: None,
         filemanager: FileManager::new(
@@ -789,6 +789,7 @@ fn test_fetch_with_hsts() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,
@@ -842,7 +843,7 @@ fn test_load_adds_host_to_hsts_list_when_url_is_https() {
     let embedder_proxy = create_generic_embedder_proxy();
 
     let mut context = FetchContext {
-        state: Arc::new(create_http_state(None)),
+        state: Arc::new(create_http_state(None, None)),
         user_agent: DEFAULT_USER_AGENT.into(),
         devtools_chan: None,
         filemanager: FileManager::new(
@@ -852,6 +853,7 @@ fn test_load_adds_host_to_hsts_list_when_url_is_https() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,
@@ -910,7 +912,7 @@ fn test_fetch_self_signed() {
     let embedder_proxy = create_generic_embedder_proxy();
 
     let mut context = FetchContext {
-        state: Arc::new(create_http_state(None)),
+        state: Arc::new(create_http_state(None, None)),
         user_agent: DEFAULT_USER_AGENT.into(),
         devtools_chan: None,
         filemanager: FileManager::new(
@@ -920,6 +922,7 @@ fn test_fetch_self_signed() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,
@@ -1303,7 +1306,7 @@ fn test_response_cache_status_is_local() {
         .build();
 
     // Use the same HttpCache for both fetches.
-    let mut context = new_fetch_context(None, None);
+    let mut context = new_fetch_context(None, None, None);
 
     // Cold request - response should come from the server.
     let initial_response = fetch_with_context(request.clone(), &mut context);
@@ -1344,7 +1347,7 @@ fn test_response_cache_status_is_validated() {
         .build();
 
     // Use the same HttpCache for both fetches.
-    let mut context = new_fetch_context(None, None);
+    let mut context = new_fetch_context(None, None, None);
 
     // Cold request - response should come from the server.
     let initial_response = fetch_with_context(request.clone(), &mut context);
@@ -1663,7 +1666,7 @@ fn test_fetch_request_intercepted() {
     });
 
     let mut context = FetchContext {
-        state: Arc::new(create_http_state(None)),
+        state: Arc::new(create_http_state(None, None)),
         user_agent: DEFAULT_USER_AGENT.into(),
         devtools_chan: None,
         filemanager: FileManager::new(
@@ -1673,6 +1676,7 @@ fn test_fetch_request_intercepted() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,

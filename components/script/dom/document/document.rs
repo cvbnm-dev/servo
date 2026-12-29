@@ -27,8 +27,7 @@ use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
 use embedder_traits::navigation_observation::{Step, Work, followup_work, record};
 use embedder_traits::{
-    AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
-    PageVisibility, Theme,
+    AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, PageVisibility, Theme,
 };
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::{LocalName, QualName, local_name, ns};
@@ -40,8 +39,9 @@ use js::jsapi::JSObject;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
 use layout_api::{
-    ContainerTimingRecord, HitTestFlags, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
-    ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
+    AccessibilityDamage, ContainerTimingRecord, HitTestFlags, LCPCandidate, PendingRestyle, ReflowGoal,
+    ReflowPhasesRun, ReflowStatistics, RestyleReason, ScrollContainerQueryFlags,
+    TrustedNodeAddress,
 };
 use malloc_size_of::MallocSizeOfOps;
 use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
@@ -86,6 +86,7 @@ use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::Snapshot;
+use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
@@ -99,6 +100,7 @@ use crate::css::stylesheet_loader::StylesheetContextId;
 use crate::css::stylesheet_set::StylesheetSetRef;
 use crate::dom::animationtimeline::AnimationTimeline;
 use crate::dom::attr::Attr;
+use crate::dom::audio::baseaudiocontext::BaseAudioContext;
 use crate::dom::beforeunloadevent::BeforeUnloadEvent;
 use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
@@ -126,7 +128,9 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, Win
 use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrImportNodeOptions, NodeOrString, StringOrElementCreationOptions, TrustedHTMLOrString,
+    BooleanOrImportNodeOptions, NodeOrString, ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions, StringOrElementCreationOptions,
+    TrustedHTMLOrString,
 };
 use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
@@ -139,7 +143,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{
     Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout, ToLayoutOptional, UnrootedDom,
 };
-use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString, USVString};
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
 use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::bindings::xmlname::matches_name_production;
@@ -179,7 +183,6 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
-use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
@@ -224,6 +227,7 @@ use crate::dom::textevent::TextEvent;
 use crate::dom::touchevent::TouchEvent as DomTouchEvent;
 use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
@@ -348,9 +352,10 @@ impl RefreshRedirectDue {
             return;
         }
         let load_data = window.load_data_for_document(self.url, window.pipeline_id());
-        navigate(
+        let _ = navigate(
             cx,
             window,
+            Some(&*window.Document()),
             NavigationHistoryBehavior::Replace,
             false,
             load_data,
@@ -486,7 +491,7 @@ pub(crate) struct Document {
     name_map: TreeOrderedIndexMap,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
-    classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>>>,
+    classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>, FxBuildHasher>>,
     images: MutNullableDom<HTMLCollection>,
     embeds: MutNullableDom<HTMLCollection>,
     links: MutNullableDom<HTMLCollection>,
@@ -494,6 +499,7 @@ pub(crate) struct Document {
     scripts: MutNullableDom<HTMLCollection>,
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
+    children: MutNullableDom<HTMLCollection>,
     /// Information about the `<iframes>` in this [`Document`].
     iframes: IFrameCollection,
     /// Shared locks used for style attributes, author-origin stylesheets, and user and
@@ -523,7 +529,8 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-in-order-as-soon-as-possible>
     asap_in_order_scripts_list: PendingInOrderScriptVec,
     /// <https://html.spec.whatwg.org/multipage/#set-of-scripts-that-will-execute-as-soon-as-possible>
-    asap_scripts_set: DomRefCell<Vec<Dom<HTMLScriptElement>>>,
+    asap_scripts_set: DomRefCell<Vec<PendingScript>>,
+    pending_script_execution_task: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#animation-frame-callback-identifier>
     /// Current identifier of animation frame callback
     animation_frame_ident: Cell<u32>,
@@ -557,6 +564,9 @@ pub(crate) struct Document {
     /// The document's origin.
     #[no_trace]
     origin: DomRefCell<MutableOrigin>,
+    /// The URL used for cookie access when this is `about:blank` or `about:srcdoc`.
+    #[no_trace]
+    inherited_cookie_url: Option<ServoUrl>,
     /// <https://html.spec.whatwg.org/multipage/#dom-document-referrer>
     referrer: Option<String>,
     /// <https://html.spec.whatwg.org/multipage/#target-element>
@@ -760,6 +770,10 @@ pub(crate) struct Document {
     /// Active media elements that are kept alive while playing or eligible for autoplay.
     active_media_elements: DomRefCell<FxHashSet<Dom<HTMLMediaElement>>>,
 
+    /// <https://webaudio.github.io/web-audio-api/#unloading-a-document>
+    /// Audio contexts that need to be closed when the document unloads.
+    audio_contexts: DomRefCell<FxHashSet<Dom<BaseAudioContext>>>,
+
     /// <https://html.spec.whatwg.org/multipage/#details-name-group>
     details_name_groups: DomRefCell<Option<DetailsNameGroups>>,
 
@@ -888,6 +902,7 @@ impl Document {
         }
 
         self.clean_up_media_elements(cx.no_gc());
+        self.clean_up_audio_contexts(cx);
 
         // Step 3. For each WebTransport object transport whose relevant global object is window, run the context cleanup steps given transport.
         // TODO
@@ -909,6 +924,8 @@ impl Document {
 
         // If any element has requested to open a control, we should hide all of them
         self.embedder_controls().hide_all_embedder_controls();
+
+        self.event_handler().clear_custom_cursors();
     }
 
     pub(crate) fn track_websocket(&self, websocket: &WebSocket) {
@@ -947,6 +964,31 @@ impl Document {
         self.active_media_elements.borrow_mut().clear();
         for element in &media_elements {
             element.clean_up_on_document_unload(self, no_gc);
+        }
+    }
+
+    pub(crate) fn register_audio_context(&self, context: &BaseAudioContext) {
+        self.audio_contexts
+            .borrow_mut()
+            .insert(Dom::from_ref(context));
+    }
+
+    pub(crate) fn unregister_audio_context(&self, context: &BaseAudioContext) {
+        self.audio_contexts
+            .borrow_mut()
+            .remove(&Dom::from_ref(context));
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#unloading-a-document>
+    fn clean_up_audio_contexts(&self, cx: &mut JSContext) {
+        let audio_contexts: Vec<DomRoot<BaseAudioContext>> = self
+            .audio_contexts
+            .borrow_mut()
+            .drain()
+            .map(|ctx| DomRoot::from_ref(&*ctx))
+            .collect();
+        for context in audio_contexts {
+            context.close_from_document_unload(cx);
         }
     }
 
@@ -1185,7 +1227,6 @@ impl Document {
 
         // Set the document's activity level, reflow if necessary, and suspend or resume timers.
         self.activity.set(activity);
-        let media = ServoMedia::get();
         let pipeline_id = self.window().pipeline_id();
         let client_context_id =
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
@@ -1194,7 +1235,10 @@ impl Document {
             if !self.window_detached() {
                 self.window().suspend(cx);
             }
-            media.suspend(&client_context_id);
+
+            if let Some(media) = ServoMedia::try_get() {
+                media.suspend(&client_context_id);
+            }
             return;
         }
 
@@ -1206,7 +1250,9 @@ impl Document {
         self.notify_embedder_favicon();
         self.dirty_all_nodes(cx.no_gc());
         self.window().resume(cx);
-        media.resume(&client_context_id);
+        if let Some(media) = ServoMedia::try_get() {
+            media.resume(&client_context_id);
+        }
 
         if self.ready_state.get() != DocumentReadyState::Complete {
             return;
@@ -1295,6 +1341,18 @@ impl Document {
 
     pub(crate) fn set_about_base_url(&self, about_base_url: Option<ServoUrl>) {
         *self.about_base_url.borrow_mut() = about_base_url;
+    }
+
+    /// The URL used for accessing cookies via the documents `CookieStore`. An `about:blank` or
+    /// `about:srcdoc` document inherits its origin from the creator.
+    pub(crate) fn cookie_url(&self) -> ServoUrl {
+        let url = self.window.as_global_scope().creation_url();
+        if (url.matches_about_blank() || url.matches_about_srcdoc()) &&
+            let Some(inherited_cookie_url) = self.inherited_cookie_url.clone()
+        {
+            return inherited_cookie_url;
+        }
+        url
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fallback-base-url>
@@ -1452,7 +1510,7 @@ impl Document {
 
     pub(crate) fn register_form_id_listener<T: ?Sized + FormControl>(
         &self,
-        id: DOMString,
+        id: &str,
         listener: &T,
     ) {
         let mut map = self.form_id_listener_map.borrow_mut();
@@ -1463,7 +1521,7 @@ impl Document {
 
     pub(crate) fn unregister_form_id_listener<T: ?Sized + FormControl>(
         &self,
-        id: DOMString,
+        id: &str,
         listener: &T,
     ) {
         let mut map = self.form_id_listener_map.borrow_mut();
@@ -1600,16 +1658,6 @@ impl Document {
             .map(|element| DomRoot::from_ref(&**element))
     }
 
-    pub(crate) fn notify_embedder_of_load_completion(&self) {
-        if self.window().is_top_level() && !self.loader().aborted() {
-            self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
-                self.webview_id(),
-                LoadStatus::Complete,
-            ));
-            self.maybe_fetch_fallback_favicon();
-        }
-    }
-
     /// Set the `readyState` of this [`Document`] to `loading` for the purposes of the
     /// "initialize a document object" part of the specification.
     ///
@@ -1629,10 +1677,6 @@ impl Document {
 
         if self.window.is_top_level() {
             let webview_id = self.webview_id();
-            self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
-                webview_id,
-                LoadStatus::Started,
-            ));
             self.send_to_embedder(EmbedderMsg::Status(webview_id, None));
             self.send_to_embedder(EmbedderMsg::SetFavicon(webview_id, None));
         }
@@ -1661,10 +1705,6 @@ impl Document {
         match state {
             DocumentReadyState::Loading => {},
             DocumentReadyState::Complete => {
-                // This isn't part of the specification, but it's useful to have it here to
-                // avoid code duplication.
-                self.notify_embedder_of_load_completion();
-
                 // Step 3.2: If readinessValue is "complete", and document's load timing info's
                 // DOM complete time is 0, then set document's load timing info's DOM complete
                 // time to now.
@@ -2453,7 +2493,11 @@ impl Document {
             let (chan, port) = generic_channel::channel().expect("Failed to create IPC channel!");
             let msg = EmbedderMsg::AllowUnload(self.webview_id(), chan);
             self.send_to_embedder(msg);
-            can_unload = port.recv().unwrap() == AllowOrDeny::Allow;
+            // This can be Err when the window is closing as a result of exiting a pipeline.
+            can_unload = port
+                .recv()
+                .ok()
+                .is_none_or(|allowed| allowed == AllowOrDeny::Allow);
         }
         // Step 9
         if !recursive_flag {
@@ -2556,7 +2600,7 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#completely-finish-loading>
-    fn completely_finish_loading(&self) {
+    pub(crate) fn completely_finish_loading(&self) {
         // Step 1. Assert: document's browsing context is non-null.
         // TODO: Adding this assert fails a lot of tests
 
@@ -2733,6 +2777,12 @@ impl Document {
         }
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#ready-for-post-load-tasks>
+    pub(crate) fn mark_ready_for_post_load_tasks(&self) {
+        self.current_the_end_loading_phase
+            .set(TheEndLoadingPhase::Done);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
     pub(crate) fn set_pending_parsing_blocking_script(
         &self,
@@ -2782,11 +2832,35 @@ impl Document {
         }
     }
 
+    pub(crate) fn process_pending_scripts(&self) {
+        if self.pending_script_execution_task.replace(true) {
+            return;
+        }
+
+        let document = Trusted::new(self);
+        self.owner_global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(process_pending_scripts: move |cx| {
+                let document = document.root();
+
+                document.pending_script_execution_task.set(false);
+
+                document.process_asap_scripts(cx);
+                document.process_asap_in_order_scripts(cx);
+                document.process_deferred_scripts(cx);
+
+                // Since the ASAP scripts may have finished executing, this is the earliest
+                // opportunity to advance to the next loading phase.
+                document.wait_until_asap_scripts_have_executed();
+            }));
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#set-of-scripts-that-will-execute-as-soon-as-possible>
     pub(crate) fn add_asap_script(&self, script: &HTMLScriptElement) {
         self.asap_scripts_set
             .borrow_mut()
-            .push(Dom::from_ref(script));
+            .push(PendingScript::new(script));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-end> step 5.
@@ -2797,16 +2871,26 @@ impl Document {
         element: &HTMLScriptElement,
         result: ScriptResult,
     ) {
-        {
-            let mut scripts = self.asap_scripts_set.borrow_mut();
-            let idx = scripts
-                .iter()
-                .position(|entry| &**entry == element)
-                .unwrap();
-            scripts.swap_remove(idx);
+        self.asap_scripts_set
+            .safe_borrow_mut(cx)
+            .iter_mut()
+            .find(|entry| &*entry.element == element)
+            .unwrap()
+            .loaded(result);
+        self.process_pending_scripts();
+    }
+
+    fn process_asap_scripts(&self, cx: &mut JSContext) {
+        let ready: Vec<_> = self
+            .asap_scripts_set
+            .safe_borrow_mut(cx)
+            .extract_if(.., |entry| entry.load.is_some())
+            .filter_map(|mut entry| entry.take_result())
+            .collect();
+
+        for (element, result) in ready {
+            element.execute(cx, result);
         }
-        element.execute(cx, result);
-        self.wait_until_asap_scripts_have_executed();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-in-order-as-soon-as-possible>
@@ -2815,22 +2899,23 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-end> step 5.
-    /// <https://html.spec.whatwg.org/multipage/#prepare-a-script> step> 22.c.
     pub(crate) fn asap_in_order_script_loaded(
         &self,
-        cx: &mut JSContext,
         element: &HTMLScriptElement,
         result: ScriptResult,
     ) {
         self.asap_in_order_scripts_list.loaded(element, result);
+        self.process_pending_scripts();
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#prepare-a-script> step 22.c.
+    pub(crate) fn process_asap_in_order_scripts(&self, cx: &mut JSContext) {
         while let Some((element, result)) = self
             .asap_in_order_scripts_list
             .take_next_ready_to_be_executed()
         {
             element.execute(cx, result);
         }
-
-        self.wait_until_asap_scripts_have_executed();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing>
@@ -2840,14 +2925,9 @@ impl Document {
 
     /// <https://html.spec.whatwg.org/multipage/#the-end> step 3.
     /// <https://html.spec.whatwg.org/multipage/#prepare-a-script> step 22.d.
-    pub(crate) fn deferred_script_loaded(
-        &self,
-        cx: &mut JSContext,
-        element: &HTMLScriptElement,
-        result: ScriptResult,
-    ) {
+    pub(crate) fn deferred_script_loaded(&self, element: &HTMLScriptElement, result: ScriptResult) {
         self.deferred_scripts.loaded(element, result);
-        self.process_deferred_scripts(cx);
+        self.process_pending_scripts();
     }
 
     /// Step 5 of <https://html.spec.whatwg.org/multipage/#the-end>
@@ -3219,6 +3299,10 @@ impl Document {
                 aborted,
                 initial_about_blank: self.is_initial_about_blank.get(),
             });
+
+        if !aborted {
+            self.maybe_fetch_fallback_favicon();
+        }
     }
 
     pub(crate) fn set_current_parser(&self, script: Option<&ServoParser>, reason: SetParserReason) {
@@ -4154,6 +4238,14 @@ impl Document {
         None
     }
 
+    pub(crate) fn add_pending_accessibility_damage(
+        &self,
+        no_gc: &NoGC,
+        damage: AccessibilityDamage,
+    ) {
+        self.node.add_pending_accessibility_damage(no_gc, damage);
+    }
+
     pub(crate) fn get_document_element_unrooted<'a>(
         &self,
         no_gc: &'a NoGC,
@@ -4371,6 +4463,7 @@ impl Document {
         url: Option<ServoUrl>,
         about_base_url: Option<ServoUrl>,
         origin: MutableOrigin,
+        inherited_cookie_url: Option<ServoUrl>,
         is_html_document: IsHTMLDocument,
         content_type: Option<Mime>,
         last_modified: Option<String>,
@@ -4452,7 +4545,7 @@ impl Document {
             activity: Cell::new(activity),
             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),
-            classes_map: DomRefCell::new(HashMapTracedValues::new()),
+            classes_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             images: Default::default(),
             embeds: Default::default(),
             links: Default::default(),
@@ -4460,6 +4553,7 @@ impl Document {
             scripts: Default::default(),
             anchors: Default::default(),
             applets: Default::default(),
+            children: Default::default(),
             iframes: IFrameCollection::new(),
             shared_style_locks,
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
@@ -4475,6 +4569,7 @@ impl Document {
             deferred_scripts: Default::default(),
             asap_in_order_scripts_list: Default::default(),
             asap_scripts_set: Default::default(),
+            pending_script_execution_task: Default::default(),
             animation_frame_ident: Cell::new(0),
             animation_frame_list: DomRefCell::new(VecDeque::new()),
             running_animation_callbacks: Cell::new(false),
@@ -4488,6 +4583,7 @@ impl Document {
             pending_restyles: DomRefCell::new(FxHashMap::default()),
             needs_restyle: Cell::new(RestyleReason::DOMChanged),
             origin: DomRefCell::new(origin),
+            inherited_cookie_url,
             referrer,
             target_element: MutNullableDom::new(None),
             policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
@@ -4553,6 +4649,7 @@ impl Document {
             ever_had_favicon_link: Cell::new(false),
             websockets: DOMTracker::new(),
             active_media_elements: Default::default(),
+            audio_contexts: Default::default(),
             details_name_groups: Default::default(),
             protocol_handler_automation_mode: Default::default(),
             layout_animations_test_enabled: pref!(layout_animations_test_enabled),
@@ -4709,6 +4806,7 @@ impl Document {
         url: Option<ServoUrl>,
         about_base_url: Option<ServoUrl>,
         origin: MutableOrigin,
+        inherited_cookie_url: Option<ServoUrl>,
         doctype: IsHTMLDocument,
         content_type: Option<Mime>,
         last_modified: Option<String>,
@@ -4733,6 +4831,7 @@ impl Document {
             url,
             about_base_url,
             origin,
+            inherited_cookie_url,
             doctype,
             content_type,
             last_modified,
@@ -4760,6 +4859,7 @@ impl Document {
         url: Option<ServoUrl>,
         about_base_url: Option<ServoUrl>,
         origin: MutableOrigin,
+        inherited_cookie_url: Option<ServoUrl>,
         doctype: IsHTMLDocument,
         content_type: Option<Mime>,
         last_modified: Option<String>,
@@ -4785,6 +4885,7 @@ impl Document {
                 url,
                 about_base_url,
                 origin,
+                inherited_cookie_url,
                 doctype,
                 content_type,
                 last_modified,
@@ -4864,7 +4965,10 @@ impl Document {
                 .and_then(|resource_fetch_timing| match name {
                     "redirectStart" => resource_fetch_timing.redirect_start,
                     "redirectEnd" => resource_fetch_timing.redirect_end,
-                    "secureConnectionStart" => resource_fetch_timing.secure_connection_start,
+                    "secureConnectionStart" => resource_fetch_timing
+                        .final_connection_timing_info
+                        .as_ref()
+                        .and_then(|info| info.secure_connection_start_time),
                     "responseEnd" => resource_fetch_timing.response_end,
                     _ => None,
                 }),
@@ -4983,6 +5087,7 @@ impl Document {
                     None,
                     // https://github.com/whatwg/html/issues/2109
                     MutableOrigin::new(ImmutableOrigin::new_opaque()),
+                    None,
                     doctype,
                     None,
                     None,
@@ -5020,7 +5125,12 @@ impl Document {
         })
     }
 
-    pub(crate) fn element_attr_will_change(&self, el: &Element, attr: AttrRef<'_>) {
+    pub(crate) fn element_attr_will_change(
+        &self,
+        cx: &mut JSContext,
+        el: &Element,
+        attr: AttrRef<'_>,
+    ) {
         if !el.upcast::<Node>().is_connected() {
             // Disconnected elements don’t need styling, and will get a full restyle when/if
             // connected later. For elements created by scripts, it is common to set attributes
@@ -5045,31 +5155,32 @@ impl Document {
             vtable_for(el.upcast()).attribute_affects_presentational_hints(attr);
         if affects_presentational_hints {
             el.dirty_presentational_hints();
+            entry.hint.insert(RestyleHint::RESTYLE_PRES_HINTS);
         }
-        if affects_presentational_hints ||
-            el.check_style_on_self_or_eager_pseudos(|style| {
-                if let Some(ref attribute_references) = style.attribute_references {
-                    return attribute_references.contains_key(attr.local_name());
-                }
-                false
-            })
-        {
+        if el.check_style_on_self_or_eager_pseudos(|style| {
+            if let Some(ref attribute_references) = style.attribute_references {
+                return attribute_references.contains_key(attr.local_name());
+            }
+            false
+        }) {
             entry.hint.insert(RestyleHint::RESTYLE_SELF);
         }
 
         let snapshot = entry.snapshot.as_mut().unwrap();
         if attr.local_name() == &local_name!("id") {
-            if snapshot.id_changed {
+            if snapshot.id_changed() {
                 return;
             }
-            snapshot.id_changed = true;
+            snapshot.flags.insert(SnapshotFlags::ID_CHANGED);
         } else if attr.local_name() == &local_name!("class") {
-            if snapshot.class_changed {
+            if snapshot.class_changed() {
                 return;
             }
-            snapshot.class_changed = true;
+            snapshot.flags.insert(SnapshotFlags::CLASS_CHANGED);
         } else {
-            snapshot.other_attributes_changed = true;
+            snapshot
+                .flags
+                .insert(SnapshotFlags::OTHER_ATTRIBUTES_CHANGED);
         }
         let local_name = style::LocalName::cast(attr.local_name());
         if !snapshot.changed_attrs.contains(local_name) {
@@ -5083,6 +5194,9 @@ impl Document {
                 .map(|attr| (attr.as_identifier(), attr.value().clone()))
                 .collect();
             snapshot.attrs = Some(attrs);
+        }
+        if el.attribute_influences_other_pseudo_class_state(attr) {
+            el.add_other_pseudo_class_state_to_snapshot(cx, snapshot);
         }
     }
 
@@ -5887,6 +6001,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             None,
             None,
             doc.origin().clone(),
+            None,
             IsHTMLDocument::NonHTMLDocument,
             None,
             None,
@@ -5910,17 +6025,35 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         cx: &mut JSContext,
         window: &Window,
         s: TrustedHTMLOrString,
-        options: &SetHTMLUnsafeOptions,
+        options: ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> Fallible<DomRoot<Self>> {
-        // Step 1. Let compliantHTML be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML, the current global object,
-        // html, "Document parseHTMLUnsafe", and "script".
-        let compliant_html = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            window.as_global_scope(),
-            s,
-            "Document parseHTMLUnsafe",
-        )?;
+        // Step 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with the current global object, html, options, and
+        // "Document parseHTMLUnsafe".
+        let (compliant_html, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                window.as_global_scope(),
+                s,
+                match options {
+                    ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions::ParseHTMLUnsafeOptions(
+                        options,
+                    ) => SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                        SetHTMLUnsafeOptions {
+                            sanitizer: options.sanitizer,
+                            runScripts: false,
+                        },
+                    ),
+                    ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions::TrustedHTMLParserOptions(
+                        options,
+                    ) => SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::TrustedHTMLParserOptions(
+                        options,
+                    ),
+                },
+                "Document parseHTMLUnsafe",
+                None,
+                None,
+            )?;
 
         let url = window.get_url();
         let doc = window.Document();
@@ -5938,6 +6071,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             Some(ServoUrl::parse("about:blank").unwrap()),
             None,
             doc.origin().clone(),
+            None,
             IsHTMLDocument::HTMLDocument,
             Some(content_type),
             None,
@@ -5959,10 +6093,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
         // Step 5. Let sanitizer be the result of calling get a sanitizer instance from options with
         // options and false.
-        let sanitizer = Sanitizer::get_sanitizer_instance_from_options(cx, window, options, false)?;
+        let sanitizer =
+            Sanitizer::get_sanitizer_instance_from_options(cx, window, &compliant_options, false)?;
 
         // Step 6. Call sanitize on document with sanitizer and false.
-        sanitizer.sanitize(cx, document.upcast(), false)?;
+        if let Some(sanitizer) = sanitizer {
+            sanitizer.sanitize(cx, document.upcast(), false)?;
+        }
 
         // Step 7. Return document.
         document.update_the_current_document_readiness(cx, DocumentReadyState::Complete);
@@ -5991,6 +6128,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             Some(ServoUrl::parse("about:blank").unwrap()),
             None,
             doc.origin().clone(),
+            None,
             IsHTMLDocument::HTMLDocument,
             Some(content_type),
             None,
@@ -6013,7 +6151,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
         // Step 4. Let sanitizer be the result of calling get a sanitizer instance from options with
         // options and true.
-        let sanitizer = Sanitizer::get_sanitizer_instance_from_options(cx, window, options, true)?;
+        let sanitizer = Sanitizer::get_sanitizer_instance_from_options(cx, window, options, true)?
+            .expect("This always returns a sanitizer with the safe flag");
 
         // Step 5. Call sanitize on document with sanitizer and true.
         sanitizer.sanitize(cx, document.upcast(), true)?;
@@ -6898,7 +7037,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn Links(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.links.or_init(|| {
             HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
-                (element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>()) &&
+                (element.as_maybe_hyperlink().is_some()) &&
                     element.has_attribute(&local_name!("href"))
             })
         })
@@ -6948,7 +7087,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        HTMLCollection::children(cx, &self.window, self.upcast())
+        self.children
+            .or_init(|| HTMLCollection::children(cx, &self.window, self.upcast()))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
@@ -6992,7 +7132,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn QuerySelector(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<Option<DomRoot<Element>>> {
         self.upcast::<Node>().query_selector(cx.no_gc(), selectors)
     }
@@ -7001,7 +7141,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn QuerySelectorAll(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<DomRoot<NodeList>> {
         self.upcast::<Node>().query_selector_all(cx, selectors)
     }

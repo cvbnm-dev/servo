@@ -364,6 +364,9 @@ class Descriptor(DescriptorProvider):
                     f"In {ifaceName} set {configurationMethods[i]} has overlap with {configurationMethods[j]}. Duplicates: {first_set.intersection(second_set)}"
                 )
 
+        # The methods that get their DOMString arguments as BorrowedDOMStrings.
+        self.borrowed_stringsMethods: list[str] = [name for name in desc.get("borrowed_strings", [])]
+
         self.additionalTraits = [name for name in desc.get("additionalTraits", [])]
         self.bindingPath = f"{getModuleFromObject(self.interface)}::{ifaceName}_Binding"
         self.outerObjectHook = desc.get("outerObjectHook", "None")
@@ -482,6 +485,7 @@ class Descriptor(DescriptorProvider):
         self.prototypeDepth = len(self.prototypeChain) - 1
         config.maxProtoChainLength = max(config.maxProtoChainLength, len(self.prototypeChain))
         self.implicitCxSetters = desc.get("implicitCxSetters", "Element" in self.prototypeChain)
+        self.implicitCxGetters = desc.get("implicitCxGetters", False)
         self.implicitNoGCGetters = desc.get("implicitNoGCGetters", False)
 
         self._binaryNames = desc.get("binaryNames", {})
@@ -511,6 +515,7 @@ class Descriptor(DescriptorProvider):
             or "Length" in self.cx_no_gcMethods
             or "Length" in self.no_gcMethods
             or self.implicitNoGCGetters
+            or self.implicitCxGetters
         )
 
     def contextForMember(self, member: IDLInterfaceMember, nativeName: str, methodType: MethodType) -> Context:
@@ -518,6 +523,8 @@ class Descriptor(DescriptorProvider):
             return Context.CurrentRealm
 
         if methodType == MethodType.Setter and self.implicitCxSetters:
+            return Context.Cx
+        if methodType == MethodType.Getter and self.implicitCxGetters:
             return Context.Cx
         if isinstance(member, IDLAttribute) and isEventHandlerCallback(member):
             return Context.Cx

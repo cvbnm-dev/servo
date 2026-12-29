@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use app_units::Au;
 use atomic_refcell::AtomicRef;
 use euclid::{Point2D, Rect, Size2D};
-use fonts::{FontMetrics, ShapedTextSlice};
+use fonts::{FontRef, ShapedTextSlice};
 use layout_api::BoxAreaType;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
@@ -19,7 +19,7 @@ use servo_base::print_tree::PrintTree;
 use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style::Zero;
-use style::logical_geometry::WritingMode;
+use style::logical_geometry::{LogicalPoint, WritingMode};
 use style::properties::ComputedValues;
 use style_traits::CSSPixel;
 use webrender_api::{FontInstanceKey, ImageKey};
@@ -27,6 +27,7 @@ use webrender_api::{FontInstanceKey, ImageKey};
 use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
 use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
+use crate::flow::inline::TypesetOrientation;
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
@@ -125,11 +126,13 @@ pub(crate) struct TextFragment {
     pub base: BaseFragment,
     #[conditional_malloc_size_of]
     pub run_data: Arc<SharedTextRunData>,
-    #[conditional_malloc_size_of]
-    pub font_metrics: Arc<FontMetrics>,
+    pub font: FontRef,
     pub font_key: FontInstanceKey,
+    /// The orientation of the text in this [`TextFragment`]. This may be different
+    /// from other fragments produced by the same `TextRun`.
+    pub orientation: TypesetOrientation,
     #[conditional_malloc_size_of]
-    pub glyphs: Vec<Arc<ShapedTextSlice>>,
+    pub shaped_text_slice: Option<Arc<ShapedTextSlice>>,
     /// Extra space to add for each justification opportunity.
     pub justification_adjustment: Au,
     /// The range of characters this [`TextFragment`] represents within the text of its
@@ -140,6 +143,8 @@ pub(crate) struct TextFragment {
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
+    /// Whether or not this [`TextFragment`] is using a font that has synthetic oblique.
+    pub synthetic_oblique: bool,
 }
 
 #[derive(MallocSizeOf)]
@@ -498,21 +503,21 @@ impl TextFragment {
         tree.add_item(format!(
             "Text {:?} num_glyphs={}",
             self.base,
-            self.glyphs
-                .iter()
-                .map(|shaped_text_slice| shaped_text_slice.glyph_count())
-                .sum::<usize>(),
+            self.shaped_text_slice
+                .as_ref()
+                .map_or(0, |shaped_text_slice| shaped_text_slice.glyph_count())
         ));
     }
 
-    /// Whether or not the given point is within the vertical boundaries of this
-    /// [`TextFragment`].
-    pub(crate) fn point_is_within_vertical_boundaries(
+    /// Whether or not the given point is within the block boundaries of this [`TextFragment`].
+    pub(crate) fn point_is_within_block_boundaries(
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
     ) -> bool {
-        let rect = &self.base.rect();
-        rect.min_y() <= point_in_fragment.y && rect.max_y() >= point_in_fragment.y
+        let block_position = self.point_in_fragment_to_logical(point_in_fragment).b;
+        let size =
+            LogicalVec2::from_physical_size(&self.base.rect().size, self.style().writing_mode);
+        block_position >= Au::zero() && block_position <= size.block
     }
 
     /// Find the distance between for point relative to a [`TextFragment`] for the
@@ -541,8 +546,9 @@ impl TextFragment {
     ///
     /// Note that the given point may be outside the [`TextFragment`]'s content rect:
     ///
-    ///  - If the point is vertically above the [`TextFragment`] the first offset will be returned.
-    ///  - If the point is vertically below the [`TextFragment`], `None` will be returned.
+    /// - If the point comes before the block-start of the [`TextFragment`] the first offset will be
+    ///   returned.
+    /// - If the point comes after the block-end of the [`TextFragment`], `None` will be returned.
     pub(crate) fn character_offset(
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
@@ -554,6 +560,17 @@ impl TextFragment {
             })
     }
 
+    fn point_in_fragment_to_logical(
+        &self,
+        point_in_fragment: Point2D<Au, CSSPixel>,
+    ) -> LogicalPoint<Au> {
+        LogicalPoint::from_physical(
+            self.style().writing_mode,
+            point_in_fragment.to_untyped(),
+            self.base.rect().size.to_untyped(),
+        )
+    }
+
     /// Like [`Self::character_offset`], but returning the character offset in layout text (after
     /// applying white space collapse and the `text-transform` property), instead of the original DOM
     /// text.
@@ -561,86 +578,97 @@ impl TextFragment {
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
     ) -> Option<Utf32CodeUnits> {
-        // If the click was far enough above the top of the fragment, then pick the first index.
-        let max_vertical_offset = self.base.rect().height().scale_by(0.25);
-        if point_in_fragment.y < -max_vertical_offset {
+        let writing_mode = self.style().writing_mode;
+        let size = LogicalVec2::from_physical_size(&self.base.rect().size, writing_mode);
+        let logical_point = LogicalPoint::from_physical(
+            self.style().writing_mode,
+            point_in_fragment.to_untyped(),
+            self.base.rect().size.to_untyped(),
+        );
+
+        // If the click was far enough before the block-start of the fragment, then pick the first
+        // index.
+        let max_block_offset = size.block.scale_by(0.25);
+        if logical_point.b < -max_block_offset {
             return Some(self.character_range_in_dom_node.start);
         }
-
-        // If the click was below the fragment, return `None`, which will cause the
+        // If the click was after the block-end the fragment, return `None`, which will cause the
         // caller to move the cursor to the end.
         //
         // TODO: It would be nice to just return the last offset here, but <textarea>
         // does not currently make a fragment for all selection indices.
-        if point_in_fragment.y > self.base.rect().max_y() + max_vertical_offset {
+        if logical_point.b > size.block + max_block_offset {
             return None;
         }
 
-        let mut current_character = self.glyph_start;
+        let shaped_text_slice = self.shaped_text_slice.as_ref();
+        let Some(shaped_text_slice) = shaped_text_slice else {
+            return Some(self.character_range_in_dom_node.start);
+        };
+
+        let is_rtl = shaped_text_slice.is_rtl();
         let mut current_offset = Au::zero();
-        for glyph_store in &self.glyphs {
-            for glyph in glyph_store.glyphs() {
-                let mut advance = glyph.advance();
-                if glyph.char_is_word_separator() {
-                    advance += self.justification_adjustment;
-                }
-                if current_offset + advance.scale_by(0.5) >= point_in_fragment.x {
-                    return Some(current_character);
-                }
-                current_offset += advance;
-                current_character += glyph.character_count();
+        for (character_range, advance) in shaped_text_slice.glyph_character_range_and_offsets(
+            self.glyph_start,
+            self.justification_adjustment,
+        ) {
+            if current_offset + advance.scale_by(0.5) >= logical_point.i {
+                return if is_rtl {
+                    Some(character_range.end)
+                } else {
+                    Some(character_range.start)
+                };
             }
+            current_offset += advance;
         }
 
-        Some(current_character)
+        Some(if is_rtl {
+            self.character_range_in_dom_node.start
+        } else {
+            self.character_range_in_dom_node.end
+        })
     }
 
     /// The logical advance from the start of this fragment to a transformed character
     /// boundary. A boundary inside a shaping cluster includes the entire typographic unit.
     fn range_advance(&self, offset: Utf32CodeUnits, round_up: bool) -> Au {
-        let mut remaining = Utf32CodeUnits(offset.0.saturating_sub(self.glyph_start.0));
-        let mut advance = Au::zero();
-        for slice in &self.glyphs {
-            let count = slice.character_count();
-            let width = slice.total_advance() +
-                self.justification_adjustment * slice.total_word_separators() as i32;
-            if remaining >= count {
-                remaining -= count;
-                advance += width;
-                continue;
-            }
-
-            // Glyphs are stored in visual order. For RTL text measure from the other
-            // end of the slice and reverse which cluster edge to use.
-            let (limit, round_up) = if slice.is_rtl() {
-                (count - remaining, !round_up)
-            } else {
-                (remaining, round_up)
-            };
-            let mut characters = Utf32CodeUnits(0);
-            let mut width_before = Au::zero();
-            for glyph in slice.glyphs() {
-                let length = glyph.character_count();
-                // Zero length glyphs belong to the preceding cluster.
-                if length.0 != 0 &&
-                    (characters >= limit || (!round_up && characters + length > limit))
-                {
-                    break;
-                }
-                characters += length;
-                width_before += glyph.advance();
-                if glyph.char_is_word_separator() {
-                    width_before += self.justification_adjustment;
-                }
-            }
-            let logical_width = if slice.is_rtl() {
-                width - width_before
-            } else {
-                width_before
-            };
-            return advance + logical_width;
+        let Some(slice) = self.shaped_text_slice.as_ref() else {
+            return Au::zero();
+        };
+        let remaining = Utf32CodeUnits(offset.0.saturating_sub(self.glyph_start.0));
+        let count = slice.character_count();
+        let width = slice.total_advance() +
+            self.justification_adjustment * slice.total_word_separators() as i32;
+        if remaining >= count {
+            return width;
         }
-        advance
+
+        // Glyphs are stored in visual order. For RTL text measure from the other
+        // end of the slice and reverse which cluster edge to use.
+        let (limit, round_up) = if slice.is_rtl() {
+            (count - remaining, !round_up)
+        } else {
+            (remaining, round_up)
+        };
+        let mut characters = Utf32CodeUnits(0);
+        let mut width_before = Au::zero();
+        for glyph in slice.glyphs() {
+            let length = glyph.character_count();
+            // Zero length glyphs belong to the preceding cluster.
+            if length.0 != 0 && (characters >= limit || (!round_up && characters + length > limit)) {
+                break;
+            }
+            characters += length;
+            width_before += glyph.advance();
+            if glyph.char_is_word_separator() {
+                width_before += self.justification_adjustment;
+            }
+        }
+        if slice.is_rtl() {
+            width - width_before
+        } else {
+            width_before
+        }
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
@@ -679,20 +707,17 @@ impl TextFragment {
                     block: size.block,
                 },
             }
-            .as_physical(writing_mode, size)
+            .to_physical(writing_mode, size)
             .translate(rect.origin.to_vector()),
         )
     }
 
     fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {
         let rect = self.base.rect();
-        let mut hanging_advance = Au::zero();
-        for slice in self.glyphs.iter().rev() {
-            hanging_advance += slice.hangable_advance();
-            if slice.has_non_hangable_non_removable_content() {
-                break;
-            }
-        }
+        let hanging_advance = self
+            .shaped_text_slice
+            .as_ref()
+            .map_or_else(Au::zero, |slice| slice.hangable_advance());
 
         let writing_mode = self.writing_mode();
         let size = LogicalVec2::from_physical_size(&rect.size, writing_mode);
@@ -703,15 +728,15 @@ impl TextFragment {
                 block: size.block,
             },
         }
-        .as_physical(writing_mode, size)
+        .to_physical(writing_mode, size)
         .translate(rect.origin.to_vector())
     }
 
     pub(crate) fn writing_mode(&self) -> WritingMode {
         let mut writing_mode = self.style().writing_mode;
         let is_rtl = self
-            .glyphs
-            .first()
+            .shaped_text_slice
+            .as_ref()
             .is_some_and(|shaped_text| shaped_text.is_rtl());
 
         // If the directionality of the run is different from the parent writing mode then,
@@ -824,67 +849,25 @@ impl<'a> From<&'a LayoutThread> for CumulativeContentRectCalculation<'a> {
 
 /// A temporary data structure to contain fragments that are meant to be
 /// children of another fragment.
-#[derive(Clone, MallocSizeOf)]
-pub(crate) enum FragmentChildren {
-    Logical(Vec<FragmentAndLogicalRect>),
-}
-
-impl Default for FragmentChildren {
-    fn default() -> Self {
-        Self::Logical(Default::default())
-    }
-}
+#[derive(Clone, MallocSizeOf, Default)]
+pub(crate) struct FragmentChildren(pub(crate) Vec<FragmentAndLogicalRect>);
 
 impl FragmentChildren {
-    pub(crate) fn fragments(&self) -> impl Iterator<Item = &Fragment> {
-        match self {
-            FragmentChildren::Logical(fragment_and_logical_rects) => fragment_and_logical_rects
-                .iter()
-                .map(|fragment_and_logical_rect| &fragment_and_logical_rect.fragment),
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        match self {
-            FragmentChildren::Logical(fragment_and_logical_rects) => {
-                fragment_and_logical_rects.is_empty()
-            },
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            FragmentChildren::Logical(fragment_and_logical_rects) => {
-                fragment_and_logical_rects.len()
-            },
-        }
-    }
-
     pub(crate) fn into_physical_fragments(
         self,
         writing_mode: WritingMode,
         container_size: LogicalVec2<Au>,
     ) -> Vec<Fragment> {
-        match self {
-            FragmentChildren::Logical(fragment_and_logical_rects) => fragment_and_logical_rects
-                .into_iter()
-                .map(|fragment_and_logical_rect| {
-                    fragment_and_logical_rect.fragment.set_rect(
-                        fragment_and_logical_rect
-                            .logical_rect
-                            .as_physical(writing_mode, container_size),
-                    );
-                    fragment_and_logical_rect.fragment
-                })
-                .collect(),
-        }
-    }
-
-    pub(crate) fn append(&mut self, mut other: Self) {
-        match (self, &mut other) {
-            (Self::Logical(fragments), Self::Logical(other_fragments)) => {
-                fragments.append(other_fragments)
-            },
-        }
+        self.0
+            .into_iter()
+            .map(|fragment_and_logical_rect| {
+                fragment_and_logical_rect.fragment.set_rect(
+                    fragment_and_logical_rect
+                        .logical_rect
+                        .to_physical(writing_mode, container_size),
+                );
+                fragment_and_logical_rect.fragment
+            })
+            .collect()
     }
 }

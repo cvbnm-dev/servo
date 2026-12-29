@@ -29,12 +29,12 @@ use log::{error, info, warn};
 use servo::GamepadIndex;
 use servo::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
-    ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize, EmbedderControl,
-    EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult,
-    JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences, ScreenshotCaptureError, Servo,
-    ServoDelegate, ServoError, UserContentManager, WebDriverCommandMsg, WebDriverJSResult,
-    WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand, WebDriverSenders,
-    WebView, WebViewDelegate, WebViewId,
+    ConsoleLogLevel, CreateNewWebViewRequest, Cursor, CursorId, DeviceIntPoint, DeviceIntSize,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId,
+    InputEventResult, JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences,
+    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
+    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+    WebDriverSenders, WebView, WebViewDelegate, WebViewId,
 };
 use url::Url;
 
@@ -178,6 +178,7 @@ pub(crate) enum UserInterfaceCommand {
     Forward,
     Reload,
     ReloadAll,
+    Stop,
     NewWebView,
     CloseWebView(WebViewId),
     NewWindow(TopLevelWebViewCreationRequest),
@@ -226,6 +227,10 @@ pub(crate) struct RunningAppState {
     /// will be destroyed and shutdown will start at the end of the current event loop.
     exit_scheduled: Cell<bool>,
 
+    /// The running storage SQL conformance check, joined before exiting.
+    #[cfg(feature = "storage-sql-conformance")]
+    storage_sql_check: Cell<Option<std::thread::JoinHandle<()>>>,
+
     /// Whether the user has enabled experimental preferences.
     experimental_preferences_enabled: Cell<bool>,
 
@@ -263,6 +268,12 @@ impl RunningAppState {
     ) -> Self {
         servo.set_delegate(Rc::new(ServoShellServoDelegate));
 
+        // Logging is set up by now on all platforms.
+        #[cfg(feature = "storage-sql-conformance")]
+        let storage_sql_check = servoshell_preferences
+            .check_storage_sql_conformance
+            .then(|| servo.check_storage_sql_conformance());
+
         let webdriver_receiver = servoshell_preferences.webdriver_port.get().map(|port| {
             let (embedder_sender, embedder_receiver) = unbounded();
             webdriver_server::start_server(
@@ -293,6 +304,8 @@ impl RunningAppState {
             servo,
             achieved_stable_image: Default::default(),
             exit_scheduled: Default::default(),
+            #[cfg(feature = "storage-sql-conformance")]
+            storage_sql_check: Cell::new(storage_sql_check),
             user_content_manager,
             experimental_preferences_enabled,
             accessibility_active: Cell::new(false),
@@ -396,9 +409,9 @@ impl RunningAppState {
         {
             use std::ffi::CString;
 
-            use crate::prefs::default_config_dir;
+            use crate::prefs::default_config_directory;
 
-            let mut profile_path = default_config_dir().expect("Need a config dir");
+            let mut profile_path = default_config_directory().expect("Need a config dir");
             profile_path.push("profiles/");
             let filename = format!(
                 "{}/profile-%h-%p.profraw",
@@ -496,6 +509,15 @@ impl RunningAppState {
             self.windows.borrow().is_empty()
         {
             self.schedule_exit()
+        }
+
+        // Wait for the check, so that `-x` does not cut it off.
+        #[cfg(feature = "storage-sql-conformance")]
+        if self.exit_scheduled.get() &&
+            let Some(check) = self.storage_sql_check.take() &&
+            check.join().is_err()
+        {
+            error!("The storage SQL conformance check panicked");
         }
 
         !self.exit_scheduled.get()
@@ -797,9 +819,14 @@ impl WebViewDelegate for RunningAppState {
         self.pending_webdriver_events.borrow_mut().remove(&id);
     }
 
-    fn notify_cursor_changed(&self, webview: WebView, cursor: servo::Cursor) {
+    fn notify_cursor_changed(&self, webview: WebView, cursor: Cursor) {
         self.platform_window_for_webview(&webview)
             .set_cursor(cursor);
+    }
+
+    fn notify_custom_cursors_removed(&self, webview: WebView, cursors: &[CursorId]) {
+        self.platform_window_for_webview(&webview)
+            .clear_custom_cursors(cursors);
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
@@ -847,7 +874,7 @@ impl WebViewDelegate for RunningAppState {
                 {
                     let _ = sender.send(WebDriverLoadStatusMessage {
                         webview_id: webview.id(),
-                        status: WebDriverLoadStatus::Blocked,
+                        status: LoadStatus::Stopped,
                     });
                 };
             }

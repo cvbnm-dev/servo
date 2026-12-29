@@ -136,10 +136,17 @@ jobs:
       capi: ${{ inputs.capi }}
       perf-analysis: ${{ inputs.bencher && inputs.profile == 'checked-release' && github.event_name != 'workflow_dispatch' && github.event_name != 'merge_group' }}
 
+  # Finds published WPT image or build it if necessary.
+  build-wpt-image:
+    if: ${{ inputs.wpt }}
+    uses: ./.github/workflows/wpt-image-build.yml
+    with:
+      artifact-name: wpt-image.tar.zst
+
   wpt-2020:
     if: ${{ inputs.wpt }}
     name: Linux WPT
-    needs: ["common"]
+    needs: ["common", "build-wpt-image"]
     uses: ./.github/workflows/linux-wpt.yml
     with:
       wpt-args: ${{ inputs.wpt-args }}
@@ -147,6 +154,8 @@ jobs:
       wpt-sync-from-upstream: ${{ inputs.wpt-sync-from-upstream }}
       number-of-wpt-chunks: ${{ inputs.number-of-wpt-chunks }}
       binary-path: servo/servoshell
+      wpt-image: ${{ needs.build-wpt-image.outputs.image }}
+      wpt-image-artifact: ${{ needs.build-wpt-image.outputs.artifact }}
     secrets: inherit
 
   bencher:
@@ -213,30 +222,11 @@ jobs:
           tool-cache: false
           large-packages: false
           swap-storage: false
-      - name: Install LLVM and Clang
-        uses: KyleMayes/install-llvm-action@v2
-        with:
-          version: "20.1"
-          directory: ${{ runner.temp }}/llvm
-      - name: Set LIBCLANG_PATH env
-        run: echo "LIBCLANG_PATH=${LLVM_PATH}/lib" >> $GITHUB_ENV
-      - name: Setup Python
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: ./.github/actions/setup-python
-      - name: Change Mirror Priorities
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: ./.github/actions/apt-mirrors
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov@0.8.7,cargo-nextest@0.9.140
-      - name: Bootstrap dependencies
-        if: ${{ runner.environment != 'self-hosted' }}
+      - uses: $/.github/actions/setup-ci
         timeout-minutes: 30
-        shell: bash
-        run: |
-          sudo apt update
-          ./mach bootstrap --yes --skip-lints
+        with:
+          llvm: true
+          coverage: true
       - name: Run unit-tests with coverage
         shell: bash
         env:

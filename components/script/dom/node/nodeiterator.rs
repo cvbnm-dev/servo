@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::callback::{OwnerWindow, RootedCallback, TracedCallback};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
@@ -46,8 +46,9 @@ pub(crate) struct NodeIteratorCursor {
 
 impl NodeIteratorCursor {
     /// <https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps>
-    pub(crate) fn pre_remove_steps(&self, root: &Node, removed: &Node) {
+    pub(crate) fn pre_remove_steps(&self, no_gc: &NoGC, root: &Node, removed: &Node) {
         if let Some((node, before)) = Self::adjust(
+            no_gc,
             root,
             removed,
             &self.reference_node.get(),
@@ -61,6 +62,7 @@ impl NodeIteratorCursor {
         // reference still describes the last accepted position during filtering.
         if let Some(candidate) = self.candidate.get()
             && let Some((node, before)) = Self::adjust(
+            no_gc,
                 root,
                 removed,
                 &candidate,
@@ -74,13 +76,14 @@ impl NodeIteratorCursor {
 
     /// <https://dom.spec.whatwg.org/#interface-nodeiterator>
     fn adjust(
+        no_gc: &NoGC,
         root: &Node,
         removed: &Node,
         reference: &Node,
         before: bool,
     ) -> Option<(DomRoot<Node>, bool)> {
         // The caller visits only roots strictly above the removed node.
-        if !removed.is_inclusive_ancestor_of(reference) {
+        if !removed.is_inclusive_ancestor_of(no_gc, reference) {
             return None;
         }
 

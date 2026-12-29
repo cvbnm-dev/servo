@@ -82,7 +82,7 @@ impl StaticPositionRect {
         );
         let physical_rect = self
             .rect
-            .as_physical(self.writing_mode, size_in_old_writing_mode);
+            .to_physical(self.writing_mode, size_in_old_writing_mode);
 
         Self {
             writing_mode: parent_writing_mode,
@@ -279,11 +279,6 @@ impl PositioningContext {
         if base.style.get_box().position == Position::Relative {
             let relative_adjustement = relative_adjustement(&base.style, containing_block);
             new_fragment.logical_rect.start_corner += relative_adjustement;
-            new_fragment.fragment.base.translate_rect(
-                relative_adjustement
-                    .to_physical_offset(containing_block.style.writing_mode)
-                    .into(),
-            );
         }
 
         new_fragment
@@ -593,7 +588,6 @@ impl HoistedAbsolutelyPositionedBox {
                 layout_context,
                 &fully_adjusted_static_position_rect,
                 &containing_block,
-                containing_block_origin,
                 self.resolved_alignment,
                 self.original_parent_writing_mode,
             );
@@ -617,6 +611,10 @@ impl HoistedAbsolutelyPositionedBox {
             PositioningContextLength::zero(),
         );
         hoisted_absolutes_from_children.extend(positioning_context.absolutes);
+
+        box_fragment.base.set_rect(
+            adjusted_content_rect.to_physical(containing_block_writing_mode, containing_block_size),
+        );
 
         let fragment = Fragment::Box(box_fragment);
         self.fragment.borrow_mut().fragment = Some(fragment.clone());
@@ -671,7 +669,6 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         static_position_rect: &LogicalRect<Au>,
         containing_block: &DefiniteContainingBlock,
-        containing_block_origin: PhysicalVec<Au>,
         resolved_alignment: LogicalVec2<AlignFlags>,
         original_parent_writing_mode: WritingMode,
     ) -> (Arc<BoxFragment>, LogicalRect<Au>, PositioningContext) {
@@ -687,7 +684,8 @@ impl IndependentFormattingContext {
         } = layout_style.content_box_sizes_and_padding_border_margin(&containing_block.into());
         let is_table = layout_style.is_table();
         let is_table_or_replaced = is_table || self.is_replaced();
-        let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
+        let preferred_aspect_ratio =
+            self.preferred_aspect_ratio(&pbm.padding_border_sums, containing_block_writing_mode);
 
         let box_offset = style.box_offsets(containing_block.style.writing_mode);
 
@@ -742,8 +740,11 @@ impl IndependentFormattingContext {
         let block_automatic_size = block_axis_solver.automatic_size();
         let block_stretch_size = Some(block_axis_solver.stretch_size());
         let inline_stretch_size = Some(inline_axis_solver.stretch_size());
-        let tentative_block_content_size =
-            self.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size);
+        let tentative_block_content_size = self.tentative_block_content_size(
+            preferred_aspect_ratio,
+            inline_stretch_size,
+            containing_block_writing_mode,
+        );
         let tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
             SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
                 LogicalAxis::Block,
@@ -767,8 +768,12 @@ impl IndependentFormattingContext {
         // The inline axis can be fully resolved, computing intrinsic sizes using the
         // extrinsic block size.
         let get_inline_content_size = || {
-            let constraint_space =
-                ConstraintSpace::new(tentative_block_size, &style, preferred_aspect_ratio);
+            let constraint_space = ConstraintSpace::new(
+                tentative_block_size,
+                &style,
+                preferred_aspect_ratio,
+                containing_block_writing_mode,
+            );
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes
         };
@@ -845,16 +850,14 @@ impl IndependentFormattingContext {
             size: content_size,
         };
 
-        let physical_adjusted_content_rect = content_rect
-            .as_physical_deprecated(containing_block)
-            .translate(containing_block_origin);
+        let physical_content_size = content_size.to_physical_size(containing_block_writing_mode);
 
         if is_cached &&
             let Some(old_fragment) = self.base.fragments().first() &&
             let Some(old_box_fragment) = old_fragment
                 .retrieve_box_fragment()
                 .map(|fragment| fragment.clone()) &&
-            physical_adjusted_content_rect == old_box_fragment.content_rect()
+            physical_content_size == old_box_fragment.content_rect().size
         {
             // Drain the nested absolutes for which we are a containing block.
             // However, we are reusing the fragment, so no need to lay them out again.
@@ -866,7 +869,7 @@ impl IndependentFormattingContext {
             self.base_fragment_info(),
             style,
             fragments,
-            physical_adjusted_content_rect,
+            physical_content_size,
             PhysicalBoxSides::from_pbm(&pbm, margin, containing_block_writing_mode),
             specific_layout_info,
         );
@@ -1229,11 +1232,10 @@ impl LayoutRootLayoutInputs {
             size: self.containing_block_size,
             style: &self.containing_block_style,
         };
-        let (box_fragment, _, positioning_context) = context.layout_as_absolute(
+        let (box_fragment, content_rect, positioning_context) = context.layout_as_absolute(
             layout_context,
             &self.fully_adjusted_static_position_rect,
             &containing_block,
-            self.containing_block_origin,
             self.resolved_alignment,
             self.original_parent_writing_mode,
         );
@@ -1241,6 +1243,15 @@ impl LayoutRootLayoutInputs {
         if !positioning_context.is_empty() {
             return Err(());
         }
+
+        box_fragment.base.set_rect(
+            content_rect
+                .to_physical(
+                    self.containing_block_style.writing_mode,
+                    self.containing_block_size,
+                )
+                .translate(self.containing_block_origin),
+        );
 
         shared_fragment.borrow_mut().fragment = Some(Fragment::Box(box_fragment));
         Ok(())

@@ -80,11 +80,15 @@ impl std::fmt::Debug for BaseFragment {
 }
 
 impl BaseFragment {
-    pub(crate) fn new(base_fragment_info: BaseFragmentInfo, rect: PhysicalRect<Au>) -> Self {
+    pub(crate) fn new(base_fragment_info: BaseFragmentInfo, size: PhysicalSize<Au>) -> Self {
+        // The entire rect will be overwritten later by `FragmentChildren::into_physical_fragments`
+        // when this fragment is set as a child of its parent fragment, but the size may be used
+        // during layout such as if a child of this fragment has a different writing mode.
+        let origin = PhysicalPoint::zero();
         Self {
             tag: base_fragment_info.tag,
             flags: base_fragment_info.flags,
-            rect: SyncPhysicalRectAu::new(rect),
+            rect: SyncPhysicalRectAu::new(PhysicalRect::new(origin, size)),
             status: AtomicU8::new(FragmentStatus::New as u8),
         }
     }
@@ -97,16 +101,6 @@ impl BaseFragment {
     #[inline]
     pub(crate) fn set_rect(&self, new_rect: PhysicalRect<Au>) {
         self.rect.set(new_rect);
-    }
-
-    #[inline]
-    pub(crate) fn translate_rect(&self, offset: PhysicalSize<Au>) {
-        self.rect.translate(offset)
-    }
-
-    #[inline]
-    pub(crate) fn set_rect_origin(&self, offset: PhysicalPoint<Au>) {
-        self.rect.set_origin(offset)
     }
 
     pub(crate) fn is_anonymous(&self) -> bool {
@@ -207,8 +201,9 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
                     flags.insert(FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT);
                 },
                 &local_name!("input") => {
-                    flags.insert(FragmentFlags::IS_INPUT_ELEMENT);
-                    if element
+                    if node.is_textual_or_password_input() {
+                        flags.insert(FragmentFlags::IS_TEXTUAL_OR_PASSWORD_INPUT_ELEMENT);
+                    } else if element
                         .attribute(&ns!(), &local_name!("type"))
                         .is_some_and(|attr| {
                             matches!(
@@ -222,6 +217,9 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
                 },
                 &local_name!("button") => {
                     flags.insert(FragmentFlags::IS_BUTTON);
+                },
+                &local_name!("select") => {
+                    flags.insert(FragmentFlags::IS_SELECT_ELEMENT);
                 },
                 _ => {},
             }
@@ -250,7 +248,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
 bitflags! {
     /// Flags used to track various information about a DOM node during layout.
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct FragmentFlags: u16 {
+    pub(crate) struct FragmentFlags: u32 {
         /// Whether or not the node that created this fragment is a `<body>` element on an HTML document.
         const IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT = 1 << 0;
         /// Whether or not the node that created this Fragment is a `<br>` element, or a `::before`
@@ -288,9 +286,10 @@ bitflags! {
         /// Whether or not this is a table cell that is part of a collapsed row or column.
         /// In that case it should not be painted.
         const IS_COLLAPSED = 1 << 11;
-        /// Whether or not the node that created this Fragment is a `<input>` element.
-        const IS_INPUT_ELEMENT = 1 << 12;
-        /// Whether this is a <button> element, or an <input> that uses button layout.
+        /// Whether or not the node that created this Fragment is a `<input>` element
+        /// with a textual or password type.
+        const IS_TEXTUAL_OR_PASSWORD_INPUT_ELEMENT = 1 << 12;
+        /// Whether this is a `<button>` element, or an `<input>` that uses button layout.
         const IS_BUTTON = 1 << 13;
         /// Whether or not the element that created this fragment has the `containertiming`
         /// attribute, so we can later map out where roots are.
@@ -299,6 +298,8 @@ bitflags! {
         /// `containertimingignore` attribute, so that it and its descendants do not
         /// contribute to any enclosing container root.
         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
+        /// Whether this is an HTML `<select>` element.
+        const IS_SELECT_ELEMENT = 1 << 16;
     }
 }
 

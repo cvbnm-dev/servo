@@ -23,12 +23,13 @@ use net_traits::request::{
 };
 use net_traits::{CoreResourceMsg, FetchChannels, ReferrerPolicy, ResourceThreads};
 use rustc_hash::FxHashMap;
+use script_bindings::root::Dom;
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::ServoUrl;
 
+use crate::dom::GlobalScope;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
 use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, script_fetch_request};
@@ -36,6 +37,7 @@ use crate::dom::html::links::relations::LinkRelations;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::fetch::create_a_potential_cors_request;
 use crate::scripting::fetching_options::ScriptFetchOptions;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -44,6 +46,7 @@ pub(crate) struct Tokenizer {
     inner: TraceableTokenizer,
 }
 
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct TraceableTokenizer(HtmlTokenizer<PrefetchSink>);
 
 impl Deref for TraceableTokenizer {
@@ -70,26 +73,30 @@ unsafe impl CustomTraceable for PrefetchSink {
 impl Tokenizer {
     pub(crate) fn new(document: &Document) -> Self {
         let global = document.global();
-        let sink = PrefetchSink {
-            document: Dom::from_ref(document),
-            pipeline_id: global.pipeline_id(),
-            webview_id: document.webview_id(),
-            base_url: RefCell::new(None),
-            document_url: document.url(),
-            referrer: global.get_referrer(),
-            referrer_policy: document.get_referrer_policy(),
-            resource_threads: document.loader().resource_threads().clone(),
-            // Initially we set prefetching to false, and only set it
-            // true after the first script tag, since that is what will
-            // block the main parser.
-            prefetching: Cell::new(false),
-            saw_external_blocking_script: Cell::new(false),
-            request_client: global.request_client(None),
-            stylesheets: RefCell::new(FxHashMap::default()),
-        };
         let options = Default::default();
-        let inner = TraceableTokenizer(HtmlTokenizer::new(sink, options));
-        Tokenizer { inner }
+        Tokenizer {
+            inner: TraceableTokenizer(HtmlTokenizer::new(
+                PrefetchSink {
+                    document: Dom::from_ref(document),
+                    pipeline_id: global.pipeline_id(),
+                    webview_id: document.webview_id(),
+                    base_url: RefCell::new(None),
+                    document_url: document.url(),
+                    referrer: global.get_referrer(),
+                    referrer_policy: document.get_referrer_policy(),
+                    resource_threads: document.loader().resource_threads().clone(),
+                    // Initially we set prefetching to false, and only set it
+                    // true after the first script tag, since that is what will
+                    // block the main parser.
+                    prefetching: Cell::new(false),
+                    saw_external_blocking_script: Cell::new(false),
+                    stylesheets: RefCell::new(FxHashMap::default()),
+                    request_client: global.request_client(None),
+                    global: global.as_traced(),
+                },
+                options,
+            )),
+        }
     }
 
     pub(crate) fn feed(&self, input: &BufferQueue) {
@@ -106,6 +113,7 @@ impl Tokenizer {
 }
 
 #[derive(JSTraceable)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PrefetchSink {
     document: Dom<Document>,
     #[no_trace]
@@ -126,6 +134,7 @@ struct PrefetchSink {
     saw_external_blocking_script: Cell<bool>,
     #[no_trace]
     request_client: RequestClient,
+    global: Dom<GlobalScope>,
     #[no_trace]
     stylesheets: RefCell<FxHashMap<PreloadKey, SpeculativeStylesheet>>,
 }
@@ -186,7 +195,7 @@ impl TokenSink for PrefetchSink {
                         .unwrap_or_default();
                     let request = script_fetch_request(
                         self.webview_id,
-                        UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
+                        ensure_blob_referenced_by_url_is_kept_alive(&self.global, url),
                         cors_setting,
                         ScriptFetchOptions {
                             referrer_policy: self.referrer_policy,
@@ -208,6 +217,12 @@ impl TokenSink for PrefetchSink {
                 TokenSinkResult::RawData(RawKind::ScriptData)
             },
             (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
+                // Lazy images are fetched on viewport proximity.
+                if let Some(loading) = self.get_attr(tag, local_name!("loading")) &&
+                    loading.value.eq_ignore_ascii_case("lazy")
+                {
+                    return TokenSinkResult::Continue;
+                }
                 if let Some(url) = self.get_url(tag, local_name!("src")) {
                     debug!("Prefetch {} {}", tag.name, url);
                     let request = create_a_potential_cors_request(

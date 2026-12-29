@@ -26,6 +26,7 @@ use style::properties::ComputedValues;
 use style::url::ComputedUrl;
 use style::values::CSSFloat;
 use style::values::computed::Content;
+use style::logical_geometry::WritingMode;
 use style::values::computed::image::Image as ComputedImage;
 use style::values::generics::counters::{GenericContentItem, GenericContentItems};
 use style::values::specified::length::LengthPercentage;
@@ -148,6 +149,7 @@ pub(crate) struct ImageInfo {
 pub(crate) struct VideoInfo {
     pub image_key: Option<ImageKey>,
     pub poster_or_src_url: Option<ServoUrl>,
+    pub frame_load_time: Option<CrossProcessInstant>,
 }
 
 #[derive(Debug, MallocSizeOf)]
@@ -518,7 +520,7 @@ impl ReplacedContents {
         let (object_fit_size, mut rect) = self.calculate_fragment_rect(style, size);
         let clip = PhysicalRect::new(PhysicalPoint::origin(), size);
 
-        let base = BaseFragment::new(self.base_fragment_info, PhysicalRect::default());
+        let base = BaseFragment::new(self.base_fragment_info, PhysicalSize::default());
         let logical_rect = |rect| {
             LogicalRect::from_physical(
                 rect,
@@ -572,7 +574,7 @@ impl ReplacedContents {
                         image_key: video_info.image_key,
                         showing_broken_image_icon: false,
                         url: video_info.poster_or_src_url.clone(),
-                        load_time: None,
+                        load_time: video_info.frame_load_time,
                         natural_width: self.natural_size.width,
                         natural_height: self.natural_size.height,
                         selected: self.selected.clone(),
@@ -702,6 +704,7 @@ impl ReplacedContents {
         &self,
         style: &ComputedValues,
         padding_border_sums: &LogicalVec2<Au>,
+        target_writing_mode: WritingMode,
     ) -> Option<AspectRatio> {
         if matches!(self.kind, ReplacedContentKind::Audio) {
             // This isn't specified, but other browsers don't support `aspect-ratio` on `<audio>`.
@@ -714,9 +717,13 @@ impl ReplacedContents {
             // Note that the broken image icon *does* affect the content size of the image
             // though as we want the image to be as big as the icon if the size was not specified
             // in the style.
-            style.preferred_aspect_ratio(None, padding_border_sums)
+            style.preferred_aspect_ratio(None, padding_border_sums, target_writing_mode)
         } else {
-            style.preferred_aspect_ratio(self.natural_size.ratio, padding_border_sums)
+            style.preferred_aspect_ratio(
+                self.natural_size.ratio,
+                padding_border_sums,
+                target_writing_mode,
+            )
         }
     }
 
@@ -736,22 +743,23 @@ impl ReplacedContents {
     /// Combine natural dimensions with the default object size, disregarding
     /// any specified dimensions.
     /// <https://drafts.csswg.org/css-images-3/#default-object-size>
-    fn fallback_size(&self, style: &ComputedValues) -> LogicalVec2<Au> {
+    fn fallback_size(&self, style: &ComputedValues, target_writing_mode: WritingMode) -> LogicalVec2<Au> {
         let zoom = style.effective_zoom.value();
         let size = self.zoomed_natural_size(style);
         let size = PhysicalSize::new(
             size.width.unwrap_or_else(|| Au::from_px(300).scale_by(zoom)),
             size.height.unwrap_or_else(|| Au::from_px(150).scale_by(zoom)),
         );
-        LogicalVec2::from_physical_size(&size, style.writing_mode)
+        LogicalVec2::from_physical_size(&size, target_writing_mode)
     }
 
     pub(crate) fn logical_natural_sizes(
         &self,
         style: &ComputedValues,
+        target_writing_mode: WritingMode,
     ) -> LogicalVec2<Option<Au>> {
         let size = self.zoomed_natural_size(style);
-        if style.writing_mode.is_horizontal() {
+        if target_writing_mode.is_horizontal() {
             LogicalVec2 {
                 inline: size.width,
                 block: size.height,
@@ -774,22 +782,22 @@ impl ReplacedContents {
         layout_context: &LayoutContext,
         containing_block_for_children: &ContainingBlock,
         preferred_aspect_ratio: Option<AspectRatio>,
+        target_writing_mode: WritingMode,
         base: &LayoutBoxBase,
         lazy_block_size: &LazySize,
     ) -> IndependentFormattingContextLayoutResult {
-        let writing_mode = base.style.writing_mode;
         let inline_size = containing_block_for_children.inline_size();
         let content_block_size = self.content_size(
             LogicalAxis::Block,
             preferred_aspect_ratio,
             &|| SizeConstraint::Definite(inline_size),
-            &|| self.fallback_size(&base.style).block,
+            &|| self.fallback_size(&base.style, target_writing_mode).block,
         );
         let size = LogicalVec2 {
             inline: inline_size,
             block: lazy_block_size.resolve(|| content_block_size),
         }
-        .to_physical_size(writing_mode);
+        .to_physical_size(target_writing_mode);
         IndependentFormattingContextLayoutResult {
             baselines: Default::default(),
             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
@@ -798,11 +806,7 @@ impl ReplacedContents {
             // The result doesn't depend on `containing_block_for_children.size.block`,
             // but it depends on `lazy_block_size`, which is probably tied to that.
             depends_on_block_constraints: true,
-            fragments: FragmentChildren::Logical(self.make_fragments(
-                layout_context,
-                &base.style,
-                size,
-            )),
+            fragments: FragmentChildren(self.make_fragments(layout_context, &base.style, size)),
             specific_layout_info: None,
         }
     }
@@ -828,7 +832,7 @@ impl ComputeInlineContentSizes for ReplacedContents {
             LogicalAxis::Inline,
             constraint_space.preferred_aspect_ratio,
             &|| constraint_space.maybe_quirky_block_size,
-            &|| self.fallback_size(constraint_space.style).inline,
+            &|| self.fallback_size(constraint_space.style, constraint_space.containing_block_writing_mode).inline,
         );
         InlineContentSizesResult {
             sizes: inline_content_size.into(),

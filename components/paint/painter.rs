@@ -11,7 +11,7 @@ use crossbeam_channel::Sender;
 use dpi::PhysicalSize;
 use embedder_traits::{
     InputEvent, InputEventAndId, InputEventId, InputEventResult, PaintHitTestResult,
-    ScreenshotCaptureError, Scroll, ViewportDetails, WebViewPoint, WebViewRect,
+    ScreenshotCaptureError, Scroll, TouchAction, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Point2D, Rect, Scale, Size2D};
 use gleam::gl::RENDERER;
@@ -41,19 +41,20 @@ use servo_geometry::DeviceIndependentPixel;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 use webrender::{
-    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks, SceneBuilderHooks,
-    ShaderPrecacheFlags, Transaction, UploadMethod,
+    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks, ResourceUpdate,
+    SceneBuilderHooks, ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
-    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
+    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
+    WorldPoint,
 };
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
-    DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
-    FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
-    ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
-    PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
-    SpaceAndClipInfo, SpatialId, TransformStyle,
+    DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceKey,
+    FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData, ImageKey,
+    NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey,
+    PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo,
+    SpatialId, TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
@@ -283,7 +284,7 @@ impl Painter {
             rendering_context,
             needs_repaint: Cell::default(),
             pending_frames: Default::default(),
-            screenshot_taker: Default::default(),
+            screenshot_taker: ScreenshotTaker::new(paint.pending_callbacks.clone()),
             refresh_driver,
             animation_refresh_driver_observer,
             webrender_renderer: Some(webrender_renderer),
@@ -631,6 +632,7 @@ impl Painter {
                     pipeline_id,
                     point_in_viewport: Point2D::from_untyped(item.point_in_viewport.to_untyped()),
                     external_scroll_id,
+                    touch_action: TouchAction::decode(item.tag.1),
                 }
             })
             .collect()
@@ -657,7 +659,7 @@ impl Painter {
                 }
                 Some(PropertyValue {
                     key: webview_renderer.pinch_zoom_property_binding_key(),
-                    value: webview_renderer.root_transform(),
+                    value: webview_renderer.pinch_zoom_transform(),
                 })
             })
             .collect();
@@ -699,15 +701,28 @@ impl Painter {
                 continue;
             };
 
-            let transform = webview_renderer.root_transform();
-            let property_binding = PropertyBinding::Binding(
-                webview_renderer.pinch_zoom_property_binding_key(),
-                transform,
-            );
-
-            let webview_reference_frame = builder.push_reference_frame(
+            let hidpi_scale = webview_renderer
+                .device_pixels_per_page_pixel_not_including_pinch_zoom()
+                .get();
+            let hidpi_scale_reference_frame = builder.push_reference_frame(
                 LayoutPoint::zero(),
                 root_reference_frame,
+                TransformStyle::Flat,
+                PropertyBinding::Value(LayoutTransform::scale(hidpi_scale, hidpi_scale, 1.0)),
+                ReferenceFrameKind::Transform {
+                    is_2d_scale_translation: true,
+                    should_snap: true,
+                    paired_with_perspective: false,
+                },
+            );
+
+            let property_binding = PropertyBinding::Binding(
+                webview_renderer.pinch_zoom_property_binding_key(),
+                webview_renderer.pinch_zoom_transform(),
+            );
+            let webview_reference_frame = builder.push_reference_frame(
+                LayoutPoint::zero(),
+                hidpi_scale_reference_frame,
                 TransformStyle::Flat,
                 property_binding,
                 ReferenceFrameKind::Transform {
@@ -951,7 +966,7 @@ impl Painter {
         self.send_transaction(txn);
     }
 
-    pub(crate) fn scroll_node_by_delta(
+    pub(crate) fn scroll_node_to_offset(
         &mut self,
         webview_id: WebViewId,
         pipeline_id: WebRenderPipelineId,
@@ -1117,9 +1132,11 @@ impl Painter {
     }
 
     pub(crate) fn generate_frame_for_script(&mut self) {
+        // If canvas images for this rendering update are still in flight,
+        // return and let `update_images` generate the frame.
         self.frame_delayer.set_pending_frame(true);
 
-        if !self.frame_delayer.needs_new_frame() {
+        if !self.frame_delayer.ready_to_generate_frame() {
             return;
         }
 
@@ -1200,7 +1217,7 @@ impl Painter {
             }
         }
 
-        if self.frame_delayer.needs_new_frame() {
+        if self.frame_delayer.ready_to_generate_frame() {
             self.frame_delayer.set_pending_frame(false);
             self.generate_frame(&mut txn, RenderReasons::SCENE);
             let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
@@ -1234,8 +1251,13 @@ impl Painter {
         data: Arc<GenericSharedMemory>,
         index: u32,
     ) {
+        // In single process mode, this avoids a copy, as it only clones the
+        // GenericSharedMemory which has cheap clones.
+        let data = Arc::unwrap_or_clone(data).into_arc_vec();
         let mut transaction = Transaction::new();
-        transaction.add_raw_font(font_key, (**data).into(), index);
+        transaction.update_resources(vec![ResourceUpdate::AddFont(webrender::AddFont::Raw(
+            font_key, data, index,
+        ))]);
         self.send_transaction(transaction);
     }
 
@@ -1250,8 +1272,8 @@ impl Painter {
         instance_key: FontInstanceKey,
         font_key: FontKey,
         size: f32,
-        flags: FontInstanceFlags,
-        platform_options: FontInstancePlatformOptions,
+        font_instance_options: FontInstanceOptions,
+        font_instance_platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
     ) {
         let variations = if pref!(layout_css_font_variations_enabled) {
@@ -1262,16 +1284,12 @@ impl Painter {
 
         let mut transaction = Transaction::new();
 
-        let font_instance_options = FontInstanceOptions {
-            flags,
-            ..Default::default()
-        };
         transaction.add_font_instance(
             instance_key,
             font_key,
             size,
             Some(font_instance_options),
-            Some(platform_options),
+            Some(font_instance_platform_options),
             variations,
         );
 
@@ -1329,6 +1347,8 @@ impl Painter {
     }
 
     pub(crate) fn remove_webview(&mut self, webview_id: WebViewId) {
+        self.screenshot_taker
+            .fail_requests_for_removed_webview(webview_id);
         let Some(webview_renderer) = self.webview_renderers.remove(&webview_id) else {
             warn!("Tried removing unknown WebView: {webview_id:?}");
             return;
@@ -1652,7 +1672,10 @@ impl FrameDelayer {
         self.waiting_pipelines.insert(pipeline_id);
     }
 
-    pub(crate) fn needs_new_frame(&self) -> bool {
+    /// Whether it is time to request WebRender to build a frame. This is true
+    /// when there is a frame pending to generate and the `Painter` is not waiting on
+    /// any pending canvas results.
+    pub(crate) fn ready_to_generate_frame(&self) -> bool {
         self.pending_frame && self.pending_canvas_images.is_empty()
     }
 

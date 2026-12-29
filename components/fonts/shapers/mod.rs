@@ -4,84 +4,23 @@
 
 use app_units::Au;
 use euclid::default::Point2D;
-use fonts_traits::FontFaceRuleInfo;
 use fonts_traits::tag::{
     AFRC, CALT, CLIG, CWSH, DLIG, FRAC, FWID, HIST, HLIG, JP04, JP78, JP83, JP90, KERN, LIGA, LNUM,
-    NALT, ONUM, ORDN, ORNM, PNUM, PWID, RUBY, SALT, SMPL, SUBS, SUPS, SWSH, TNUM, TRAD, ZERO,
+    NALT, ONUM, ORDN, ORNM, PNUM, PWID, RUBY, SALT, SMCP, SMPL, SUBS, SUPS, SWSH, TNUM, TRAD, VKRN,
+    ZERO,
 };
 use read_fonts::types::Tag;
-use rustc_hash::FxHashMap;
+use skrifa::GlyphId;
+use smallvec::SmallVec;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
-use style::values::computed::{FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric};
+use style::values::computed::{
+    FontVariantCaps, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
+};
 
-use crate::{GlyphId, ShapingFlags, ShapingOptions};
+use crate::{Font, ShapingFlags, ShapingOptions};
 
-#[cfg(all(not(feature = "harfbuzz"), not(feature = "harfrust")))]
-compile_error!(
-    "No shaping backend enabled. At least one of the 'harfrust' or 'harfbuzz' features must be enabled on the servo-fonts crate"
-);
-
-#[cfg(feature = "harfbuzz")]
-mod harfbuzz;
-#[cfg(feature = "harfbuzz")]
-pub(crate) use harfbuzz::Shaper as HarfBuzzShaper;
-
-#[cfg(feature = "harfrust")]
 mod harfrust;
-#[cfg(feature = "harfrust")]
-pub(crate) use harfrust::Shaper as HarfRustShaper;
-
-#[cfg(all(feature = "harfbuzz", feature = "harfrust"))]
-mod compare;
-// Configure default shaper (actually used)
-#[cfg(all(feature = "harfbuzz", not(feature = "harfrust")))]
-pub(crate) use HarfBuzzShaper as Shaper;
-#[cfg(all(not(feature = "harfbuzz"), feature = "harfrust"))]
-pub(crate) use HarfRustShaper as Shaper;
-#[cfg(all(feature = "harfbuzz", feature = "harfrust"))]
-pub(crate) use compare::Shaper as CompareShaper;
-#[cfg(all(feature = "harfbuzz", feature = "harfrust"))]
-pub(crate) use dynamic::DynShaper as Shaper;
-
-#[cfg(all(feature = "harfbuzz", feature = "harfrust"))]
-mod dynamic {
-    use super::Tag;
-    use crate::{Font, ShapedText, ShapingOptions};
-
-    pub(crate) enum DynShaper {
-        HarfRust(super::HarfRustShaper),
-        HarfBuzz(super::HarfBuzzShaper),
-        Compare(super::CompareShaper),
-    }
-
-    impl DynShaper {
-        pub(crate) fn new(font: &Font) -> Self {
-            match servo_config::pref!(fonts_shaping_backend).as_ref() {
-                "" | "harfrust" => Self::HarfRust(super::HarfRustShaper::new(font)),
-                "harfbuzz" => Self::HarfBuzz(super::HarfBuzzShaper::new(font)),
-                "compare" => Self::Compare(super::CompareShaper::new(font)),
-
-                pref => {
-                    panic!("Invalid shaper {pref}. Must be 'harfrust', 'harfbuzz', or 'compare'.")
-                },
-            }
-        }
-
-        pub fn shape_text(
-            &self,
-            font: &Font,
-            text: &str,
-            options: &ShapingOptions,
-            font_features: &[(Tag, u32)],
-        ) -> ShapedText {
-            match self {
-                Self::HarfRust(shaper) => shaper.shape_text(font, text, options, font_features),
-                Self::HarfBuzz(shaper) => shaper.shape_text(font, text, options, font_features),
-                Self::Compare(shaper) => shaper.shape_text(font, text, options, font_features),
-            }
-        }
-    }
-}
+pub(crate) use harfrust::Shaper;
 
 /// The highest acceptable value for `styleset` values in `font-variant-alternates`.
 ///
@@ -96,9 +35,9 @@ const HIGHEST_DEFINED_STYLESET_INDEX: u32 = 20;
 /// > OpenType currently defines cv01 through cv99
 const HIGHEST_DEFINED_CHARACTER_VARIANT_INDEX: u32 = 99;
 
-/// Utility function to convert a `unicode_script::Script` enum into the corresponding `c_uint` tag that
-/// harfbuzz uses to represent unicode scipts.
-fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
+/// Utility function to convert a `unicode_script::Script` enum into the corresponding [`Tag`] that
+/// HarfRust uses to represent Unicode scripts.
+pub(crate) fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> Tag {
     let bytes: [u8; 4] = match script {
         unicode_script::Script::Unknown => *b"Zzzz",
         _ => {
@@ -107,7 +46,7 @@ fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
         },
     };
 
-    u32::from_be_bytes(bytes)
+    Tag::new(&bytes)
 }
 
 #[derive(Debug, PartialEq)]
@@ -140,13 +79,16 @@ pub(crate) trait GlyphShapingResult {
 /// The order of precedence for resolving font-specific font feature properties is specified in
 /// <https://drafts.csswg.org/css-fonts-4/#apply-font-matching-variations>.
 pub(crate) fn compute_used_font_features(
+    font: &Font,
     options: &ShapingOptions,
-    font_face_rule: Option<&FontFaceRuleInfo>,
 ) -> impl Iterator<Item = (Tag, u32)> {
-    let mut features = FxHashMap::default();
+    let template = font.template.borrow();
+    let font_face_rule = template.font_face_rule.as_deref();
+    let mut features: SmallVec<[(Tag, u32); 8]> = SmallVec::new();
 
-    let mut add_feature = |tag, value| {
-        features.entry(tag).insert_entry(value);
+    let mut add_feature = |tag, value| match features.iter_mut().find(|(set, _)| *set == tag) {
+        Some(feature) => feature.1 = value,
+        None => features.push((tag, value)),
     };
 
     // Step 1. Font features enabled by default are applied, including features required
@@ -173,6 +115,10 @@ pub(crate) fn compute_used_font_features(
     // Step 10. Font features implied by the value of the font-variant property,
     // the related font-variant subproperties and any other CSS property that uses
     // OpenType features (e.g. the font-kerning property) are applied.
+    if font.descriptor.variant == FontVariantCaps::SmallCaps {
+        add_feature(SMCP, 1);
+    }
+
     if options.ligatures == FontVariantLigatures::NONE {
         add_feature(LIGA, 0);
         add_feature(CLIG, 0);
@@ -359,6 +305,7 @@ pub(crate) fn compute_used_font_features(
         .contains(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG)
     {
         add_feature(KERN, 0);
+        add_feature(VKRN, 0);
     }
 
     // Step 13. Font features implied by the value of font-feature-settings property are applied.

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bytes::{BufMut, Bytes, BytesMut};
 use content_security_policy::CspList;
 use crossbeam_channel::Sender;
 #[cfg(feature = "devtools")]
@@ -59,9 +60,11 @@ use script_bindings::settings_stack::run_a_script;
 use servo_base::generic_channel;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
 use servo_base::id::{
-    BlobId, BroadcastChannelRouterId, MessagePortId, MessagePortRouterId, PipelineId,
-    ServiceWorkerId, ServiceWorkerRegistrationId, TEST_WEBVIEW_ID, WebViewId,
+    BlobId, BroadcastChannelRouterId, BrowsingContextId, MessagePortId, MessagePortRouterId,
+    PipelineId, ServiceWorkerId, ServiceWorkerRegistrationId, TEST_WEBVIEW_ID, WebViewId,
 };
+#[cfg(feature = "webgl")]
+use servo_canvas_traits::webgl::WebGLChan;
 use servo_config::pref;
 use servo_constellation_traits::{
     BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
@@ -70,6 +73,7 @@ use servo_constellation_traits::{
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
+use storage_traits::client_storage::connection::ClientStorageConnection;
 use strum::VariantArray;
 use timers::{TimerEventRequest, TimerId};
 use uuid::Uuid;
@@ -164,7 +168,6 @@ use crate::scripting::script_execution::{
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus, ResolvedModule};
 use crate::tasks::task_manager::TaskManager;
 use crate::tasks::task_source::SendableTaskSource;
-use crate::unminify::unminified_path;
 
 #[dom_struct]
 pub(crate) struct GlobalScope {
@@ -240,6 +243,12 @@ pub(crate) struct GlobalScope {
     #[no_trace]
     storage_threads: StorageThreads,
 
+    /// This global's connection to the client storage thread, opened on first
+    /// use.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Channels are hard"]
+    client_storage_connection: OnceCell<ClientStorageConnection>,
+
     /// <https://html.spec.whatwg.org/multipage/#concept-environment-creation-url>
     #[no_trace]
     creation_url: DomRefCell<ServoUrl>,
@@ -310,9 +319,8 @@ pub(crate) struct GlobalScope {
     /// Is considered in a secure context
     inherited_secure_context: Option<bool>,
 
-    /// Directory to store unminified scripts for this window if unminify-js
-    /// opt is enabled.
-    unminified_js_dir: Option<String>,
+    /// Whether or not to unminify all encountered JavaScript source and write the result to disk.
+    unminify_javascript: bool,
 
     /// The byte length queuing strategy size function that will be initialized once
     /// `size` getter of `ByteLengthQueuingStrategy` is called.
@@ -382,13 +390,13 @@ impl GlobalScope {
         // with environment.
         let key = self.obtain_storage_key_for_non_storage_purposes();
 
-        // Step 2: If key's origin is an opaque origin, then return failure.
+        // Step 2: If key’s origin is an opaque origin, then return failure.
         if let ImmutableOrigin::Opaque(_) = key {
             return None;
         }
 
         // Step 3: If the user has disabled storage, then return failure.
-        if !pref!(dom_indexeddb_enabled) {
+        if !pref!(storage_enabled) {
             return None;
         }
 
@@ -400,13 +408,21 @@ impl GlobalScope {
         if let Some(window) = self.downcast::<Window>() {
             return Some(window.webview_id());
         }
-        if let Some(worker) = self.downcast::<DedicatedWorkerGlobalScope>() {
+        if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
             return Some(worker.webview_id());
         }
-        if let Some(worker) = self.downcast::<SharedWorkerGlobalScope>() {
-            return Some(worker.webview_id());
+        None
+    }
+
+    /// A handle for communicating messages to the WebGL thread, if available.
+    #[cfg(feature = "webgl")]
+    pub(crate) fn webgl_chan(&self) -> Option<WebGLChan> {
+        if let Some(window) = self.downcast::<Window>() {
+            return window.webgl_chan();
         }
-        // TODO: This should only return None for ServiceWorkerGlobalScope.
+        if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
+            return worker.webgl_chan();
+        }
         None
     }
 
@@ -426,7 +442,7 @@ impl GlobalScope {
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         inherited_secure_context: Option<bool>,
         inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
-        unminify_js: bool,
+        unminify_javascript: bool,
     ) -> Self {
         let resource_threads_sender = resource_threads.sender();
         Self {
@@ -449,6 +465,7 @@ impl GlobalScope {
             in_error_reporting_mode: Default::default(),
             resource_threads,
             storage_threads,
+            client_storage_connection: OnceCell::new(),
             creation_url: DomRefCell::new(creation_url),
             top_level_creation_url: DomRefCell::new(top_level_creation_url),
             permission_state_invocation_results: Default::default(),
@@ -465,7 +482,7 @@ impl GlobalScope {
             console_group_stack: DomRefCell::new(Vec::new()),
             console_count_map: Default::default(),
             inherited_secure_context,
-            unminified_js_dir: unminify_js.then(|| unminified_path("unminified-js")),
+            unminify_javascript,
             byte_length_queuing_strategy_size_function: OnceCell::new(),
             count_queuing_strategy_size_function: OnceCell::new(),
             notification_permission_request_callback_map: Default::default(),
@@ -573,7 +590,7 @@ impl GlobalScope {
         // Step 2.9
         self.registration_map
             .borrow_mut()
-            .insert(registration_id, Dom::from_ref(&*new_registration));
+            .insert(registration_id, new_registration.as_traced());
 
         // Step 3
         new_registration
@@ -594,7 +611,7 @@ impl GlobalScope {
     /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
     pub(crate) fn update_service_worker_state(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         state: ServiceWorkerState,
         worker_id: ServiceWorkerId,
     ) {
@@ -615,6 +632,42 @@ impl GlobalScope {
         worker.upcast().fire_event(cx, atom!("statechange"));
 
         self.send_service_worker_state_update_done(worker_id);
+    }
+
+    /// Step 8 of <https://w3c.github.io/ServiceWorker/#install>
+    pub(crate) fn fire_update_found(
+        &self,
+        cx: &mut JSContext,
+        registration_id: ServiceWorkerRegistrationId,
+    ) {
+        // Step 8.1. Let registrationObjects be every ServiceWorkerRegistration
+        // object in settingsObject’s realm, whose service worker registration is registration.
+        //
+        // For dedicated workers we need to pass it on to the relevant dedicatedworker and
+        // fire the event in the globalscope there
+        //
+        // The "whose service worker registration is registration" is done as lookup in `registration_map`
+        for worker in &*self.list_auto_close_worker.borrow() {
+            if worker
+                .control_sender
+                .send(DedicatedWorkerControlMsg::ServiceWorkerUpdateFound(
+                    registration_id,
+                ))
+                .is_err()
+            {
+                warn!("Failed to forward service worker update found from globalscope to worker.");
+            }
+        }
+        let registration_objects = self.registration_map.borrow();
+
+        // Step 8.2. For each registrationObject of registrationObjects,
+        // fire an event on registrationObject named updatefound.
+        let Some(registration) = registration_objects.get(&registration_id) else {
+            return;
+        };
+        registration
+            .upcast::<EventTarget>()
+            .fire_event(cx, atom!("updatefound"));
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-object>
@@ -1087,7 +1140,7 @@ impl GlobalScope {
                                 destination.upcast(),
                                 &global,
                                 message.handle(),
-                                Some(origin.ascii_serialization().as_ref()),
+                                Some(origin.ascii_serialization()),
                                 None,
                                 ports,
                             );
@@ -1257,7 +1310,7 @@ impl GlobalScope {
                             message_event_target,
                             self,
                             message_clone.handle(),
-                            Some(origin.ascii_serialization().as_ref()),
+                            Some(origin.ascii_serialization()),
                             None,
                             ports,
                         );
@@ -1612,7 +1665,7 @@ impl GlobalScope {
 
     /// Get a slice to the inner data of a Blob,
     /// In the case of a File-backed blob, this might incur synchronous read and caching.
-    pub(crate) fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
+    pub(crate) fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Bytes, ()> {
         let parent = {
             match *self.get_blob_data(blob_id) {
                 BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
@@ -1623,7 +1676,7 @@ impl GlobalScope {
         match parent {
             Some((parent_id, rel_pos)) => self.get_blob_bytes_non_sliced(&parent_id).map(|v| {
                 let range = rel_pos.to_abs_range(v.len());
-                v.index(range).to_vec()
+                v.slice(range)
             }),
             None => self.get_blob_bytes_non_sliced(blob_id),
         }
@@ -1644,13 +1697,13 @@ impl GlobalScope {
     }
 
     /// Get bytes from a non-sliced blob
-    fn get_blob_bytes_non_sliced(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
+    fn get_blob_bytes_non_sliced(&self, blob_id: &BlobId) -> Result<Bytes, ()> {
         match *self.get_blob_data(blob_id) {
             BlobData::File(ref f) => {
                 let (buffer, is_new_buffer) = match f.get_cache() {
                     Some(bytes) => (bytes, false),
                     None => {
-                        let bytes = self.read_file(f.get_id())?;
+                        let bytes = self.read_file(f.get_id())?.into();
                         (bytes, true)
                     },
                 };
@@ -1703,10 +1756,10 @@ impl GlobalScope {
     fn get_blob_bytes_non_sliced_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
         match *self.get_blob_data(blob_id) {
             BlobData::File(ref f) => match f.get_cache() {
-                Some(bytes) => BlobResult::Bytes(bytes),
+                Some(bytes) => BlobResult::Bytes(bytes.to_vec()),
                 None => BlobResult::File(f.get_id(), f.get_size() as usize),
             },
-            BlobData::Memory(ref s) => BlobResult::Bytes(s.clone()),
+            BlobData::Memory(ref s) => BlobResult::Bytes(s.to_vec()),
             BlobData::Sliced(_, _) => panic!("This blob doesn't have a parent."),
         }
     }
@@ -1826,7 +1879,7 @@ impl GlobalScope {
     fn promote_memory_entry(
         &self,
         blob_info: &BlobInfo,
-        blob_bytes: &[u8],
+        blob_bytes: Bytes,
         set_valid: bool,
     ) -> Uuid {
         let origin = self.origin().immutable().clone();
@@ -1834,7 +1887,7 @@ impl GlobalScope {
             filename: None,
             type_string: blob_info.blob_impl.type_string(),
             size: blob_bytes.len() as u64,
-            bytes: blob_bytes.to_vec(),
+            bytes: blob_bytes,
         };
         let id = Uuid::new_v4();
         let msg = FileManagerThreadMsg::PromoteMemory(id, blob_buf, set_valid, origin);
@@ -1848,7 +1901,7 @@ impl GlobalScope {
     ///    Depending on set_valid, the returned FileID can be part of
     ///    valid or invalid Blob URL.
     pub(crate) fn promote(&self, blob_info: &mut BlobInfo, set_valid: bool) -> Uuid {
-        let mut bytes = vec![];
+        let mut bytes = Bytes::new();
 
         match blob_info.blob_impl.blob_data_mut() {
             BlobData::Sliced(_, _) => {
@@ -1859,7 +1912,7 @@ impl GlobalScope {
                     // File blobs with cached byte data (converted from Memory)
                     // need a unique UUID per URL.createObjectURL call.
                     if let Some(cached_bytes) = f.get_cache() {
-                        return self.promote_memory_entry(blob_info, &cached_bytes, true);
+                        return self.promote_memory_entry(blob_info, cached_bytes, true);
                     }
 
                     let origin = self.origin().immutable().clone();
@@ -1883,14 +1936,11 @@ impl GlobalScope {
             BlobData::Memory(bytes_in) => mem::swap(bytes_in, &mut bytes),
         };
 
-        let id = self.promote_memory_entry(blob_info, &bytes, set_valid);
+        let id = self.promote_memory_entry(blob_info, bytes.clone(), set_valid);
 
-        *blob_info.blob_impl.blob_data_mut() = BlobData::File(FileBlob::new(
-            id,
-            None,
-            Some(bytes.to_vec()),
-            bytes.len() as u64,
-        ));
+        let bytes_len = bytes.len();
+        *blob_info.blob_impl.blob_data_mut() =
+            BlobData::File(FileBlob::new(id, None, Some(bytes), bytes_len as u64));
 
         id
     }
@@ -1986,18 +2036,18 @@ impl GlobalScope {
     fn read_msg(
         receiver: profile_generic_channel::GenericReceiver<FileManagerResult<ReadFileProgress>>,
     ) -> Result<Vec<u8>, ()> {
-        let mut bytes = vec![];
+        let mut bytes = BytesMut::new();
 
         loop {
             match receiver.recv().unwrap() {
-                Ok(ReadFileProgress::Meta(mut blob_buf)) => {
-                    bytes.append(&mut blob_buf.bytes);
+                Ok(ReadFileProgress::Meta(blob_buf)) => {
+                    bytes.put(blob_buf.bytes);
                 },
-                Ok(ReadFileProgress::Partial(mut bytes_in)) => {
-                    bytes.append(&mut bytes_in);
+                Ok(ReadFileProgress::Partial(bytes_in)) => {
+                    bytes.extend_from_slice(&bytes_in);
                 },
                 Ok(ReadFileProgress::EOF) => {
-                    return Ok(bytes);
+                    return Ok(bytes.into());
                 },
                 Err(_) => return Err(()),
             }
@@ -2026,6 +2076,9 @@ impl GlobalScope {
                 join_handle: Some(join_handle),
                 control_sender,
                 context,
+                shared_worker_control: self
+                    .downcast::<WorkerGlobalScope>()
+                    .and_then(WorkerGlobalScope::shared_worker_control),
             });
     }
 
@@ -2222,6 +2275,10 @@ impl GlobalScope {
         }
     }
 
+    pub(crate) fn script_to_constellation_sender(&self) -> ScriptToConstellationSender {
+        self.script_to_constellation_sender.clone()
+    }
+
     pub(crate) fn script_to_embedder_chan(&self) -> &ScriptToEmbedderChan {
         &self.script_to_embedder_chan
     }
@@ -2326,6 +2383,9 @@ impl GlobalScope {
             return worker.image_cache();
         }
         if let Some(worker) = self.downcast::<PaintWorkletGlobalScope>() {
+            return worker.image_cache();
+        }
+        if let Some(worker) = self.downcast::<ServiceWorkerGlobalScope>() {
             return worker.image_cache();
         }
         unreachable!();
@@ -2535,13 +2595,6 @@ impl GlobalScope {
         // Step 2. Let errorInfo be the result of extracting error information from exception.
         let error_info = ErrorInfo::from_value(cx, error);
 
-        // Step 3. Let script be a script found in an implementation-defined way, or null.
-        // This should usually be the running script (most notably during run a classic script).
-        // Step 4. If script is a classic script and script's muted errors is true, then set
-        // errorInfo[error] to null, errorInfo[message] to "Script error.", errorInfo[filename]
-        // to the empty string, errorInfo[lineno] to 0, and errorInfo[colno] to 0.
-        // Note: This is handled in 'run_a_classic_script'.
-
         // Step 5. If omitError is true, then set errorInfo[error] to null.
         //
         // `omitError` defaults to `false`
@@ -2584,6 +2637,24 @@ impl GlobalScope {
 
         // Step 1. Let notHandled be true.
         let mut not_handled = true;
+
+        // Step 3. Let script be a script found in an implementation-defined way, or null.
+        // This should usually be the running script (most notably during run a classic script).
+        //
+        // Step 4. If script is a classic script and script's muted errors is true, then set
+        // errorInfo[error] to null, errorInfo[message] to "Script error.", errorInfo[filename]
+        // to the empty string, errorInfo[lineno] to 0, and errorInfo[colno] to 0.
+        let (error_info, value) = if error_info.muted {
+            (
+                ErrorInfo {
+                    message: String::from("Script error."),
+                    ..Default::default()
+                },
+                HandleValue::null(),
+            )
+        } else {
+            (error_info, value)
+        };
 
         // Step 6. If global is not in error reporting mode:
         if !self.in_error_reporting_mode.get() {
@@ -2657,6 +2728,34 @@ impl GlobalScope {
         &self.storage_threads
     }
 
+    /// Close this global's connection to the client storage thread, if it was
+    /// opened, so that the client storage thread can release what it keeps for
+    /// it right away. Requests already sent still get their responses.
+    pub(crate) fn close_client_storage_connection(&self) {
+        if let Some(connection) = self.client_storage_connection.get() {
+            connection.close();
+        }
+    }
+
+    /// Get this global's connection to the client storage thread, opening it
+    /// on first use. Returns `None` if this global can't obtain a storage key.
+    ///
+    /// The constellation checks this global's origin before handing the
+    /// connection over to the client storage thread. If it refuses, requests
+    /// on the connection fail.
+    pub(crate) fn client_storage_connection(&self) -> Option<&ClientStorageConnection> {
+        let origin = self.obtain_storage_key()?;
+        let connection = self.client_storage_connection.get_or_init(|| {
+            let (connection, client) =
+                ClientStorageConnection::new().expect("Could not create a storage connection");
+            let _ = self.script_to_constellation_chan().send(
+                ScriptToConstellationMessage::NewClientStorageConnection(origin, client),
+            );
+            connection
+        });
+        Some(connection)
+    }
+
     /// A sender to the event loop of this global scope. This either sends to the Worker event loop
     /// or the ScriptThread event loop in the case of a `Window`. This can be `None` for dedicated
     /// workers that are not currently handling a message.
@@ -2690,6 +2789,19 @@ impl GlobalScope {
         }
     }
 
+    pub(crate) fn browsing_context_id(&self) -> BrowsingContextId {
+        if let Some(window) = self.downcast::<Window>() {
+            window.window_proxy().browsing_context_id()
+        } else if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
+            worker.browsing_context_id()
+        } else {
+            unreachable!(
+                "Tried to access browsing context id for incompatible \
+                 GlobalScope (PaintWorklet or DissimilarOriginWindow)"
+            );
+        }
+    }
+
     /// Evaluate JS code on this global scope.
     #[expect(unsafe_code)]
     pub(crate) fn evaluate_js_on_global(
@@ -2702,7 +2814,7 @@ impl GlobalScope {
     ) -> Result<(), JavaScriptEvaluationError> {
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
             let url = self.api_base_url();
-            let fetch_options = ScriptFetchOptions::default_classic_script();
+            let fetch_options = ScriptFetchOptions::default();
 
             let mut script_options = ScriptOptions::empty();
             script_options.set(ScriptOptions::ReturnsAValue, rval.is_some());
@@ -3167,12 +3279,8 @@ impl GlobalScope {
         );
     }
 
-    pub(crate) fn unminify_js(&self) -> bool {
-        self.unminified_js_dir.is_some()
-    }
-
-    pub(crate) fn unminified_js_dir(&self) -> Option<String> {
-        self.unminified_js_dir.clone()
+    pub(crate) fn unminify_javascript(&self) -> bool {
+        self.unminify_javascript
     }
 
     pub(crate) fn set_byte_length_queuing_strategy_size(&self, function: RootedCallback<Function>) {
@@ -3258,7 +3366,7 @@ impl GlobalScope {
     pub(crate) fn add_module_to_resolved_module_set(
         &self,
         base_url: &str,
-        specifier: &str,
+        specifier: Cow<'_, str>,
         specifier_url: Option<ServoUrl>,
     ) {
         // Step 1. Let global be settingsObject's global object.
@@ -3268,7 +3376,7 @@ impl GlobalScope {
             // set to serializedBaseURL, specifier set to normalizedSpecifier, and specifier as
             // a URL set to asURL.
             let record =
-                ResolvedModule::new(base_url.to_owned(), specifier.to_owned(), specifier_url);
+                ResolvedModule::new(base_url.to_owned(), specifier.into_owned(), specifier_url);
             // Step 4. Append record to global's resolved module set.
             self.resolved_module_set.borrow_mut().insert(record);
         }

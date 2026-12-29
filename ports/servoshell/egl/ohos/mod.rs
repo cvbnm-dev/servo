@@ -246,7 +246,7 @@ fn init_app(
 
     let resource_dir = PathBuf::from(&options.resource_dir).join("servo");
     debug!("Resources are located at: {:?}", resource_dir);
-    resources::set_resource_dir(resource_dir.clone());
+    crate::resources::set_resource_dir(resource_dir.clone());
 
     let args = options
         .commandline_args
@@ -256,7 +256,7 @@ fn init_app(
 
     let config_dir = PathBuf::from(&native_values.cache_dir).join("servo");
     debug!("Configs are located at: {:?}", config_dir);
-    let _ = crate::prefs::DEFAULT_CONFIG_DIR
+    let _ = crate::prefs::APPLICATION_FILES_DIRECTORY
         .set(config_dir.clone())
         .inspect_err(|e| {
             warn!(
@@ -266,7 +266,7 @@ fn init_app(
         });
 
     // Ensure cache dir exists before copy `prefs.json`
-    let _ = crate::prefs::default_config_dir().inspect(|path| {
+    let _ = crate::prefs::default_config_directory().inspect(|path| {
         if !path.exists() {
             fs::create_dir_all(path).unwrap_or_else(|e| {
                 log::error!("Failed to create config directory at {:?}: {:?}", path, e)
@@ -464,8 +464,7 @@ impl ServoAction {
         }
     }
 
-    // todo: consider making this take `self`, so we don't need to needlessly clone.
-    fn do_action(&self, servo: &Rc<App>) {
+    fn do_action(self, servo: &Rc<App>) {
         use ServoAction::*;
         if !(matches!(self, ServoAction::Vsync(_)) || matches!(self, ServoAction::WakeUp)) {
             trace!("ACTION {:?}", self);
@@ -482,17 +481,17 @@ impl ServoAction {
                 x,
                 y,
                 pointer_id,
-            } => Self::dispatch_touch_event(servo, *kind, *x, *y, *pointer_id),
-            KeyEvent(k) => servo.key_event(k.clone()),
-            InsertText(text) => servo.ime_insert_text(text.clone()),
+            } => Self::dispatch_touch_event(servo, kind, x, y, pointer_id),
+            KeyEvent(k) => servo.key_event(k),
+            InsertText(text) => servo.ime_insert_text(text),
             ImeDeleteForward(len) => {
-                for _ in 0..*len {
+                for _ in 0..len {
                     servo.key_down(Key::Named(NamedKey::Delete));
                     servo.key_up(Key::Named(NamedKey::Delete));
                 }
             },
             ImeDeleteBackward(len) => {
-                for _ in 0..*len {
+                for _ in 0..len {
                     servo.key_down(Key::Named(NamedKey::Backspace));
                     servo.key_up(Key::Named(NamedKey::Backspace));
                 }
@@ -506,22 +505,22 @@ impl ServoAction {
                 servo.ime_dismissed();
             },
             Vsync(window_id) => {
-                servo.notify_vsync(*window_id);
+                servo.notify_vsync(window_id);
             },
             Resize {
                 window_id,
                 width,
                 height,
             } => {
-                if let Some(window) = servo.state.window(*window_id) {
+                if let Some(window) = servo.state.window(window_id) {
                     servo.resize_window(
                         &window,
-                        Rect::new(Point2D::origin(), Size2D::new(*width, *height)),
+                        Rect::new(Point2D::origin(), Size2D::new(width, height)),
                     )
                 }
             },
             FocusWindow(window_id) => {
-                let Some(window) = servo.state.window(*window_id) else {
+                let Some(window) = servo.state.window(window_id) else {
                     error!("Could not find window {window_id:?} to focus");
                     return;
                 };
@@ -552,11 +551,11 @@ impl ServoAction {
                     window_handle,
                     viewport_rect,
                     hidpi_factor,
-                    *window_id,
+                    window_id,
                 );
             },
             CloseWindow(window_id) => {
-                if let Some(window) = servo.state.window(*window_id) {
+                if let Some(window) = servo.state.window(window_id) {
                     window.schedule_close();
                 } else {
                     warn!("Window is already closed.");
@@ -564,7 +563,7 @@ impl ServoAction {
                 servo.spin_event_loop();
             },
             SurfaceDestroyed(window_id, done_sender) => {
-                if let Some(window) = servo.state.window(*window_id) {
+                if let Some(window) = servo.state.window(window_id) {
                     servo.pause_painting_in_window(&window);
                 }
                 let _ = done_sender.send(());
@@ -908,7 +907,7 @@ static LOGGER: LazyLock<hilog::Logger> = LazyLock::new(|| {
         "script::dom::bindings::error",
         "script::dom::console",
         // Show GL errors by default.
-        "servo_canvas::webgl_thread",
+        "webgl::webgl_thread",
         "paint::paint",
         "paint::touch",
         "servo_constellation::constellation",

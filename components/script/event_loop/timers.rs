@@ -15,10 +15,8 @@ use deny_public_fields::DenyPublicFields;
 use embedder_traits::navigation_observation::{Timer, Work, timer, work};
 use js::context::JSContext;
 use js::jsapi::Heap;
-use js::jsval::{JSVal, UndefinedValue};
+use js::jsval::JSVal;
 use js::rust::HandleValue;
-use js::rust::wrappers2::JS_GetScriptedCallerPrivate;
-use net_traits::request::ParserMetadata;
 use rustc_hash::FxHashMap;
 use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
@@ -27,7 +25,6 @@ use script_bindings::trace::RootedTraceableBox;
 use serde::{Deserialize, Serialize};
 use servo_base::id::PipelineId;
 use servo_config::pref;
-use servo_url::ServoUrl;
 use timers::{BoxedTimerCallback, TimerEventRequest};
 
 use crate::dom::bindings::callback::ExceptionHandling::Report;
@@ -50,9 +47,10 @@ use crate::dom::types::Window;
 use crate::dom::xmlhttprequest::XHRTimeoutCallback;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::runtime::script_runtime::IntroductionType;
-use crate::scripting::fetching_options::ScriptFetchOptions;
+use crate::scripting::fetching_options::{
+    BaseScript, ScriptFetchOptions, active_script_fetch_info,
+};
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
-use crate::scripting::script_module::module_script_from_reference_private;
 use crate::tasks::task_source::SendableTaskSource;
 
 type TimerKey = i32;
@@ -86,6 +84,10 @@ pub(crate) struct OneshotTimers {
     js_timers: JsTimers,
     next_timer_handle: Cell<OneshotTimerHandle>,
     timers: DomRefCell<VecDeque<OneshotTimer>>,
+    /// We need to keep all due timer callbacks of the same batch so that
+    /// `unschedule_callback` can find them during `clearTimeout`. It's step 9.2
+    /// of <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
+    due_timers: DomRefCell<VecDeque<OneshotTimer>>,
     suspended_since: Cell<Option<Instant>>,
     /// Initially 0, increased whenever the associated document is reactivated
     /// by the amount of ms the document was inactive. The current time can be
@@ -294,6 +296,7 @@ impl OneshotTimers {
             runsteps_queues: Default::default(),
             next_runsteps_key: Cell::new(1),
             runsteps_start_seq: Cell::new(0),
+            due_timers: DomRefCell::new(VecDeque::new()),
         }
     }
 
@@ -442,11 +445,24 @@ impl OneshotTimers {
         let was_next = self.is_next_timer(handle);
 
         self.timers.borrow_mut().retain(|t| t.data.handle != handle);
+        self.due_timers
+            .borrow_mut()
+            .retain(|t| t.data.handle != handle);
 
         if was_next {
             self.invalidate_expected_event_id();
             self.schedule_timer_call();
         }
+    }
+
+    /// Takes the first due timer from the front and returns it rooted. `None`
+    /// if there are no more callbacks. This way the callback remains accounted
+    /// for until it runs and a `clearTimeout` can unschedule it if it did not
+    /// run yet.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    fn take_and_root_next_timer(&self, cx: &JSContext) -> Option<RootedOneshotTimer> {
+        let timer = self.due_timers.borrow_mut().pop_front()?;
+        Some(timer.root(cx))
     }
 
     fn is_next_timer(&self, handle: OneshotTimerHandle) -> bool {
@@ -480,25 +496,27 @@ impl OneshotTimers {
 
         // select timers to run to prevent firing timers
         // that were installed during fire of another timer
-        let timers_to_run = {
+        {
             let mut timers = self.timers.borrow_mut();
-            let mut timers_to_run = Vec::with_capacity(timers.len());
+            let mut due_timers = self.due_timers.borrow_mut();
             loop {
                 if timers.is_empty() || timers.back().unwrap().data.scheduled_for > base_time {
                     break;
                 }
 
-                timers_to_run.push(timers.pop_back().unwrap().root(cx));
+                due_timers.push_back(timers.pop_back().unwrap());
             }
-            timers_to_run
-        };
+        }
 
-        for timer in timers_to_run {
+        // A callback can cancel a timer from the same batch, so we take one at
+        // a time.
+        while let Some(timer) = self.take_and_root_next_timer(cx) {
             // Since timers can be coalesced together inside a task,
             // this loop can keep running, including after an interrupt of the JS,
             // and prevent a clean-shutdown of a JS-running thread.
             // This check prevents such a situation.
             if !self.global_scope.can_continue_running() {
+                self.due_timers.borrow_mut().clear();
                 return;
             }
             // Steps 9.2 and 9.3. An earlier callback can clear a timer after it was
@@ -779,10 +797,10 @@ pub(crate) enum TimerCallback {
     FunctionTimerCallback(RootedCallback<Function>),
 }
 
-#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 enum InternalTimerCallback {
-    StringTimerCallback(TracedDOMString, InitiatingScriptFetchInfo),
+    StringTimerCallback(TracedDOMString, #[no_trace] Option<BaseScript>),
     FunctionTimerCallback(
         TracedCallback<Function>,
         #[ignore_malloc_size_of = "mozjs"] Rc<Box<[Heap<JSVal>]>>,
@@ -790,7 +808,7 @@ enum InternalTimerCallback {
 }
 
 pub(crate) enum RootedInternalTimerCallback {
-    StringTimerCallback(DOMString, InitiatingScriptFetchInfo),
+    StringTimerCallback(DOMString, Option<BaseScript>),
     FunctionTimerCallback(
         RootedCallback<Function>,
         RootedTraceableBox<Rc<Box<[Heap<JSVal>]>>>,
@@ -866,7 +884,7 @@ impl JsTimers {
                     &sink,
                 )?;
 
-                let initiating_script_fetch_info = active_script_fetch_info(cx, global);
+                let initiating_script_fetch_info = active_script_fetch_info(cx);
 
                 // Step 9.6.3. Perform EnsureCSPDoesNotBlockStringCompilation(realm, « », handler, handler, timer, « », handler).
                 // If this throws an exception, catch it, report it for global, and abort these steps.
@@ -1035,10 +1053,10 @@ fn invoke_js_timer(
 
             // Note: the steps to retrieve *fetch options* and *base URL* are performed in
             // `active_script_fetch_info`.
-            let InitiatingScriptFetchInfo {
-                fetch_options,
-                base_url,
-            } = fetch_info.clone();
+            let (base_url, fetch_options) = fetch_info.as_ref().map_or_else(
+                || (global.api_base_url(), ScriptFetchOptions::default()),
+                |info| (info.base_url.clone(), info.options.clone()),
+            );
 
             // Step 9.6.8. Let script be the result of creating a classic script given handler,
             // settings object, base URL, and fetch options.
@@ -1169,60 +1187,5 @@ impl TimerListener {
     fn into_callback(self) -> BoxedTimerCallback {
         let timer_event = TimerEvent(self.source, self.id);
         Box::new(move || self.handle(timer_event))
-    }
-}
-
-#[derive(Clone, JSTraceable, MallocSizeOf)]
-pub(crate) struct InitiatingScriptFetchInfo {
-    #[no_trace]
-    fetch_options: ScriptFetchOptions,
-    #[no_trace]
-    base_url: ServoUrl,
-}
-
-#[expect(unsafe_code)]
-/// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
-fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> InitiatingScriptFetchInfo {
-    rooted!(&in(cx) let mut value = UndefinedValue());
-    unsafe { JS_GetScriptedCallerPrivate(cx, value.handle_mut()) };
-
-    let reference_private = value.handle();
-
-    // Step 7. Let initiating script be the active script.
-    let initiating_script = unsafe { module_script_from_reference_private(reference_private) };
-
-    let (fetch_options, base_url) = match initiating_script {
-        // Step 9.6.7. If initiating script is not null, then:
-        Some(script) => (
-            // Step 9.6.7.1. Set fetch options to a script fetch options whose
-            ScriptFetchOptions {
-                // cryptographic nonce is initiating script's fetch options's cryptographic nonce,
-                cryptographic_nonce: script.options.cryptographic_nonce.clone(),
-                // integrity metadata is the empty string,
-                integrity_metadata: String::new(),
-                // parser metadata is "not-parser-inserted",
-                parser_metadata: ParserMetadata::NotParserInserted,
-                // credentials mode is initiating script's fetch options's credentials mode,
-                credentials_mode: script.options.credentials_mode,
-                // referrer policy is initiating script's fetch options's referrer policy,
-                referrer_policy: script.options.referrer_policy,
-                // and fetch priority is "auto".
-                fetch_priority: Default::default(),
-                render_blocking: false,
-            },
-            // Step 9.6.7.2. Set base URL to initiating script's base URL.
-            script.base_url.clone(),
-        ),
-        None => (
-            // Step 9.6.5. Let fetch options be the default script fetch options.
-            ScriptFetchOptions::default_classic_script(),
-            // Step 9.6.6. Let base URL be settings object's API base URL.
-            global.api_base_url(),
-        ),
-    };
-
-    InitiatingScriptFetchInfo {
-        fetch_options,
-        base_url,
     }
 }

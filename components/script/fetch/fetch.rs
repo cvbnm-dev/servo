@@ -34,6 +34,7 @@ use script_bindings::root::Dom;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::WebViewId;
+use servo_config::pref;
 use servo_url::ServoUrl;
 use timers::TimerEventRequest;
 use uuid::Uuid;
@@ -293,14 +294,15 @@ impl FetchGroup {
         deferred_fetch
             .invoke_state
             .set(DeferredFetchRecordInvokeState::Sent);
-        // Step 3. Fetch deferredRecord’s request.
         let fetch_later_listener = FetchLaterListener {
             url: deferred_fetch.request.url(),
         };
         let task_source = global.task_manager().networking_task_source().to_sendable();
+        // Step 3. Fetch deferredRecord’s request.
         self.fetch(
             global,
-            request_init_from_request(deferred_fetch.request.clone(), global),
+            request_init_from_request(deferred_fetch.request.clone())
+                .client(global.request_client(None)),
             NetworkListener::new(fetch_later_listener, task_source),
             None, /* state */
         );
@@ -312,7 +314,9 @@ impl FetchGroup {
     }
 }
 
-fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) -> RequestBuilder {
+/// <https://fetch.spec.whatwg.org/#concept-request>
+pub(crate) fn request_init_from_request(request: NetTraitsRequest) -> RequestBuilder {
+    // Keep Request::for_cache() in sync with the fields copied here.
     let mut builder = RequestBuilder::new(
         request.target_webview_id,
         request.url_with_blob_claim(),
@@ -336,7 +340,6 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     .cryptographic_nonce_metadata(request.cryptographic_nonce_metadata)
     .parser_metadata(request.parser_metadata)
     .initiator(request.initiator)
-    .client(global.request_client(None))
     .response_tainting(request.response_tainting);
     builder.id = request.id;
     builder.reload_navigation = request.reload_navigation;
@@ -431,7 +434,10 @@ pub(crate) fn Fetch(
     // Step 5. Let globalObject be request’s client’s global object.
     // NOTE:   We already get the global object as an argument
     let keep_alive = request.keep_alive;
-    let mut request_builder = request_init_from_request(request, global).keep_alive(keep_alive);
+    let mut request_builder =
+        request_init_from_request(request).client(global.request_client(None)).keep_alive(keep_alive);
+    request_builder.retain_response_for_cache = pref!(dom_serviceworker_enabled) &&
+        (global.is_secure_context() || global.origin().immutable().is_potentially_trustworthy());
 
     // Reserve against the owning fetch group before dispatch. The network also checks the quota
     // when sending the request, but its in-flight records do not include every queued request.
@@ -710,6 +716,7 @@ impl FetchCallState {
         );
     }
 
+    /// <https://fetch.spec.whatwg.org/#dom-global-fetch>
     pub(crate) fn process_response(
         &self,
         cx: &mut JSContext,
@@ -736,25 +743,33 @@ impl FetchCallState {
             // given response, "immutable", and relevantRealm.
             Ok(metadata) => match metadata {
                 FetchMetadata::Unfiltered(m) => {
+                    if m.cache_response.is_some() {
+                        self.response.set_network_metadata(m.clone());
+                    }
                     fill_headers_with_metadata(cx, &self.response, m.into());
                     self.response.set_type(cx, DOMResponseType::Default);
                 },
-                FetchMetadata::Filtered { filtered, .. } => match filtered {
-                    FilteredMetadata::Basic(m) => {
-                        fill_headers_with_metadata(cx, &self.response, m);
-                        self.response.set_type(cx, DOMResponseType::Basic);
-                    },
-                    FilteredMetadata::Cors(m) => {
-                        fill_headers_with_metadata(cx, &self.response, m);
-                        self.response.set_type(cx, DOMResponseType::Cors);
-                    },
-                    FilteredMetadata::Opaque => {
-                        self.response.set_type(cx, DOMResponseType::Opaque);
-                    },
-                    FilteredMetadata::OpaqueRedirect(url) => {
-                        self.response.set_type(cx, DOMResponseType::Opaqueredirect);
-                        self.response.set_final_url(url);
-                    },
+                FetchMetadata::Filtered { filtered, unsafe_ } => {
+                    if unsafe_.cache_response.is_some() {
+                        self.response.set_network_metadata(unsafe_);
+                    }
+                    match filtered {
+                        FilteredMetadata::Basic(m) => {
+                            fill_headers_with_metadata(cx, &self.response, m);
+                            self.response.set_type(cx, DOMResponseType::Basic);
+                        },
+                        FilteredMetadata::Cors(m) => {
+                            fill_headers_with_metadata(cx, &self.response, m);
+                            self.response.set_type(cx, DOMResponseType::Cors);
+                        },
+                        FilteredMetadata::Opaque => {
+                            self.response.set_type(cx, DOMResponseType::Opaque);
+                        },
+                        FilteredMetadata::OpaqueRedirect(url) => {
+                            self.response.set_type(cx, DOMResponseType::Opaqueredirect);
+                            self.response.set_final_url(url);
+                        },
+                    }
                 },
             },
         }
@@ -947,7 +962,10 @@ pub(crate) fn load_whole_resource(
     let mut metadata = None;
     let mut muted_errors = false;
     loop {
-        match action_receiver.recv().unwrap() {
+        let Ok(fetch_response) = action_receiver.recv() else {
+            return Err(NetworkError::LoadCancelled);
+        };
+        match fetch_response {
             FetchResponseMsg::ProcessRequestBody(..) => {},
             FetchResponseMsg::ProcessResponse(_, Ok(m)) => {
                 muted_errors = m.cors_status() == CorsStatus::Unsafe;

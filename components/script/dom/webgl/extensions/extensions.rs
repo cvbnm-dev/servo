@@ -16,7 +16,7 @@ use js::rust::MutableHandleObject;
 use script_bindings::cell::DomRefCell;
 
 use super::wrapper::{TypedWebGLExtensionWrapper, WebGLExtensionWrapper};
-use super::{WebGLExtension, WebGLExtensionSpec, ext};
+use super::{WebGLExtension, WebGLExtensionAvailability, ext};
 use crate::dom::bindings::codegen::Bindings::ANGLEInstancedArraysBinding::ANGLEInstancedArraysConstants;
 use crate::dom::bindings::codegen::Bindings::EXTTextureFilterAnisotropicBinding::EXTTextureFilterAnisotropicConstants;
 use crate::dom::bindings::codegen::Bindings::OESStandardDerivativesBinding::OESStandardDerivativesConstants;
@@ -224,14 +224,7 @@ impl WebGLExtensions {
         self.extensions
             .borrow()
             .iter()
-            .filter(|v| {
-                if let WebGLExtensionSpec::Specific(version) = v.1.spec() &&
-                    self.webgl_version != version
-                {
-                    return false;
-                }
-                v.1.is_supported(self)
-            })
+            .filter(|v| self.is_supported_for_version(v.1.as_ref()))
             .map(|ref v| v.1.name())
             .collect()
     }
@@ -248,7 +241,7 @@ impl WebGLExtensions {
         let Some(extension) = extensions.get(&name) else {
             return;
         };
-        if extension.is_supported(self) {
+        if self.is_supported_for_version(extension.as_ref()) {
             extension.instance_or_init(cx, ctx, self, rval);
         }
     }
@@ -315,6 +308,10 @@ impl WebGLExtensions {
         source_internal_format: TexFormat,
         source_data_type: u32,
     ) -> TexFormat {
+        // HALF_FLOAT_OES is valid only with unsized internal formats.
+        if self.effective_type(source_data_type) == OESTextureHalfFloatConstants::HALF_FLOAT_OES {
+            return source_internal_format;
+        }
         let format = TexFormatType(source_internal_format, source_data_type);
         *(self
             .features
@@ -473,7 +470,6 @@ impl WebGLExtensions {
     /// Returns the formats EXT_color_buffer_float makes color-renderable;
     /// empty unless it is enabled on WebGL 2.
     pub(crate) fn color_buffer_float_formats(&self) -> &'static [u32] {
-        // getExtension ignores WebGLExtensionSpec, so a WebGL 1 context can enable it too.
         if self.webgl_version == WebGLVersion::WebGL2 && self.is_enabled::<EXTColorBufferFloat>() {
             ext::extcolorbufferfloat::COLOR_RENDERABLE_FORMATS
         } else {
@@ -482,16 +478,29 @@ impl WebGLExtensions {
     }
 
     pub(crate) fn effective_type(&self, type_: u32) -> u32 {
-        if type_ == OESTextureHalfFloatConstants::HALF_FLOAT_OES &&
-            !self.supports_gl_extension("GL_OES_texture_half_float")
-        {
-            return glow::HALF_FLOAT;
+        if type_ != OESTextureHalfFloatConstants::HALF_FLOAT_OES {
+            return type_;
         }
-        type_
+        match self.webgl_version {
+            WebGLVersion::WebGL1 if self.supports_gl_extension("GL_OES_texture_half_float") => {
+                type_
+            },
+            // WebGL 2 runs on GL 3 or GLES 3, whose sized half-float formats take HALF_FLOAT.
+            WebGLVersion::WebGL1 | WebGLVersion::WebGL2 => glow::HALF_FLOAT,
+        }
     }
 
     pub(crate) fn is_gles(&self) -> bool {
         self.api_type == GlType::Gles
+    }
+
+    pub(crate) fn is_supported_for_version(&self, ext: &dyn WebGLExtensionWrapper) -> bool {
+        if let WebGLExtensionAvailability::Specific(version) = ext.availability() &&
+            self.webgl_version != version
+        {
+            return false;
+        }
+        ext.is_supported(self)
     }
 }
 

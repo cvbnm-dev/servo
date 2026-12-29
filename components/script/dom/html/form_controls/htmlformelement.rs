@@ -6,6 +6,7 @@ use std::borrow::{Cow, ToOwned};
 use std::cell::Cell;
 use std::rc::Rc;
 
+use bytes::BufMut;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
 use encoding_rs::{Encoding, UTF_8};
@@ -68,6 +69,7 @@ use crate::dom::html::form_controls::input_type::InputType;
 use crate::dom::html::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::html::htmlcollection::CollectionFilter;
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
+use crate::dom::html::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformcontrolscollection::HTMLFormControlsCollection;
@@ -810,7 +812,8 @@ impl HTMLFormElement {
                 self.firing_submission_events.set(false);
                 return;
             }
-            // Step 5.5
+            // Step 5.5. Let submitterButton be null if submitter is form.
+            // Otherwise, let submitterButton be submitter.
             // spec calls this "submitterButton" but it doesn't have to be a button,
             // just not be the form itself
             let submitter_button = match submitter {
@@ -825,8 +828,11 @@ impl HTMLFormElement {
                 FormSubmitterElement::Button(b) => Some(b.upcast::<HTMLElement>()),
             };
 
-            // Step 5.6
-            let event = SubmitEvent::new(
+            // Step 5.6. Let shouldContinue be the result of firing an event named
+            // submit at form using SubmitEvent, with the submitter attribute
+            // initialized to submitterButton, the bubbles attribute initialized to
+            // true, and the cancelable attribute initialized to true.
+            let should_continue = SubmitEvent::new(
                 cx,
                 self.global().as_window(),
                 atom!("submit"),
@@ -834,30 +840,32 @@ impl HTMLFormElement {
                 true,
                 submitter_button,
             );
-            let event = event.upcast::<Event>();
-            event.fire(cx, self.upcast::<EventTarget>());
+            let should_continue = should_continue.upcast::<Event>();
+            should_continue.fire(cx, self.upcast::<EventTarget>());
 
-            // Step 5.7
+            // Step 5.7. Set form's firing submission events to false.
             self.firing_submission_events.set(false);
-            // Step 5.8
-            if event.DefaultPrevented() {
+
+            // Step 5.8. If shouldContinue is false, then return.
+            if should_continue.DefaultPrevented() {
                 record(Step::Prevented);
                 return;
             }
-            // Step 5.9
+            // Step 5.9. If form cannot navigate, then return.
             if self.upcast::<Element>().cannot_navigate() {
                 return;
             }
         }
 
-        // Step 7
+        // Step 6. Let encoding be the result of picking an encoding for the form.
         let encoding = self.pick_encoding();
 
-        // Step 8
-        let mut form_data = match self.get_form_dataset(cx, Some(submitter), Some(encoding)) {
-            Some(form_data) => form_data,
-            None => return,
-        };
+        // Step 7. Let entry list be the result of constructing the entry list with
+        // form, submitter, and encoding.
+        // Step 8. Assert: entry list is not null.
+        let mut form_data = self
+            .get_form_dataset(cx, Some(submitter), Some(encoding))
+            .expect("Entry list should not be null");
 
         // Step 9. If form cannot navigate, then return.
         if self.upcast::<Element>().cannot_navigate() {
@@ -866,11 +874,53 @@ impl HTMLFormElement {
 
         // Step 10. Let method be the submitter element's method.
         let method = submitter.method();
+
         // Step 11. If method is dialog, then:
-        // TODO
+        if method == FormMethod::Dialog {
+            let subject = {
+                // Step 11.1. If form does not have an ancestor dialog element, then return.
+                // Step 11.2. Let subject be form's nearest ancestor dialog element.
+                let subject = self
+                    .upcast::<Node>()
+                    .ancestors_unrooted(cx.no_gc())
+                    .find_map(UnrootedDom::downcast::<HTMLDialogElement>);
+                let Some(subject) = subject else {
+                    return;
+                };
+                subject.as_rooted()
+            };
+
+            // Step 11.3. Let result be null.
+            //
+            // Other browsers use the empty string, when the submitter is a form.
+            // See https://github.com/whatwg/html/issues/13462
+            let mut result = Some(String::default());
+
+            // Step 11.4. If submitter is an input element whose type attribute is in the Image Button state:
+            if let FormSubmitterElement::Input(input) = submitter &&
+                let InputType::Image(ref image_input_type) = *input.input_type()
+            {
+                // Step 11.4.1. Let (x, y) be the selected coordinate.
+                let coordinate = image_input_type.selected_coordinate();
+
+                // Step 11.4.2. Set result to the concatenation of x, ",", and y.
+                result = Some(format!("{},{}", coordinate.x, coordinate.y));
+            }
+            // Step 11.5. Otherwise, if submitter is a submit button, then set result to submitter's
+            // optional value.
+            else if submitter.is_submit_button() {
+                result = submitter.optional_value();
+            }
+
+            // Step 11.6. Close the dialog subject with result and null.
+            subject.close_the_dialog(cx, result.map(DOMString::from), None);
+
+            // Step 11.7. Return.
+            return;
+        }
 
         // Step 12. Let action be the submitter element's action.
-        let mut action = submitter.action();
+        let mut action = submitter.action(cx.no_gc());
 
         // Step 13. If action is the empty string, let action be the URL of the form document.
         if action.is_empty() {
@@ -912,7 +962,7 @@ impl HTMLFormElement {
         // for choosing a navigable given target, form's node navigable, and noopener.
         let Some(chosen) = doc.browsing_context().and_then(|source| {
             source
-                .choose_a_navigable(cx, &target.unwrap_or_default(), noopener)
+                .choose_a_navigable(cx, &source, &target.unwrap_or_default(), noopener)
                 .0
         }) else {
             // Step 23. If targetNavigable is null, then return.
@@ -1168,6 +1218,7 @@ impl HTMLFormElement {
         // given the form element and the following steps:
         let form = Trusted::new(self);
         let window = Trusted::new(target);
+        let owner_doc = Trusted::new(&*self.owner_document());
         let task = task!(navigate_to_form_planned_navigation: move |cx| {
             // 4.1 Set the form's planned navigation to null.
             // Note: we implement the equivalent by incrementing the counter above,
@@ -1185,13 +1236,15 @@ impl HTMLFormElement {
             }
 
             // 4.2 Navigate targetNavigable to url
-            navigate(
+            // <https://github.com/whatwg/html/issues/13497>
+            let _ = navigate(
                 cx,
                 &window.root(),
+                Some(&owner_doc.root()),
                 history_handling,
                 false,
                 load_data,
-            )
+            );
         });
 
         // 5. Set the form's planned navigation to the just-queued task.
@@ -1317,7 +1370,7 @@ impl HTMLFormElement {
                     HTMLElementTypeId::HTMLInputElement => {
                         let input = child.downcast::<HTMLInputElement>().unwrap();
                         let (ref mut form_datums, should_continue) =
-                            input.form_datums(submitter, encoding);
+                            input.form_datums(cx, submitter, encoding);
                         data_set.append(form_datums);
                         if should_continue {
                             continue;
@@ -1621,7 +1674,7 @@ pub(crate) enum FormEncType {
     MultipartFormData,
 }
 
-#[derive(Clone, Copy, MallocSizeOf)]
+#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
 pub(crate) enum FormMethod {
     Get,
     Post,
@@ -1640,7 +1693,7 @@ pub(crate) enum FormSubmitterElement<'a> {
 
 impl FormSubmitterElement<'_> {
     /// <https://html.spec.whatwg.org/multipage/#concept-fs-action>
-    fn action(&self) -> DOMString {
+    fn action(&self, no_gc: &NoGC) -> DOMString {
         match *self {
             FormSubmitterElement::Form(form) => form.Action(),
             FormSubmitterElement::Input(input_element) => input_element
@@ -1648,7 +1701,7 @@ impl FormSubmitterElement<'_> {
                 .get_nullable_string_attribute(&local_name!("formaction"))
                 .unwrap_or_else(|| {
                     input_element
-                        .form_owner()
+                        .form_owner_unrooted(no_gc)
                         .map(|form| form.Action())
                         .unwrap_or_default()
                 }),
@@ -1657,7 +1710,7 @@ impl FormSubmitterElement<'_> {
                 .get_nullable_string_attribute(&local_name!("formaction"))
                 .unwrap_or_else(|| {
                     button_element
-                        .form_owner()
+                        .form_owner_unrooted(no_gc)
                         .map(|form| form.Action())
                         .unwrap_or_default()
                 }),
@@ -1761,10 +1814,32 @@ impl FormSubmitterElement<'_> {
             _ => None,
         }
     }
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-fe-optional-value>
+    pub(crate) fn optional_value(&self) -> Option<String> {
+        // > Some form controls also have an optional value. This largely mirrors the value but
+        // > doesn't normalize to an empty string.
+        match *self {
+            // https://html.spec.whatwg.org/multipage/#the-button-element:concept-fe-optional-value
+            FormSubmitterElement::Button(button_element) => button_element
+                .upcast::<Element>()
+                .get_attribute_string_value(&local_name!("value")),
+            // https://html.spec.whatwg.org/multipage/#submit-button-state-(type=submit):concept-fe-optional-value
+            FormSubmitterElement::Input(input_element)
+                if matches!(*input_element.input_type(), InputType::Submit(_)) =>
+            {
+                input_element
+                    .upcast::<Element>()
+                    .get_attribute_string_value(&local_name!("value"))
+            },
+            _ => unreachable!("The optional value is only accessed on submit buttons."),
+        }
+    }
 }
 
 pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>>;
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>>;
     fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>);
     fn to_html_element(&self) -> &HTMLElement;
 
@@ -1776,7 +1851,7 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         self.to_html_element().is_listed_element()
     }
 
-    // https://html.spec.whatwg.org/multipage/#create-an-element-for-the-token
+    /// <https://html.spec.whatwg.org/multipage/#create-an-element-for-the-token>
     // Part of step 12.
     // '..suppress the running of the reset the form owner algorithm
     // when the parser subsequently attempts to insert the element..'
@@ -1796,8 +1871,9 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         let old_owner = self.form_owner();
         let has_form_id = elem.has_attribute(&local_name!("form"));
         let nearest_form_ancestor = node
-            .ancestors()
-            .find_map(DomRoot::downcast::<HTMLFormElement>);
+            .ancestors_unrooted(cx.no_gc())
+            .find_map(UnrootedDom::downcast::<HTMLFormElement>)
+            .map(|element| element.as_rooted());
 
         // Step 1
         if old_owner.is_some() &&
@@ -1813,13 +1889,15 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
             // to element's form content attribute's value, is a form element, then associate the element
             // with that form element.
             let form_id = elem.get_string_attribute(&local_name!("form"));
-            let first_relevant_element = if let Some(shadow_root) = self.containing_shadow_root() {
-                shadow_root
-                    .upcast::<DocumentFragment>()
-                    .GetElementById(cx, form_id)
-            } else {
-                node.owner_document().GetElementById(cx, form_id)
-            };
+            let first_relevant_element =
+                if let Some(shadow_root) = self.containing_shadow_root_unrooted(cx.no_gc()) {
+                    shadow_root
+                        .upcast::<DocumentFragment>()
+                        .GetElementById(cx, form_id)
+                } else {
+                    node.owner_document_unrooted(cx.no_gc())
+                        .GetElementById(cx, form_id)
+                };
 
             first_relevant_element.and_then(DomRoot::downcast::<HTMLFormElement>)
         } else {
@@ -1876,22 +1954,29 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     /// <https://html.spec.whatwg.org/multipage/#association-of-controls-and-forms>
     fn register_if_necessary(&self) {
         let elem = self.to_element();
-        let form_id = elem.get_string_attribute(&local_name!("form"));
+        let form_id = elem
+            .get_attribute_string_ref(&local_name!("form"))
+            .unwrap_or_default();
+
+        let form_id = form_id.value();
         let node = elem.upcast::<Node>();
 
         if self.is_listed() && !form_id.is_empty() && node.is_connected() {
             node.owner_document()
-                .register_form_id_listener(form_id, self);
+                .register_form_id_listener(form_id.as_ref(), self);
         }
     }
 
     fn unregister_if_necessary(&self) {
         let elem = self.to_element();
-        let form_id = elem.get_string_attribute(&local_name!("form"));
+        let form_id = elem
+            .get_attribute_string_ref(&local_name!("form"))
+            .unwrap_or_default();
 
+        let form_id = form_id.value();
         if self.is_listed() && !form_id.is_empty() {
             elem.owner_document()
-                .unregister_form_id_listener(form_id, self);
+                .unregister_form_id_listener(form_id.as_ref(), self);
         }
     }
 
@@ -2214,9 +2299,9 @@ pub(crate) fn encode_multipart_form_data(
                 result.extend(content_type.as_ref().as_bytes());
                 result.extend(b"\r\n\r\n");
 
-                let mut bytes = f.upcast::<Blob>().get_bytes().unwrap_or_default();
+                let bytes = f.upcast::<Blob>().get_bytes().unwrap_or_default();
 
-                result.append(&mut bytes);
+                result.put_slice(&bytes);
                 result.extend(b"\r\n");
             },
         }
@@ -2229,7 +2314,7 @@ pub(crate) fn encode_multipart_form_data(
     result
 }
 
-// https://tools.ietf.org/html/rfc7578#section-4.1
+/// <https://tools.ietf.org/html/rfc7578#section-4.1>
 pub(crate) fn generate_boundary() -> String {
     let i1 = random::<u32>();
     let i2 = random::<u32>();

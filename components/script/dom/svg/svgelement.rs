@@ -6,10 +6,8 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
-use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::str::DOMString;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
@@ -24,11 +22,9 @@ use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::Fo
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::document::Document;
-use crate::dom::document::focus::FocusableArea;
 use crate::dom::domstringmap::DOMStringMap;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
@@ -41,12 +37,11 @@ use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgpathelement::SVGPathElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
-use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
 
 #[dom_struct]
 pub(crate) struct SVGElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -156,10 +151,10 @@ impl VirtualMethods for SVGElement {
 
 impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),
@@ -183,6 +178,27 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
         self.as_element().nonce_value().into()
     }
 
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement>
+    fn GetOwnerSVGElement(&self, no_gc: &NoGC) -> Option<DomRoot<SVGSVGElement>> {
+        let mut ancestor = self
+            .upcast::<Node>()
+            .parent_in_flat_tree(no_gc)
+            .into_parent();
+        while let Some(node) = ancestor {
+            let element = node.downcast::<Element>()?;
+            if element.namespace() != &ns!(svg) ||
+                element.local_name() == &local_name!("foreignObject")
+            {
+                return None;
+            }
+            if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                return Some(DomRoot::from_ref(svg));
+            }
+            ancestor = node.parent_in_flat_tree(no_gc).into_parent();
+        }
+        None
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-noncedelement-nonce>
     fn SetNonce(&self, cx: &mut JSContext, value: DOMString) {
         self.as_element()
@@ -202,56 +218,13 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-focus>
     fn Focus(&self, cx: &mut js::context::JSContext, options: &FocusOptions) {
-        // 1. If the allow focus steps given this's node document return false, then return.
-        // TODO: Implement this.
-
-        // 2. Run the focusing steps for this.
-        if !self
-            .upcast::<Node>()
-            .run_the_focusing_steps(cx, None, FocusTrigger::Script)
-        {
-            // The specification seems to imply we should scroll into view even if this element
-            // is not a focusable area. No browser does this, so we return early in that case.
-            // See https://github.com/whatwg/html/issues/12231.
-            return;
-        }
-
-        // > 3. If options["focusVisible"] is true, or does not exist but in an
-        // >    implementation-defined  way the user agent determines it would be best to do so,
-        // >    then indicate focus. TODO: Implement this.
-        // TODO: Implement this.
-
-        // > 4. If options["preventScroll"] is false, then scroll a target into view given this,
-        // >    "auto", "center", and "center".
-        if !options.preventScroll {
-            let scroll_axis = ScrollAxisState {
-                position: ScrollLogicalPosition::Center,
-                requirement: ScrollRequirement::IfNotVisible,
-            };
-            self.upcast::<Element>().scroll_into_view_with_options(
-                cx,
-                ScrollBehavior::Smooth,
-                scroll_axis,
-                scroll_axis,
-                None,
-                None,
-            );
-        }
+        self.upcast::<Element>()
+            .focus(cx, options, FocusTrigger::Script);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-blur>
     fn Blur(&self, cx: &mut js::context::JSContext) {
-        // TODO: Run the unfocusing steps. Focus the top-level document, not
-        //       the current document.
-        if !self.as_element().focus_state() {
-            return;
-        }
-        // <https://html.spec.whatwg.org/multipage/#unfocusing-steps>
-        self.owner_document().focus_handler().focus(
-            cx,
-            &FocusableArea::Viewport,
-            FocusTrigger::Script,
-        );
+        self.upcast::<Element>().blur(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tabindex>

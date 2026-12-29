@@ -11,14 +11,14 @@ use content_security_policy::sandboxing_directive::{
 use dom_struct::dom_struct;
 use embedder_traits::ViewportDetails;
 use html5ever::{LocalName, Prefix, local_name, ns};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use net_traits::ReferrerPolicy;
 use net_traits::request::Destination;
 use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
-use script_traits::{NewPipelineInfo, UpdatePipelineIdReason};
+use script_traits::UpdatePipelineIdReason;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{
     IFrameLoadInfo, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
@@ -28,6 +28,9 @@ use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use stylo_atoms::Atom;
 
+use crate::browsing_context::{
+    InitialBrowsingContextDetails, create_a_new_browsing_context_and_document,
+};
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
@@ -49,31 +52,35 @@ use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::windowproxy::WindowProxy;
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
-use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
+use crate::event_loop::script_thread::ScriptThread;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::fetch::network_listener::ResourceTimingListener;
 use crate::navigation::{
-    determine_creation_sandboxing_flags, determine_iframe_element_referrer_policy,
+    CreatorSandboxProvider, determine_creation_sandboxing_flags,
+    determine_iframe_element_referrer_policy,
 };
 
-#[derive(PartialEq)]
-enum PipelineType {
-    InitialAboutBlank,
-    Navigation,
-}
-
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
 pub(crate) enum ProcessingMode {
     FirstTime,
     NotFirstTime,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
-#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
+#[derive(Clone, Default, MallocSizeOf, PartialEq)]
 enum LazyLoadResumptionSteps {
     #[default]
     None,
     SrcDoc,
+    /// The rest of "process the iframe attributes", starting with the step labeled
+    /// "navigate" (step 2.7).
+    /// The `mode` is the original `initialInsertion` value passed through the
+    /// "navigate" step.
+    Src {
+        url: ServoUrl,
+        referrer_policy: ReferrerPolicy,
+        mode: ProcessingMode,
+    },
 }
 
 #[dom_struct]
@@ -104,7 +111,7 @@ pub(crate) struct HTMLIFrameElement {
     current_navigation_was_lazy_loaded: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     #[no_trace]
-    lazy_load_resumption_steps: Cell<LazyLoadResumptionSteps>,
+    lazy_load_resumption_steps: DomRefCell<LazyLoadResumptionSteps>,
     /// Keeping track of whether the iframe will be navigated
     /// outside of the processing of it's attribute(for example: form navigation).
     /// This is necessary to prevent the iframe load event steps
@@ -135,7 +142,7 @@ impl HTMLIFrameElement {
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
         !matches!(
-            self.lazy_load_resumption_steps.get(),
+            *self.lazy_load_resumption_steps.borrow(),
             LazyLoadResumptionSteps::None
         )
     }
@@ -143,13 +150,18 @@ impl HTMLIFrameElement {
     /// Run and clear this iframe's lazy load resumption steps, if it has any.
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
-        let previous_resumption_steps = self
-            .lazy_load_resumption_steps
-            .replace(LazyLoadResumptionSteps::None);
+        let previous_resumption_steps = self.lazy_load_resumption_steps.take();
         match previous_resumption_steps {
             LazyLoadResumptionSteps::None => (),
             LazyLoadResumptionSteps::SrcDoc => {
                 self.navigate_to_the_srcdoc_resource(cx, ProcessingMode::NotFirstTime);
+            },
+            LazyLoadResumptionSteps::Src {
+                url,
+                referrer_policy,
+                mode,
+            } => {
+                self.navigate_to_the_src_resource(cx, url, referrer_policy, mode);
             },
         }
     }
@@ -214,20 +226,19 @@ impl HTMLIFrameElement {
         // Step 11. If container is an iframe element and will lazy load element steps
         // given container returns true, then stop intersection-observing a lazy loading
         // element container and set container's lazy load resumption steps to null.
-        if self.will_lazy_load_element_steps() {
+        if self.upcast::<Element>().will_lazy_load_element_steps() {
             self.owner_document()
                 .stop_intersection_observing_a_lazy_loading_element(
                     cx.no_gc(),
                     self.upcast::<Element>(),
                 );
-            self.lazy_load_resumption_steps
-                .set(LazyLoadResumptionSteps::None);
+            *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
+                LazyLoadResumptionSteps::None;
         }
 
         self.start_new_pipeline(
             cx,
             load_data,
-            PipelineType::Navigation,
             history_handling,
             mode,
             target_snapshot_params,
@@ -238,7 +249,6 @@ impl HTMLIFrameElement {
         &self,
         cx: &mut JSContext,
         mut load_data: LoadData,
-        pipeline_type: PipelineType,
         history_handling: NavigationHistoryBehavior,
         mode: ProcessingMode,
         target_snapshot_params: TargetSnapshotParams,
@@ -276,13 +286,7 @@ impl HTMLIFrameElement {
         }
 
         if load_data.url.scheme() != "javascript" {
-            self.continue_navigation(
-                cx,
-                load_data,
-                pipeline_type,
-                history_handling,
-                target_snapshot_params,
-            );
+            self.continue_navigation(cx, load_data, history_handling, target_snapshot_params);
             return;
         }
 
@@ -314,7 +318,7 @@ impl HTMLIFrameElement {
                     }
                     load_data.about_base_url = doc.root().about_base_url();
                 }
-                this.continue_navigation(cx, load_data, pipeline_type, history_handling, target_snapshot_params);
+                this.continue_navigation(cx, load_data, history_handling, target_snapshot_params);
             }));
     }
 
@@ -331,7 +335,6 @@ impl HTMLIFrameElement {
         &self,
         cx: &mut JSContext,
         load_data: LoadData,
-        pipeline_type: PipelineType,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) {
@@ -369,56 +372,19 @@ impl HTMLIFrameElement {
                 ..Default::default()
             });
 
-        match pipeline_type {
-            PipelineType::InitialAboutBlank => {
-                self.about_blank_pipeline_id.set(Some(new_pipeline_id));
-
-                let load_info = IFrameLoadInfoWithData {
-                    info: load_info,
-                    load_data: load_data.clone(),
-                    old_pipeline_id,
-                    viewport_details,
-                };
-                window
-                    .as_global_scope()
-                    .script_to_constellation_chan()
-                    .send(ScriptToConstellationMessage::ScriptNewIFrame(load_info))
-                    .unwrap();
-
-                let new_pipeline_info = NewPipelineInfo {
-                    webview_state: (*window.webview_state()).clone(),
-                    parent_info: Some(window.pipeline_id()),
-                    new_pipeline_id,
-                    browsing_context_id,
-                    opener: None,
-                    load_data,
-                    viewport_details,
-                    user_content_manager_id: window.user_content_manager_id(),
-                    target_snapshot_params,
-                    frame_name: self.frame_name(),
-                };
-
-                self.pipeline_id.set(Some(new_pipeline_id));
-                with_script_thread(|script_thread| {
-                    script_thread.spawn_pipeline(cx, new_pipeline_info);
-                });
-            },
-            PipelineType::Navigation => {
-                let load_info = IFrameLoadInfoWithData {
-                    info: load_info,
-                    load_data,
-                    old_pipeline_id,
-                    viewport_details,
-                };
-                window
-                    .as_global_scope()
-                    .script_to_constellation_chan()
-                    .send(ScriptToConstellationMessage::ScriptLoadedURLInIFrame(
-                        load_info,
-                    ))
-                    .unwrap();
-            },
-        }
+        let load_info = IFrameLoadInfoWithData {
+            info: load_info,
+            load_data,
+            old_pipeline_id,
+            viewport_details,
+        };
+        window
+            .as_global_scope()
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::ScriptLoadedURLInIFrame(
+                load_info,
+            ))
+            .unwrap();
     }
 
     /// When an iframe is first inserted into the document,
@@ -463,17 +429,6 @@ impl HTMLIFrameElement {
             mode,
             target_snapshot_params,
         );
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
-    fn will_lazy_load_element_steps(&self) -> bool {
-        // Step 1. If scripting is disabled for element, then return false.
-        if !self.owner_document().scripting_enabled() {
-            return false;
-        }
-        // Step 2. If element's lazy loading attribute is in the Lazy state, then return true.
-        // Step 3. Return false.
-        self.Loading() == "lazy"
     }
 
     /// Step 1.3. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
@@ -529,11 +484,11 @@ impl HTMLIFrameElement {
             // Step 1.1. Set element's current navigation was lazy loaded boolean to false.
             self.current_navigation_was_lazy_loaded.set(false);
             // Step 1.2. If the will lazy load element steps given element return true, then:
-            if self.will_lazy_load_element_steps() {
+            if self.upcast::<Element>().will_lazy_load_element_steps() {
                 // Step 1.2.1. Set element's lazy load resumption steps to the rest of this algorithm
                 // starting with the step labeled navigate to the srcdoc resource.
-                self.lazy_load_resumption_steps
-                    .set(LazyLoadResumptionSteps::SrcDoc);
+                *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
+                    LazyLoadResumptionSteps::SrcDoc;
                 // Step 1.2.2. Set element's current navigation was lazy loaded boolean to true.
                 self.mark_navigation_as_lazy_loaded(cx);
                 // Step 1.2.3. Start intersection-observing a lazy loading element for element.
@@ -607,6 +562,41 @@ impl HTMLIFrameElement {
             ancestor = a.parent().map(DomRoot::from_ref);
         }
 
+        // Step 2.5. Set element's current navigation was lazy loaded boolean to false.
+        self.current_navigation_was_lazy_loaded.set(false);
+        // Step 2.6. If the will lazy load element steps given element return true:
+        if self.upcast::<Element>().will_lazy_load_element_steps() {
+            // Step 2.6.1. Set element's lazy load resumption steps to the rest of this algorithm
+            // starting with the step labeled navigate.
+            *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
+                LazyLoadResumptionSteps::Src {
+                    url,
+                    referrer_policy,
+                    mode,
+                };
+            // Step 2.6.2. Set element's current navigation was lazy loaded boolean to true.
+            self.mark_navigation_as_lazy_loaded(cx);
+            // Step 2.6.3. Start intersection-observing a lazy loading element for element.
+            self.owner_document()
+                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast::<Element>());
+            // Step 2.6.4. Return.
+            return;
+        }
+
+        // Step 2.7. Navigate: Navigate an iframe or frame given element, url, referrerPolicy, null, and initialInsertion.
+        self.navigate_to_the_src_resource(cx, url, referrer_policy, mode);
+    }
+
+    /// Step 2.7. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
+    fn navigate_to_the_src_resource(
+        &self,
+        cx: &mut JSContext,
+        url: ServoUrl,
+        referrer_policy: ReferrerPolicy,
+        mode: ProcessingMode,
+    ) {
+        let window = self.owner_window();
+        let document = self.owner_document();
         let (creator_pipeline_id, about_base_url) = if url.matches_about_blank() {
             (Some(window.pipeline_id()), Some(document.base_url()))
         } else {
@@ -661,9 +651,26 @@ impl HTMLIFrameElement {
     /// Synchronously create a new browsing context; this is not a navigation.
     fn create_nested_browsing_context(&self, cx: &mut JSContext) {
         // Step 1. Let parentNavigable be element's node navigable.
-        let document = self.owner_document();
+        let creator_document = self.owner_document();
         let window = self.owner_window();
-        let pipeline_id = Some(window.pipeline_id());
+        let pipeline_id = window.pipeline_id();
+
+        let browsing_context_id = BrowsingContextId::new();
+        let webview_id = window.window_proxy().webview_id();
+        let new_pipeline_id = PipelineId::new();
+        self.pending_pipeline_id.set(Some(new_pipeline_id));
+        self.pipeline_id.set(Some(new_pipeline_id));
+        self.about_blank_pipeline_id.set(Some(new_pipeline_id));
+        self.webview_id.set(Some(webview_id));
+        self.browsing_context_id.set(Some(browsing_context_id));
+
+        let viewport_details = window
+            .get_iframe_viewport_details_if_known(cx, browsing_context_id)
+            .unwrap_or_else(|| ViewportDetails {
+                hidpi_scale_factor: window.device_pixel_ratio(),
+                ..Default::default()
+            });
+
         // Step 4. Let targetName be null.
         // Step 5. If element has a name content attribute,
         // then set targetName to the value of that attribute.
@@ -671,62 +678,102 @@ impl HTMLIFrameElement {
             .upcast::<Element>()
             .get_name()
             .map(TracedDOMString::from);
+
+        let inherited_upgrade_insecure_navigations_set = window
+            .as_global_scope()
+            .upgrade_insecure_navigations_set()
+            .clone();
+
         // Step 6. Let documentState be a new document state, with
         let mut load_data = LoadData::new(
             // > initiator origin
             // >     document's origin
-            LoadOrigin::Script(document.origin().snapshot()),
+            LoadOrigin::Script(creator_document.origin().snapshot()),
             ServoUrl::parse("about:blank").unwrap(),
             // > about base URL
             // >     document's about base URL
-            Some(document.base_url()),
-            pipeline_id,
+            creator_document.about_base_url(),
+            Some(pipeline_id),
             window.as_global_scope().get_referrer(),
-            document.get_referrer_policy(),
+            creator_document.get_referrer_policy(),
             Some(window.as_global_scope().is_secure_context()),
-            Some(document.insecure_requests_policy()),
-            window
-                .as_global_scope()
-                .upgrade_insecure_navigations_set()
-                .clone(),
-            document.has_trustworthy_ancestor_or_current_origin(),
+            Some(creator_document.insecure_requests_policy()),
+            inherited_upgrade_insecure_navigations_set.clone(),
+            creator_document.has_trustworthy_ancestor_or_current_origin(),
             self.sandboxing_flag_set(),
         );
         load_data.is_initial_about_blank = true;
         load_data.policy_container = Some(window.as_global_scope().policy_container());
 
-        // Step 7. Let navigable be a new navigable.
-        let browsing_context_id = BrowsingContextId::new();
-        let webview_id = window.window_proxy().webview_id();
-        self.pipeline_id.set(None);
-        self.pending_pipeline_id.set(None);
-        self.webview_id.set(Some(webview_id));
-        self.browsing_context_id.set(Some(browsing_context_id));
-        // Step 8. Initialize the navigable navigable given documentState and parentNavigable.
-        self.start_new_pipeline(
-            cx,
+        let load_info = IFrameLoadInfo {
+            parent_pipeline_id: pipeline_id,
+            browsing_context_id,
+            webview_id,
+            new_pipeline_id,
+            is_private: false, // FIXME
+            inherited_secure_context: load_data.inherited_secure_context,
+            history_handling: NavigationHistoryBehavior::Push,
+            target_snapshot_params: snapshot_self(self),
+            name: self
+                .frozen_name
+                .borrow()
+                .as_ref()
+                .map(TracedDOMString::str)
+                .as_deref()
+                .map(ToString::to_string),
+        };
+
+        let load_info = IFrameLoadInfoWithData {
+            info: load_info,
             load_data,
-            PipelineType::InitialAboutBlank,
-            NavigationHistoryBehavior::Push,
-            ProcessingMode::FirstTime,
-            snapshot_self(self),
+            old_pipeline_id: None,
+            viewport_details,
+        };
+        window
+            .as_global_scope()
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::ScriptNewIFrame(load_info))
+            .unwrap();
+
+        // Step 3. Let browsingContext and document be the result of creating a new browsing context
+        //   and document given element's node document, element, and group.
+        let details = InitialBrowsingContextDetails {
+            webview_state: &window.webview_state(),
+            parent_info: Some(pipeline_id),
+            viewport_details,
+            opener: None,
+            inherited_secure_context: Some(window.as_global_scope().is_secure_context()),
+            frame_name: self.frozen_name.borrow().clone().map(TracedDOMString::root),
+            frame_element: Some(self),
+            new_pipeline_id,
+            browsing_context_id,
+            user_content_manager_id: None,
+            inherited_upgrade_insecure_navigations_set,
+            has_trustworthy_ancestor_origin: creator_document
+                .has_trustworthy_ancestor_or_current_origin(),
+            inherited_insecure_requests_policy: Some(creator_document.insecure_requests_policy()),
+            sandboxing_flag_set: None,
+        };
+        let _document = create_a_new_browsing_context_and_document(
+            cx,
+            Some(&creator_document),
+            Some(self.upcast()),
+            details,
         );
-        // > navigable target name
-        // >     targetName
-        if let Some(window) = self.GetContentWindow() &&
-            let Some(window_name) = &*self.frozen_name.borrow()
-        {
-            window.set_name(window_name);
-        }
+
+        // Step 7. Let navigable be a new navigable.
+        // Step 8. Initialize the navigable navigable given documentState and parentNavigable.
+        // TODO
     }
 
-    fn destroy_nested_browsing_context(&self) {
+    fn destroy_nested_browsing_context(&self, no_gc: &NoGC) {
         self.pipeline_id.set(None);
         self.pending_pipeline_id.set(None);
         self.about_blank_pipeline_id.set(None);
         self.webview_id.set(None);
         if let Some(browsing_context_id) = self.browsing_context_id.take() {
-            self.script_window_proxies.remove(browsing_context_id)
+            self.script_window_proxies
+                .remove(no_gc, browsing_context_id)
         }
     }
 
@@ -946,7 +993,7 @@ impl HTMLIFrameElement {
         if let Some(exited_document) = ScriptThread::find_document(pipeline_id) {
             exited_document.destroy_document_and_its_descendants(cx);
         }
-        self.destroy_nested_browsing_context();
+        self.destroy_nested_browsing_context(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-child-navigable>
@@ -970,7 +1017,7 @@ impl HTMLIFrameElement {
         // the load doesn't think that it's a navigation, but instead
         // a new iframe. Without this, the constellation gets very
         // confused.
-        self.destroy_nested_browsing_context();
+        self.destroy_nested_browsing_context(cx);
 
         // Step 4. Inform the navigation API about child navigable destruction given navigable.
         // TODO
@@ -1075,7 +1122,7 @@ impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
         element.set_attribute(
             cx,
             &local_name!("srcdoc"),
-            AttrValue::String(value.str().to_owned()),
+            AttrValue::String(String::from(value)),
         );
         Ok(())
     }
@@ -1275,7 +1322,7 @@ impl VirtualMethods for HTMLIFrameElement {
             local_name!("loading") => {
                 // https://html.spec.whatwg.org/multipage/#attr-iframe-loading
                 // > When the loading attribute's state is changed to the Eager state, the user agent must run these steps:
-                if !mutation.is_removal() && &**attr.value() == "lazy" {
+                if !mutation.is_removal() && attr.value().eq_ignore_ascii_case("lazy") {
                     return;
                 }
 
@@ -1411,7 +1458,7 @@ fn snapshot_self(iframe: &HTMLIFrameElement) -> TargetSnapshotParams {
     let child_navigable = iframe.GetContentWindow();
     TargetSnapshotParams {
         sandboxing_flags: determine_creation_sandboxing_flags(
-            child_navigable.as_deref(),
+            CreatorSandboxProvider::BrowsingContext(child_navigable.as_deref()),
             Some(iframe.upcast()),
         ),
         iframe_element_referrer_policy: determine_iframe_element_referrer_policy(Some(

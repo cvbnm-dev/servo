@@ -6,13 +6,13 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::LazyLock;
 
-use accesskit::{Action, Affine, NodeId, Role};
+use accesskit::{Action, Affine, NodeId, Role, TextSelection};
 use app_units::Au;
 use bitflags::bitflags;
 use euclid::Rect;
 use layout_api::{
     ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage, BoxAreaType, LayoutElement, LayoutNode,
-    LayoutNodeType, SUPPORTED_ARIA_ROLES,
+    SUPPORTED_ARIA_ROLES,
 };
 use log::trace;
 use num_traits::ToPrimitive;
@@ -68,6 +68,8 @@ pub(super) struct AccessibilityNode {
     /// This node's scroll offset, if it is a scroll container which has scrolled. This is used to
     /// translate this node's children.
     scroll_offset: Option<LayoutVector2D>,
+    /// Other data which may be used to calculate properties in this or future updates.
+    flags: Flags,
     /// Any dirty state for the current update.
     dirty_state: DirtyState,
 }
@@ -85,6 +87,7 @@ impl AccessibilityNode {
             child_nodes: vec![],
             opaque_node: None,
             scroll_offset: None,
+            flags: Flags::empty(),
             dirty_state: DirtyState::empty(),
         }
     }
@@ -119,8 +122,9 @@ impl AccessibilityNode {
             local_damage.insert(self.update_properties_and_children_from_dom_node(
                 &ref_self, &dom_node, damage, tree, update,
             ));
-            local_damage
-                .insert(self.update_node_from_layout(&dom_node, damage, hidden, context, update));
+            local_damage.insert(
+                self.update_node_from_layout(&dom_node, damage, hidden, context, tree, update),
+            );
 
             if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) {
                 children_changed = true;
@@ -129,14 +133,15 @@ impl AccessibilityNode {
             self.dirty_state -= DirtyState::HasDamage;
         }
 
-        let layout_damage = damage & AccessibilityDamage::Layout;
-        if self.dirty_state.descendant_has_damage() || !layout_damage.is_empty() {
+        let damage_for_children =
+            damage & (AccessibilityDamage::Layout | AccessibilityDamage::DocumentSelection);
+        if self.dirty_state.descendant_has_damage() || !damage_for_children.is_empty() {
             for child_node in self.children() {
                 let child_node_ref = child_node.clone();
                 let mut child_node = child_node.borrow_mut();
                 let child_local_damage = child_node.update_subtree(
                     child_node_ref,
-                    layout_damage,
+                    damage_for_children,
                     hidden || self.is_hidden(),
                     context,
                     tree,
@@ -178,7 +183,7 @@ impl AccessibilityNode {
         }
         for node in self.ancestors() {
             let mut node = node.borrow_mut();
-            node.update_node_local(LocalAccessibilityDamage::SubtreeChanged, update);
+            let _ = node.update_node_local(LocalAccessibilityDamage::SubtreeChanged, update);
             node.dirty_state -= DirtyState::DescendantHasDamage;
             if node.dirty_state.updated() {
                 update.add(&mut node);
@@ -225,9 +230,13 @@ impl AccessibilityNode {
             local_damage.insert(self.update_properties_from_dom_node(dom_node));
         }
 
-        if dom_damage.intersects(AccessibilityDamage::Children | AccessibilityDamage::Layout) {
-            // If this node has damage from layout, this ensures that all of its children have
-            // their corresponding DOM nodes in `update`.
+        if dom_damage.intersects(
+            AccessibilityDamage::Children |
+                AccessibilityDamage::Layout |
+                AccessibilityDamage::DocumentSelection,
+        ) {
+            // If the document selection changed, or this node has damage from layout, ensure that
+            // all of this node's children have their corresponding DOM nodes in `update`.
             local_damage
                 .insert(self.update_children_from_dom_node(ref_self, dom_node, tree, update));
         }
@@ -319,37 +328,59 @@ impl AccessibilityNode {
     ) -> LocalAccessibilityDamage {
         if let Some(dom_element) = dom_node.as_element() {
             self.set_properties_from_dom_element(&dom_element)
-        } else if dom_node.type_id() == Some(LayoutNodeType::Text) {
-            self.set_role(Role::TextRun)
+        } else if dom_node.is_text_node() {
+            self.set_role(None, Role::TextRun)
+        } else if dom_node.is_document() {
+            self.set_role(None, Role::RootWebArea)
         } else {
-            self.set_role(Role::GenericContainer)
+            self.set_role(None, Role::GenericContainer)
         }
     }
 
     fn set_properties_from_dom_element(
         &mut self,
-        element: &ServoLayoutElement<'_>,
+        element: &ServoLayoutElement,
     ) -> LocalAccessibilityDamage {
         let local_name = element.local_name().to_ascii_lowercase();
 
         let mut local_damage = LocalAccessibilityDamage::empty();
 
-        let role = if let Some(aria_role) = role_from_role_attribute(element) {
-            // Role from `role` attribute takes precedence.
-            Some(aria_role)
-        } else if let Some(&html_element_role) = HTML_ELEMENT_ROLE_MAPPINGS.get(&local_name) {
-            // HTML_ELEMENT_ROLE_MAPPINGS are for roles which can be straightforwardly mapped from
-            // the element's tag name with no other computation.
-            Some(html_element_role)
-        } else {
-            None
-        };
+        // An empty ID is equivalent to the element having no ID.
+        // See https://dom.spec.whatwg.org/#concept-id
+        match element.attribute(&ns!(), &local_name!("id")) {
+            Some(id) if !id.is_empty() => self.set_html_id(id),
+            _ => self.clear_html_id(),
+        }
+
+        let aria_role = role_from_role_attribute(element);
+        // HTML_ELEMENT_ROLE_MAPPINGS are for roles which can be straightforwardly mapped from
+        // the element's tag name with no other computation.
+        let html_element_role = HTML_ELEMENT_ROLE_MAPPINGS.get(&local_name).cloned();
 
         match local_name {
             local_name!("a") => {
-                local_damage.insert(self.set_properties_from_anchor_element(element, role));
+                local_damage.insert(self.set_properties_from_anchor_element(element, aria_role));
             },
-            _ => local_damage.insert(self.set_role(role.unwrap_or(Role::GenericContainer))),
+            local_name!("h1") |
+            local_name!("h2") |
+            local_name!("h3") |
+            local_name!("h4") |
+            local_name!("h5") |
+            local_name!("h6") => {
+                local_damage
+                    .insert(self.set_properties_from_heading_element(local_name, aria_role));
+            },
+            local_name!("br") => {
+                local_damage.insert(self.set_properties_from_br_element(element, aria_role));
+            },
+            _ => local_damage.insert(self.set_role(
+                aria_role,
+                html_element_role.unwrap_or(Role::GenericContainer),
+            )),
+        }
+
+        if NAME_FROM_AUTHOR_ROLES.contains(&self.role()) {
+            local_damage.insert(self.set_name_from_author(name_from_author(element).as_deref()));
         }
 
         local_damage
@@ -357,16 +388,15 @@ impl AccessibilityNode {
 
     fn set_properties_from_anchor_element(
         &mut self,
-        element: &ServoLayoutElement<'_>,
-        role: Option<Role>,
+        element: &ServoLayoutElement,
+        aria_role: Option<Role>,
     ) -> LocalAccessibilityDamage {
         let mut local_damage = LocalAccessibilityDamage::empty();
         if let Some(href) = element.attribute(&ns!(), &local_name!("href")) {
             // <a> with href has an implicit role of `link`, but the role may be overridden.
-            let role = role.unwrap_or(Role::Link);
-            local_damage.insert(self.set_role(role));
+            local_damage.insert(self.set_role(aria_role, Role::Link));
 
-            if role == Role::Link {
+            if self.role() == Role::Link {
                 self.set_url(href);
             }
 
@@ -379,7 +409,7 @@ impl AccessibilityNode {
             // Without href, the <a> has a default role of `generic`. This may be overridden
             // with the `link` role (or any other role), but the element is no longer
             // interactive by default.
-            local_damage.insert(self.set_role(role.unwrap_or(Role::GenericContainer)));
+            local_damage.insert(self.set_role(aria_role, Role::GenericContainer));
 
             self.clear_url();
 
@@ -394,54 +424,117 @@ impl AccessibilityNode {
         local_damage
     }
 
+    fn set_properties_from_br_element(
+        &mut self,
+        element: &ServoLayoutElement,
+        aria_role: Option<Role>,
+    ) -> LocalAccessibilityDamage {
+        let mut local_damage = self.set_role(aria_role, Role::TextRun);
+
+        if aria_role.is_some() {
+            return local_damage;
+        }
+        // https://www.w3.org/TR/html-aam-1.0/#text-level-element-accessible-name-computation
+        // > If the element has an aria-label or an aria-labelledby attribute the accessible name is
+        // to be calculated using the algorithm defined in Accessible Name and Description:
+        // Computation and API Mappings.
+        local_damage.insert(self.set_name_from_author(name_from_author(element).as_deref()));
+
+        // https://www.w3.org/TR/html-aam-1.0/#el-br
+        // > May be exposed as '\n' character by the platform interface.
+        local_damage.insert(self.set_value("\n"));
+
+        local_damage
+    }
+
+    fn set_properties_from_heading_element(
+        &mut self,
+        local_name: LocalName,
+        aria_role: Option<Role>,
+    ) -> LocalAccessibilityDamage {
+        let mut local_damage = LocalAccessibilityDamage::empty();
+
+        local_damage.insert(self.set_role(aria_role, Role::Heading));
+
+        if self.role() == Role::Heading {
+            // Note: if we could use the HTMLHeadingElement struct here, we could query the level
+            // directly.
+            let level = match local_name {
+                local_name!("h1") => 1usize,
+                local_name!("h2") => 2usize,
+                local_name!("h3") => 3usize,
+                local_name!("h4") => 4usize,
+                local_name!("h5") => 5usize,
+                local_name!("h6") => 6usize,
+                _ => unreachable!(
+                    "set_properties_from_heading_element() should only be called with tagnames for \
+                     h1-h6 elements"
+                ),
+            };
+            self.set_level(level);
+        } else {
+            self.clear_level();
+        }
+
+        local_damage
+    }
+
     /// Update this node's bounds from the current layout geometry.
     fn update_node_from_layout(
         &mut self,
-        dom_node: &ServoLayoutNode<'_>,
+        dom_node: &ServoLayoutNode,
         layout_damage: AccessibilityDamage,
         hidden: bool,
+        context: &AccessibilityContext,
+        tree: &mut AccessibilityTree,
+        update: &mut AccessibilityUpdate,
+    ) -> LocalAccessibilityDamage {
+        // Don't update bounds on nodes in hidden subtrees.
+        if hidden ||
+            !layout_damage
+                .intersects(AccessibilityDamage::Layout | AccessibilityDamage::DocumentSelection)
+        {
+            return LocalAccessibilityDamage::empty();
+        }
+
+        if let Some(dom_element) = dom_node.as_element() {
+            self.update_element_from_layout(&dom_element, context, update)
+        } else if dom_node.is_text_node() {
+            self.update_text_from_layout(dom_node, layout_damage, tree)
+        } else if dom_node.is_document() {
+            self.update_document_from_layout(context, update)
+        } else {
+            // No need to update layout bounds for a non-element, non-text, non-document
+            // node (e.g. `DocumentType`, comment).
+            LocalAccessibilityDamage::empty()
+        }
+    }
+
+    fn update_element_from_layout(
+        &mut self,
+        dom_element: &ServoLayoutElement<'_>,
         context: &AccessibilityContext,
         update: &mut AccessibilityUpdate,
     ) -> LocalAccessibilityDamage {
         let mut local_damage = LocalAccessibilityDamage::empty();
 
-        // Don't update bounds on nodes in hidden subtrees.
-        if hidden || !layout_damage.intersects(AccessibilityDamage::Layout) {
+        if dom_element.style_data().is_none() {
             return local_damage;
         }
 
-        if let Some(dom_element) = dom_node.as_element() &&
-            dom_element.style_data().is_some()
-        {
-            let data = dom_element.element_data();
-            let style = data.styles.primary();
-            if style.get_display().is_none() {
-                self.clear_bounds();
-                local_damage.insert(self.set_hidden());
-            } else {
-                local_damage.insert(self.clear_hidden());
-            }
-        } else if dom_node.is_text_node() {
-            if let Some(layout_data) = dom_node.layout_data() &&
-                let Some(rendered_text) = layout_data.rendered_text(RangeAny::new(None, None)) &&
-                !rendered_text.is_empty()
-            {
-                trace!("node text content = {rendered_text:?}");
-                // FIXME: this should take into account editing selection units (grapheme clusters?)
-                local_damage.insert(self.set_value(rendered_text.as_str()));
-                local_damage.insert(self.clear_hidden());
-            } else {
-                local_damage.insert(self.set_hidden());
-            };
-
+        let data = dom_element.element_data();
+        let style = data.styles.primary();
+        if style.get_display().is_none() {
+            self.clear_bounds();
+            local_damage.insert(self.set_hidden());
             return local_damage;
         }
 
-        if self.is_hidden() {
-            return local_damage;
-        }
+        local_damage.insert(self.clear_hidden());
 
-        update.counters.nodes_updated_bounds += 1;
+        let stacking_context_tree = context
+            .stacking_context_tree
+            .expect("Should have a stacking context tree if we have an element with layout damage");
 
         // Border box without transforms. Bounds are in CSS pixels, relative to the document origin;
         // scroll containers set translations on their child nodes, and the embedder's graft node
@@ -449,32 +542,83 @@ impl AccessibilityNode {
         // "Coordinates" section of
         // <https://docs.rs/accesskit/latest/accesskit/struct.Node.html>).
         // TODO(#47166): This doesn't take any CSS transforms into account.
+        //
+        // TODO(#47163): A `display: contents` element has no box of its own, so
+        // `process_box_area_request` returns `None` and its bounds are cleared. Other engines
+        // (Blink, WebKit, Gecko) compute its bounds as the union of the bounding boxes of its
+        // rendered descendants.
         let bounds = process_box_area_request(
             context.layout_thread,
-            context.stacking_context_tree,
-            *dom_node,
+            stacking_context_tree,
+            dom_element.as_node(),
             BoxAreaType::Border,
             BoxAreaInclusion::Inlines,
         )
         .map(au_rect_to_accesskit_rect);
 
-        // For now only nodes with a box of their own get bounds; anything else, including
-        // `display: none` content, gets its bounds cleared. That leaves two kinds of nodes
-        // without geometry which assistive technology would like to have some:
-        //
+        self.update_bounds(bounds, update);
+        local_damage
+    }
+
+    fn update_text_from_layout(
+        &mut self,
+        dom_node: &ServoLayoutNode<'_>,
+        layout_damage: AccessibilityDamage,
+        tree: &mut AccessibilityTree,
+    ) -> LocalAccessibilityDamage {
+        let mut local_damage = LocalAccessibilityDamage::empty();
+
         // TODO(#47164): A text node never has bounds of its own: `LayoutBox::Text` has no
-        // `LayoutBoxBase`, and `Fragment::Text` has no box area, so the query above always returns
-        // `None` for one. Text nodes should get the union of the rectangles of their own
-        // `Fragment::Text` fragments, once `cumulative_box_area_rect()` can handle those.
-        //
-        // TODO(#47163): A `display: contents` element generates no box either. Other
-        // engines (Blink, WebKit, Gecko) compute its bounds as the union of the bounding boxes of
-        // its rendered descendants.
+        // `LayoutBoxBase`, and `Fragment::Text` has no box area. Text nodes should get the
+        // union of the rectangles of their own `Fragment::Text` fragments, once
+        // `cumulative_box_area_rect()` can handle those.
+        if let Some(layout_data) = dom_node.layout_data() &&
+            let Some(rendered_text) = layout_data.rendered_text(RangeAny::new(None, None)) &&
+            !rendered_text.is_empty()
+        {
+            let text_value = rendered_text.as_str();
+            trace!("node text content = {rendered_text:?}");
+            // FIXME(#50868): This should take into account selection units.
+            local_damage.insert(self.set_value(text_value));
+
+            local_damage.insert(self.clear_hidden());
+
+            if layout_damage.contains(AccessibilityDamage::DocumentSelection) &&
+                let Some(selection) = dom_node.text_node_selection()
+            {
+                // TODO(#50872): This only accurately represents the document selection when the
+                // selection boundary/boundaries happen to perfectly coincide with text nodes, and
+                // is not collapsed.
+                tree.add_to_document_selection(self.id(), text_value, selection);
+            }
+        } else {
+            local_damage.insert(self.set_hidden());
+        }
+
+        local_damage
+    }
+
+    fn update_document_from_layout(
+        &mut self,
+        context: &AccessibilityContext,
+        update: &mut AccessibilityUpdate,
+    ) -> LocalAccessibilityDamage {
+        let bounds = accesskit::Rect::new(
+            0.0,
+            0.0,
+            context.viewport_size.width as f64,
+            context.viewport_size.height as f64,
+        );
+        self.update_bounds(Some(bounds), update);
+        LocalAccessibilityDamage::empty()
+    }
+
+    fn update_bounds(&mut self, bounds: Option<accesskit::Rect>, update: &mut AccessibilityUpdate) {
+        update.counters.nodes_updated_bounds += 1;
         match bounds {
             Some(bounds) => self.set_bounds(bounds),
             None => self.clear_bounds(),
         }
-        local_damage
     }
 
     /// Update this node's properties based on changes already made to the accessibility tree.
@@ -494,22 +638,23 @@ impl AccessibilityNode {
         update.counters.nodes_updated_from_tree += 1;
 
         if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) ||
-            local_damage.contains(LocalAccessibilityDamage::RoleChanged)
+            local_damage.contains(LocalAccessibilityDamage::RoleChanged) ||
+            local_damage.contains(LocalAccessibilityDamage::LabelCleared)
         {
-            if let Some(text) = self.label_from_descendants() {
-                new_damage.insert(self.set_label(text.as_str()));
-            } else {
-                new_damage.insert(self.clear_label());
-            }
+            new_damage
+                .insert(self.set_name_from_contents(self.label_from_descendants().as_deref()));
         }
 
         new_damage
     }
 
     fn label_from_descendants(&self) -> Option<String> {
-        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role()) {
+        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role()) ||
+            self.flags.contains(Flags::GotNameFromAuthor)
+        {
             return None;
         }
+
         let mut children = VecDeque::from_iter(self.children().cloned());
         let mut text = String::new();
         while let Some(child) = children.pop_front() {
@@ -629,13 +774,44 @@ impl AccessibilityNode {
         self.accesskit_node.role()
     }
 
-    pub(super) fn set_role(&mut self, role: Role) -> LocalAccessibilityDamage {
+    pub(super) fn set_role(
+        &mut self,
+        aria_role: Option<Role>,
+        implicit_role: Role,
+    ) -> LocalAccessibilityDamage {
+        let role = aria_role.unwrap_or(implicit_role);
         if role == self.accesskit_node.role() {
             return LocalAccessibilityDamage::empty();
         }
         self.accesskit_node.set_role(role);
         self.dirty_state |= DirtyState::Updated;
         LocalAccessibilityDamage::RoleChanged
+    }
+
+    fn set_name_from_author(&mut self, label: Option<&str>) -> LocalAccessibilityDamage {
+        let Some(label) = label else {
+            if !self.flags.contains(Flags::GotNameFromAuthor) {
+                return LocalAccessibilityDamage::empty();
+            }
+
+            self.flags -= Flags::GotNameFromAuthor;
+            let mut local_damage = self.clear_label();
+            local_damage.insert(LocalAccessibilityDamage::LabelCleared);
+            return local_damage;
+        };
+        self.flags |= Flags::GotNameFromAuthor;
+        self.set_label(label)
+    }
+
+    fn set_name_from_contents(&mut self, label: Option<&str>) -> LocalAccessibilityDamage {
+        if self.flags.contains(Flags::GotNameFromAuthor) {
+            return LocalAccessibilityDamage::empty();
+        }
+        if let Some(label) = label {
+            self.set_label(label)
+        } else {
+            self.clear_label()
+        }
     }
 
     fn label(&self) -> Option<&str> {
@@ -672,6 +848,22 @@ impl AccessibilityNode {
         self.dirty_state |= DirtyState::Updated;
     }
 
+    fn set_html_id(&mut self, html_id: &str) {
+        if Some(html_id) == self.accesskit_node.html_id() {
+            return;
+        }
+        self.accesskit_node.set_html_id(html_id);
+        self.dirty_state |= DirtyState::Updated;
+    }
+
+    fn clear_html_id(&mut self) {
+        if self.accesskit_node.html_id().is_none() {
+            return;
+        }
+        self.accesskit_node.clear_html_id();
+        self.dirty_state |= DirtyState::Updated;
+    }
+
     fn value(&self) -> Option<&str> {
         self.accesskit_node.value()
     }
@@ -681,6 +873,14 @@ impl AccessibilityNode {
             return LocalAccessibilityDamage::empty();
         }
         self.accesskit_node.set_value(value);
+
+        // TODO(#50868): Compute correctly (see bug for details).
+        self.accesskit_node.set_character_lengths(
+            value
+                .chars()
+                .map(|c| c.len_utf8() as u8)
+                .collect::<Vec<_>>(),
+        );
         self.dirty_state |= DirtyState::Updated;
         LocalAccessibilityDamage::TextChanged
     }
@@ -774,6 +974,22 @@ impl AccessibilityNode {
         self.dirty_state |= DirtyState::Updated;
     }
 
+    fn set_level(&mut self, level: usize) {
+        if self.accesskit_node.level() == Some(level) {
+            return;
+        }
+        self.accesskit_node.set_level(level);
+        self.dirty_state |= DirtyState::Updated;
+    }
+
+    fn clear_level(&mut self) {
+        if self.accesskit_node.level().is_none() {
+            return;
+        }
+        self.accesskit_node.clear_level();
+        self.dirty_state |= DirtyState::Updated;
+    }
+
     fn add_action(&mut self, action: accesskit::Action) {
         if self.accesskit_node.supports_action(action) {
             return;
@@ -787,6 +1003,24 @@ impl AccessibilityNode {
             return;
         }
         self.accesskit_node.remove_action(action);
+        self.dirty_state |= DirtyState::Updated;
+    }
+
+    pub(super) fn set_text_selection(&mut self, text_selection: TextSelection) {
+        if let Some(existing_text_selection) = self.accesskit_node.text_selection() &&
+            existing_text_selection == &text_selection
+        {
+            return;
+        }
+        self.accesskit_node.set_text_selection(text_selection);
+        self.dirty_state |= DirtyState::Updated;
+    }
+
+    pub(super) fn clear_text_selection(&mut self) {
+        if self.accesskit_node.text_selection().is_none() {
+            return;
+        }
+        self.accesskit_node.clear_text_selection();
         self.dirty_state |= DirtyState::Updated;
     }
 
@@ -826,17 +1060,13 @@ impl Debug for AccessibilityNode {
             write!(f, "[hidden] ")?;
         }
         write!(f, "{:?}: {:?}", self.id, self.role())?;
-
+        // Writes value truncated to 30 characters.
         let write_truncated = |f: &mut std::fmt::Formatter<'_>, value: &str| {
-            let mut truncated = value.to_string();
-            truncated.truncate(30);
-            let ellipsis = if truncated.len() < value.len() {
-                "…"
-            } else {
-                ""
+            let (truncated, ellipsis) = match value.char_indices().nth(30) {
+                Some((index, _)) => (&value[..index], "…"),
+                None => (value, ""),
             };
-            let truncated = truncated.replace("\n", "↵");
-            write!(f, "\"{truncated}{ellipsis}\"")
+            write!(f, "\"{}{ellipsis}\"", truncated.replace('\n', "↵"))
         };
 
         if let Some(value) = self.value() {
@@ -845,6 +1075,9 @@ impl Debug for AccessibilityNode {
         }
         if let Some(html_tag) = self.html_tag() {
             write!(f, " (html_tag: {html_tag:?})")?;
+        }
+        if let Some(html_id) = self.accesskit_node.html_id() {
+            write!(f, " (html_id: {html_id:?})")?;
         }
         if let Some(label) = self.label() {
             write!(f, "\nlabel: ")?;
@@ -870,6 +1103,26 @@ fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role
         .next()
         .and_then(|aria_role| ARIA_ROLE_TO_ACCESSKIT_ROLE.get(aria_role))
         .cloned()
+}
+
+/// <https://www.w3.org/TR/wai-aria/#namecalculation>
+/// > author: name comes from values provided by the author in explicit markup features such as the
+/// > `aria-label` attribute, the `aria-labelledby` attribute, or the host language labeling
+/// > mechanism, such as the `alt` or `title` attributes in HTML, with HTML `title` attribute having
+/// > the lowest precedence for specifying a text alternative.
+fn name_from_author(element: &ServoLayoutElement) -> Option<String> {
+    // TODO(#50418): Handle recursive name computation; handle other name-from-author sources
+    if let Some(aria_label) = element.attribute(&ns!(), &local_name!("aria-label")) {
+        let aria_label = aria_label.to_string();
+        // <https://www.w3.org/TR/accname/#mapping_additional_nd_te>
+        // > C. [...] if the current node has an aria-label attribute whose value is not the empty
+        // > string, nor, when trimmed of white space, is not the empty string:
+        // > - [...] return the value of aria-label.
+        if !aria_label.trim().is_empty() {
+            return Some(aria_label);
+        }
+    }
+    None
 }
 
 struct AccessibilityNodeIterator<I>
@@ -911,6 +1164,7 @@ bitflags! {
     /// Damage which was caused by changes to the accessibility tree. These changes can cause other
     /// properties to need to be re-computed based on the updated values, either on the same node or
     /// on other nodes.
+    #[must_use]
     #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
     pub(super) struct LocalAccessibilityDamage: u16 {
         /// This node's children changed, and/or any node in its subtree changed.
@@ -921,6 +1175,8 @@ bitflags! {
         const TextChanged = 1 << 2;
         /// This node's visibility changed.
         const VisibilityChanged = 1 << 3;
+        /// This node's label was cleared by name from author, name from contents should be reset.
+        const LabelCleared = 1 << 4;
     }
 }
 
@@ -957,23 +1213,47 @@ impl DirtyState {
     }
 }
 
+bitflags! {
+    /// Flags which may be used in this or future updates to compute serialized properties for a
+    /// given [`AccessibilityNode`].
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Flags: u16 {
+        /// Whether the label for this node was computed from an author-provided name (e.g.
+        /// aria-label), indicating that the name should not be computed from descendant content.
+        const GotNameFromAuthor = 1 << 0;
+    }
+}
 static HTML_ELEMENT_ROLE_MAPPINGS: LazyLock<FxHashMap<LocalName, Role>> = LazyLock::new(|| {
     [
+        (local_name!("abbr"), Role::Abbr),
+        (local_name!("address"), Role::Group),
         (local_name!("article"), Role::Article),
+        // TODO(#50403): role for <aside> depends on context.
         (local_name!("aside"), Role::Complementary),
-        (local_name!("body"), Role::RootWebArea),
+        (local_name!("blockquote"), Role::Blockquote),
+        (local_name!("code"), Role::Code),
+        (local_name!("dd"), Role::Definition),
+        (local_name!("del"), Role::ContentDeletion),
+        (local_name!("dfn"), Role::Term),
+        (local_name!("dl"), Role::DescriptionList),
+        (local_name!("dt"), Role::Term),
+        (local_name!("em"), Role::Emphasis),
+        // TODO(#50403): role for <footer> depends on context.
         (local_name!("footer"), Role::ContentInfo),
-        (local_name!("h1"), Role::Heading),
-        (local_name!("h2"), Role::Heading),
-        (local_name!("h3"), Role::Heading),
-        (local_name!("h4"), Role::Heading),
-        (local_name!("h5"), Role::Heading),
-        (local_name!("h6"), Role::Heading),
+        // TODO(#50403): role for <header> depends on context.
         (local_name!("header"), Role::Banner),
+        // NOTE(#50406): <hgroup> may affect role of descendant elements.
+        (local_name!("hgroup"), Role::Group),
         (local_name!("hr"), Role::Splitter),
+        (local_name!("ins"), Role::ContentInsertion),
         (local_name!("main"), Role::Main),
         (local_name!("nav"), Role::Navigation),
         (local_name!("p"), Role::Paragraph),
+        (local_name!("s"), Role::ContentDeletion),
+        // TODO(#50408): role for <section> depends on accessible name.
+        (local_name!("section"), Role::Region),
+        (local_name!("strong"), Role::Strong),
+        (local_name!("time"), Role::Time),
     ]
     .into_iter()
     .collect()
@@ -982,3 +1262,25 @@ static HTML_ELEMENT_ROLE_MAPPINGS: LazyLock<FxHashMap<LocalName, Role>> = LazyLo
 /// <https://w3c.github.io/aria/#namefromcontent>
 static NAME_FROM_CONTENTS_ROLES: LazyLock<FxHashSet<Role>> =
     LazyLock::new(|| [(Role::Heading), (Role::Link)].into_iter().collect());
+
+/// <https://www.w3.org/TR/wai-aria/#namefromauthor>
+static NAME_FROM_AUTHOR_ROLES: LazyLock<FxHashSet<Role>> = LazyLock::new(|| {
+    [
+        (Role::Article),
+        (Role::Banner),
+        (Role::Blockquote),
+        (Role::Complementary),
+        (Role::ContentInfo),
+        (Role::Definition),
+        (Role::Group),
+        (Role::Heading),
+        (Role::Link),
+        (Role::Main),
+        (Role::Navigation),
+        (Role::Region),
+        (Role::Term),
+        (Role::Time),
+    ]
+    .into_iter()
+    .collect()
+});

@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "components/media/examples",
     "components/svg",
+    "components/vedro/backends/sqlite",
+    "components/vedro/sql",
     "components/xpath",
     "ffi/capi",
     "ports/servoshell",
@@ -27,11 +29,11 @@ publish = true
 # Please also note, that the **default** Rust version in rust-toolchain.toml may be
 # bumped freely.
 # Skip 1.90 which causes mis-compilation: https://github.com/rust-lang/rust/issues/147265
-rust-version = "1.88.0"
+rust-version = "1.89.0"
 
 [workspace.dependencies]
-accesskit = { version = "0.24.0", features = ["serde"] }
-accesskit_consumer = "0.35.0"
+accesskit = { version = "0.25", features = ["serde"] }
+accesskit_consumer = "0.39"
 aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.11", features = ["hazmat", "zeroize"] }
 aes-kw = { version = "0.3", features = ["zeroize"] }
@@ -79,9 +81,9 @@ dwrote = "0.11.5"
 ecdsa = "0.17"
 ed25519-dalek = { version = "3.0", features = ["alloc", "pkcs8", "rand_core", "zeroize"] }
 ed448-goldilocks = "=0.14.0-pre.15"
-egui = "0.34.3"
-egui-winit = { version = "0.34.3", default-features = false }
-egui_glow = "0.34.3"
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+egui-winit = { version = "0.38", default-features = false }
+egui_glow = "0.38"
 elliptic-curve = { version = "0.14", features = ["pkcs8"] }
 encoding_rs = { version = "0.8", features = ["serde"] }
 env_filter = "0.1.4"
@@ -91,12 +93,11 @@ fft-convolver = "0.4"
 flate2 = "1.1"
 font-types = "0.12"
 fontconfig_sys = { package = "yeslogic-fontconfig-sys", version = "6" }
-fontsan = { version = "0.7", default-features = false, features = ["libz-sys", "wuff"] }
+fontsan = { version = "0.8", default-features = false, features = ["libz-sys", "wuff"] }
 freetype-sys = "0.23"
 fst = "0.4"
 futures = { version = "0.3", default-features = false }
 futures-core = { version = "0.3", default-features = false }
-futures-intrusive = "0.5"
 futures-util = { version = "0.3", default-features = false }
 gaol = "0.2.1"
 gilrs = "0.11.1"
@@ -118,8 +119,7 @@ gstreamer-sys = "0.25"
 gstreamer-video = "0.25"
 gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
 half = "2"
-harfbuzz-sys = { version = "0.8", default-features = false }
-hashlink = "0.11"
+hashlink = "0.12"
 harfrust = "0.15"
 headers = "0.4"
 hilog = "0.2.2"
@@ -136,22 +136,23 @@ icu_casemap = "2.1.0"
 icu_locale_core = "2.1.0"
 icu_properties = "2.1.0"
 icu_segmenter = "2.1.0"
+ico = "0.6"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
 imsz = "0.4"
 indexmap = { version = "2.14.0", features = ["std"] }
 inventory = "0.3.24"
 ipc-channel = "0.23"
-itertools = "0.15"
+itertools = "0.16"
 jiff = "1.0.0"
 jni = "0.22"
-js = { package = "mozjs", version = "=0.28.0", default-features = false, features = ["intl", "libz-sys"] }
+js = { package = "mozjs", version = "=0.29.2", default-features = false, features = ["intl", "libz-sys"] }
 k12 = "0.5"
 keccak = "0.2"
 keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
 kurbo = { version = "0.13.1", features = ["euclid"] }
 libc = "0.2"
 log = "0.4.32"
-mach2 = "0.7"
+mach2 = "0.8"
 malloc_size_of_derive = "0.1"
 markup5ever = "0.40"
 memmap2 = "0.9.10"
@@ -202,8 +203,8 @@ phf = { version = "0.14", features = ["macros"] }
 phf_codegen = "0.14"
 phf_shared = "0.14"
 pkcs8 = "0.11"
-pollster = "1.0"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
+precis-profiles = "0.2.0"
 prettyplease = "0.2.32"
 proc-macro2 = "1"
 quick_cache = { version = "0.7.0", default-features = false, features = ["custom-hasher"] }
@@ -215,25 +216,24 @@ rayon = "1"
 read-fonts = "0.46"
 realfft = "3.5.0"
 regex = "1.12"
-resvg = "0.50.0"
+resvg = "0.51.0"
 rfd = "0.18.0"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustc-demangle = "0.1"
 rustc-hash = "2.1.2"
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "1.14"
 rustls-platform-verifier = "0.7.0"
 sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
-sea-query-rusqlite = "0.8.0"
-selectors = "0.43.0"
+selectors = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
 serde = "1.0.228"
 serde_bytes = "0.11"
 serde_core = "1.0.226"
 serde_json = "1.0"
 serde_test = "1.0"
 serde_with = "3.13"
-servo_arc = "0.6.0"
+servo_arc = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
 sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
@@ -244,23 +244,23 @@ speexdsp-resampler = "0.1.0"
 sponge-cursor = "0.1"
 string_cache = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-stylo = { version = "0.25.0", git = "https://github.com/cvbnm-dev/stylo", rev = "1619fc9e610efc01287ed7b5522994f852f9b2b9" }
-stylo_atoms = { version = "0.25.0" }
-stylo_dom = { version = "0.25.0" }
-stylo_malloc_size_of = { version = "0.25.0" }
-stylo_static_prefs = { version = "0.25.0" }
-stylo_traits = { version = "0.25.0" }
+stylo = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
+stylo_atoms = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
+stylo_dom = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
+stylo_malloc_size_of = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
+stylo_static_prefs = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
+stylo_traits = { git = "https://github.com/cvbnm-dev/stylo", rev = "f2718c8da3f4410891002cdda6a293ab42ea4ba4" }
 surfman = "0.14.0"
 svgtypes = "0.16"
 swapper = "0.1"
 syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "parsing"] }
 synstructure = "0.13"
 sys-locale = "0.3"
-taffy = { version = "0.16.1", default-features = false, features = ["calc", "grid", "std"] }
+taffy = { version = "0.17.0", default-features = false, features = ["calc", "grid", "std"] }
 tempfile = "3"
 tendril = { version = "0.5", features = ["encoding_rs"] }
-tikv-jemalloc-sys = "0.6.1"
-tikv-jemallocator = "0.6.1"
+tikv-jemalloc-sys = "0.8"
+tikv-jemallocator = "0.8"
 time = { package = "time", version = "0.3", features = ["large-dates", "local-offset", "serde"] }
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging"] }
@@ -278,10 +278,9 @@ unicode-script = "0.5"
 unicode-segmentation = "1.13.3"
 unicode_categories = "0.1.1"
 url = "2.5"
-urlpattern = "0.3"
+urlpattern = "0.6"
 uuid = { version = "1.23.3", features = ["v4", "v5"] }
-vello = "0.12"
-vello_cpu = { version = "0.2.0", features = ["multithreading"] }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "multithreading", "text", "u8_pipeline"] }
 walkdir = "2.5"
 warp = "0.4.2"
 web_atoms = "0.3.0"
@@ -289,10 +288,12 @@ webdriver = "0.54.0"
 webpki-roots = "1.0"
 webrender = { version = "0.70.1", features = ["serde"] }
 webrender_api = "0.70"
-wgpu-core = "30"
-wgpu-types = "30"
+wgpu-core = "31"
+wgpu-core-remote = "31"
+wgpu-core-remote-types = "31"
+wgpu-types = "31"
 winapi = "0.3"
-windows-sys = "0.61"
+windows-sys = "0.101"
 winit = "0.30.13"
 winresource = "0.1"
 wio = "0.2"
@@ -305,7 +306,7 @@ xcomponent-sys = "0.4.0"
 xml = "1.1"
 xml5ever = "0.40"
 yuv = { version = "0.8.14", features = ["rayon"] }
-zbus = "5.19"
+zbus = "6.9"
 zeroize = "1.8"
 
 ############################################################################################
@@ -341,6 +342,7 @@ script_bindings = { package = "servo-script-bindings", version = "=0.9.0", path 
 script_traits = { package = "servo-script-traits", version = "=0.9.0", path = "components/shared/script" }
 script_webcrypto = { package = "servo-script-webcrypto", version = "=0.9.0", path = "components/script_webcrypto" }
 script_webgpu = { package = "servo-script-webgpu", version = "=0.9.0", path = "components/script_webgpu" }
+sea-query-rusqlite = { package = "servo-sea-query-rusqlite", version = "=0.9.0", path = "third_party/sea-query-rusqlite" }
 servo = { version = "=0.9.0", path = "components/servo", default-features = false }
 servo-allocator = { version = "=0.9.0", path = "components/allocator" }
 servo-background-hang-monitor = { version = "=0.9.0", path = "components/background_hang_monitor" }
@@ -375,12 +377,18 @@ servo-url = { version = "=0.9.0", path = "components/url" }
 servo-wakelock = { version = "=0.9.0", path = "components/wakelock" }
 servo-webvtt = { version = "=0.9.0", path = "components/webvtt" }
 storage = { package = "servo-storage", version = "=0.9.0", path = "components/storage" }
+speech_traits = { package = "servo-speech-traits", version = "=0.9.0", path = "components/shared/speech" }
 storage_traits = { package = "servo-storage-traits", version = "=0.9.0", path = "components/shared/storage" }
 timers = { package = "servo-timers", version = "=0.9.0", path = "components/timers" }
+vedro = { version = "=0.9.0", path = "components/vedro/vedro" }
+vedro-sql = { version = "=0.9.0", path = "components/vedro/sql" }
+vedro-sqlite = { version = "=0.9.0", path = "components/vedro/backends/sqlite" }
+vedro-types = { version = "=0.9.0", path = "components/vedro/types" }
 webdriver_server = { package = "servo-webdriver-server", version = "=0.9.0", path = "components/webdriver_server" }
 webgl = { package = "servo-webgl", version = "=0.9.0", path = "components/webgl", default-features = false }
 webgpu = { package = "servo-webgpu", version = "=0.9.0", path = "components/webgpu" }
 webgpu_traits = { package = "servo-webgpu-traits", version = "=0.9.0", path = "components/shared/webgpu" }
+webrtc = { package = "servo-webrtc", version = "=0.9.0", path = "components/webrtc" }
 webxr = { package = "servo-webxr", version = "=0.9.0", path = "components/webxr" }
 webxr-api = { package = "servo-webxr-api", version = "=0.9.0", path = "components/shared/webxr" }
 xpath = { package = "servo-xpath", version = "=0.9.0", path = "components/xpath" }
@@ -484,6 +492,8 @@ codegen-units = 1
 #
 # Or for mozjs:
 #
+# mozjs = { path = "../mozjs/mozjs" }
+# mozjs_sys = { path = "../mozjs/mozjs-sys" }
 #
 # Or for CSP crate:
 # content-security-policy = { path = "../rust-content-security-policy" }

@@ -18,6 +18,7 @@ use js::jsapi::{
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
 use js::panic::maybe_resume_unwind;
+use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
     Compile1, ConvertFrontendErrorsToRuntimeErrors, GetPromiseState, InstantiateGlobalStencil,
     IsPromiseObject, JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
@@ -34,9 +35,11 @@ use servo_url::ServoUrl;
 
 use crate::DomTypeHolder;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
-use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, report_pending_exception};
+use crate::dom::bindings::error::{Error, ErrorResult, report_pending_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::promise::Promise;
+use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
@@ -174,8 +177,8 @@ impl GlobalScope {
             external: options.contains(ScriptOptions::External),
             url: &url,
         };
-        if let Some(unminified_js_dir) = self.unminified_js_dir() {
-            unminify_js(&mut script_source, unminified_js_dir);
+        if self.unminify_javascript() {
+            unminify_js(&mut script_source);
         }
         let mut source = transform_str_to_source_text(&script_source.source);
 
@@ -309,20 +312,8 @@ impl GlobalScope {
                     // Step 8.3. Otherwise, rethrow errors is false. Perform the following steps:
                     // Report an exception given by evaluationStatus.[[Value]] for script's
                     // settings object's global object.
-                    (RethrowErrors::No, false) => {
+                    (RethrowErrors::No, _) => {
                         report_pending_exception(cx);
-                        return Err(Error::JSFailed);
-                    },
-                    (RethrowErrors::No, true) => {
-                        unsafe { JS_ClearPendingException(cx) };
-                        self.report_an_error(
-                            cx,
-                            ErrorInfo {
-                                message: String::from("Script error."),
-                                ..Default::default()
-                            },
-                            HandleValue::null(),
-                        );
                         return Err(Error::JSFailed);
                     },
                 }
@@ -356,7 +347,6 @@ impl GlobalScope {
         &self,
         cx: &mut JSContext,
         module_tree: RootedTraceableBox<Rc<ModuleTree>>,
-        _rethrow_errors: bool,
     ) {
         // Step 1. Let settings be the settings object of script.
         // NOTE(pylbrecht): "settings" is `self` here.
@@ -380,8 +370,14 @@ impl GlobalScope {
             // Step 6. If script's error to rethrow is not null, then set evaluationPromise to a
             // promise rejected with script's error to rethrow.
             if let Some(exception) = module_tree.rethrow_error() {
-                JS_SetPendingException(cx, exception.handle(), ExceptionStackBehavior::Capture);
-                report_pending_exception(cx);
+                let evaluation_promise = Promise::new_rejected(cx, self, exception.handle());
+                let handler = PromiseNativeHandler::new(
+                    cx,
+                    self,
+                    None,
+                    Some(Box::new(ReportErrorRejectionHandler)),
+                );
+                evaluation_promise.append_native_handler(cx, &handler);
                 return;
             }
 
@@ -424,17 +420,13 @@ impl GlobalScope {
             // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
             // with reason, report an exception given by reason for script's settings object's
             // global object.
-            let throw_result = unsafe {
+            unsafe {
                 ThrowOnModuleEvaluationFailure(
                     cx,
                     evaluation_promise.handle(),
-                    ModuleErrorBehaviour::ThrowModuleErrorsSync,
+                    ModuleErrorBehaviour::ReportModuleErrorsAsync,
                 )
             };
-
-            if !throw_result {
-                report_pending_exception(cx);
-            }
         });
     }
 
@@ -507,5 +499,15 @@ pub(crate) fn maybe_associate_with_script(
                 &PrivateValue(Rc::into_raw(module_script_data) as *const _),
             );
         }
+    }
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+struct ReportErrorRejectionHandler;
+
+impl Callback for ReportErrorRejectionHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: HandleValue) {
+        JS_SetPendingException(cx, v, ExceptionStackBehavior::Capture);
+        report_pending_exception(cx);
     }
 }

@@ -1077,6 +1077,7 @@ impl SequentialLayoutState {
     pub(crate) fn place_float_fragment(
         &mut self,
         box_fragment: &BoxFragment,
+        logical_rect: &LogicalRect<Au>,
         containing_block: &ContainingBlock,
         margins_collapsing_with_parent_containing_block: CollapsedMargin,
         block_offset_from_containing_block_top: Au,
@@ -1094,16 +1095,12 @@ impl SequentialLayoutState {
 
         let style = box_fragment.style().clone();
         let container_writing_mode = containing_block.style.writing_mode;
-        let logical_float_size = LogicalVec2::from_physical_size(
-            &box_fragment.content_rect().size,
-            container_writing_mode,
-        );
         let pbm_sums = LogicalSides::from_physical(
             &box_fragment.padding_border_margin(),
             container_writing_mode,
         );
         let margin_box_start_corner = self.floats.add_float(&PlacementInfo {
-            size: logical_float_size + pbm_sums.sum(),
+            size: logical_rect.size + pbm_sums.sum(),
             side: FloatSide::from_style_and_container_writing_mode(&style, container_writing_mode)
                 .expect("Float box wasn't floated!"),
             clear: Clear::from_style_and_container_writing_mode(&style, container_writing_mode),
@@ -1127,16 +1124,9 @@ impl SequentialLayoutState {
             block: new_position_in_bfc.block - block_start_of_containing_block_in_bfc,
         };
 
-        let rect = LogicalRect {
+        LogicalRect {
             start_corner: new_position_in_containing_block,
-            size: LogicalVec2::from_physical_size(
-                &box_fragment.content_rect().size,
-                container_writing_mode,
-            ),
-        };
-        box_fragment
-            .base
-            .set_rect(rect.as_physical_deprecated(containing_block));
-        rect
+            size: logical_rect.size,
+        }
     }
 }

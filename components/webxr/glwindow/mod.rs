@@ -54,6 +54,7 @@ pub trait GlWindow {
         GlWindowMode::Blit
     }
     fn display_handle(&self) -> DisplayHandle<'_>;
+    fn set_quitter(&self, quitter: Quitter);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,10 +315,8 @@ impl DeviceAPI for GlWindowDevice {
         self.events.callback(Event::SessionEnd);
     }
 
-    fn set_quitter(&mut self, _: Quitter) {
-        // Glwindow currently doesn't have any way to end its own session
-        // XXXManishearth add something for this that listens for the window
-        // being closed
+    fn set_quitter(&mut self, quitter: Quitter) {
+        self.window.set_quitter(quitter);
     }
 
     fn update_clip_planes(&mut self, near: f32, far: f32) {
@@ -408,7 +407,11 @@ impl GlWindowDevice {
         let swap_chains = SwapChains::new();
         let layer_manager = None;
 
-        let shader = GlWindowShader::new(gl.clone(), window.get_mode());
+        let shader = GlWindowShader::new(
+            gl.clone(),
+            window.get_mode(),
+            device.surface_gl_texture_target(),
+        );
         debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
 
         Ok(GlWindowDevice {
@@ -610,9 +613,24 @@ struct GlWindowShader {
 const VERTEX_ATTRIBUTE: u32 = 0;
 const VERTICES: &[[f32; 2]; 4] = &[[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]];
 
-const PASSTHROUGH_VERTEX_SHADER: &str = "
-  #version 330 core
-  layout(location=0) in vec2 coord;
+const GLSL_VERSION_DESKTOP: &str = "#version 330 core\n";
+const GLSL_VERSION_ES: &str = "#version 300 es\n";
+const GLSL_PRECISION_ES: &str = "precision highp float;\n";
+
+const SAMPLE_IMAGE_2D: &str = "uniform sampler2D image;
+  vec4 sample_image(vec2 coord) {
+    return texture(image, coord);
+  }
+";
+
+const SAMPLE_IMAGE_RECT: &str = "uniform sampler2DRect image;
+  uniform vec2 image_size;
+  vec4 sample_image(vec2 coord) {
+    return texture(image, coord * image_size);
+  }
+";
+
+const PASSTHROUGH_VERTEX_SHADER: &str = "layout(location=0) in vec2 coord;
   out vec2 vTexCoord;
   void main(void) {
     gl_Position = vec4(coord, 0.0, 1.0);
@@ -620,39 +638,31 @@ const PASSTHROUGH_VERTEX_SHADER: &str = "
   }
 ";
 
-const PASSTHROUGH_FRAGMENT_SHADER: &str = "
-  #version 330 core
-  layout(location=0) out vec4 color;
-  uniform sampler2D image;
+const PASSTHROUGH_FRAGMENT_SHADER: &str = "layout(location=0) out vec4 color;
   in vec2 vTexCoord;
   void main() {
-    color = texture(image, vTexCoord);
+    color = sample_image(vTexCoord);
   }
 ";
 
-const ANAGLYPH_VERTEX_SHADER: &str = "
-  #version 330 core
-  layout(location=0) in vec2 coord;
+const ANAGLYPH_VERTEX_SHADER: &str = "layout(location=0) in vec2 coord;
   uniform float wasted; // What fraction of the image is wasted?
   out vec2 left_coord;
   out vec2 right_coord;
   void main(void) {
     gl_Position = vec4(coord, 0.0, 1.0);
     vec2 coordn = coord * 0.5 + 0.5;
-    left_coord = vec2(mix(wasted/2, 0.5, coordn.x), coordn.y);
-    right_coord = vec2(mix(0.5, 1-wasted/2, coordn.x), coordn.y);
+    left_coord = vec2(mix(wasted/2.0, 0.5, coordn.x), coordn.y);
+    right_coord = vec2(mix(0.5, 1.0-wasted/2.0, coordn.x), coordn.y);
   }
 ";
 
-const ANAGLYPH_RED_CYAN_FRAGMENT_SHADER: &str = "
-  #version 330 core
-  layout(location=0) out vec4 color;
-  uniform sampler2D image;
+const ANAGLYPH_RED_CYAN_FRAGMENT_SHADER: &str = "layout(location=0) out vec4 color;
   in vec2 left_coord;
   in vec2 right_coord;
   void main() {
-    vec4 left_color = texture(image, left_coord);
-    vec4 right_color = texture(image, right_coord);
+    vec4 left_color = sample_image(left_coord);
+    vec4 right_color = sample_image(right_coord);
     float red = left_color.x;
     float green = right_color.y;
     float blue = right_color.z;
@@ -660,9 +670,7 @@ const ANAGLYPH_RED_CYAN_FRAGMENT_SHADER: &str = "
   }
 ";
 
-const SPHERICAL_VERTEX_SHADER: &str = "
-  #version 330 core
-  layout(location=0) in vec2 coord;
+const SPHERICAL_VERTEX_SHADER: &str = "layout(location=0) in vec2 coord;
   out vec2 lon_lat;
   const float PI = 3.141592654;
   void main(void) {
@@ -671,10 +679,7 @@ const SPHERICAL_VERTEX_SHADER: &str = "
   }
 ";
 
-const SPHERICAL_FRAGMENT_SHADER: &str = "
-  #version 330 core
-  layout(location=0) out vec4 color;
-  uniform sampler2D image;
+const SPHERICAL_FRAGMENT_SHADER: &str = "layout(location=0) out vec4 color;
   in vec2 lon_lat;
   void main() {
     vec3 direction = vec3(
@@ -708,14 +713,25 @@ const SPHERICAL_FRAGMENT_SHADER: &str = "
       vTexCoord.x = direction.x / (direction.z*6.0) + 3.0/6.0;
       vTexCoord.y = direction.y / (direction.z*4.0) + 3.0/4.0;
     }
-    color = texture(image, vTexCoord);
+    color = sample_image(vTexCoord);
   }
 ";
 
 impl GlWindowShader {
-    fn new(gl: Rc<Gl>, mode: GlWindowMode) -> Option<GlWindowShader> {
+    fn new(gl: Rc<Gl>, mode: GlWindowMode, texture_target: u32) -> Option<GlWindowShader> {
         // The shader source
-        let (vertex_source, fragment_source) = match mode {
+        let is_embedded = gl.version().is_embedded;
+        let (version, precision) = if is_embedded {
+            (GLSL_VERSION_ES, GLSL_PRECISION_ES)
+        } else {
+            (GLSL_VERSION_DESKTOP, "")
+        };
+        let sample_image = if !is_embedded && texture_target == gl::TEXTURE_RECTANGLE {
+            SAMPLE_IMAGE_RECT
+        } else {
+            SAMPLE_IMAGE_2D
+        };
+        let (vertex_body, fragment_body) = match mode {
             GlWindowMode::Blit => {
                 return None;
             },
@@ -727,11 +743,8 @@ impl GlWindowShader {
             },
             GlWindowMode::Spherical => (SPHERICAL_VERTEX_SHADER, SPHERICAL_FRAGMENT_SHADER),
         };
-
-        // TODO: work out why shaders don't work on macos
-        if cfg!(target_os = "macos") {
-            log::warn!("XR shaders may not render on MacOS.");
-        }
+        let vertex_source = format!("{version}{vertex_body}");
+        let fragment_source = format!("{version}{precision}{sample_image}{fragment_body}");
 
         unsafe {
             // The four corners of the window in a VAO, set to attribute 0
@@ -759,10 +772,10 @@ impl GlWindowShader {
             let program = gl.create_program().unwrap();
             let vertex_shader = gl.create_shader(gl::VERTEX_SHADER).unwrap();
             let fragment_shader = gl.create_shader(gl::FRAGMENT_SHADER).unwrap();
-            gl.shader_source(vertex_shader, vertex_source);
+            gl.shader_source(vertex_shader, &vertex_source);
             gl.compile_shader(vertex_shader);
             gl.attach_shader(program, vertex_shader);
-            gl.shader_source(fragment_shader, fragment_source);
+            gl.shader_source(fragment_shader, &fragment_source);
             gl.compile_shader(fragment_shader);
             gl.attach_shader(program, fragment_shader);
             gl.link_program(program);
@@ -831,6 +844,17 @@ impl GlWindowShader {
 
             self.gl.active_texture(gl::TEXTURE0);
             self.gl.bind_texture(texture_target, texture_id);
+
+            let image_location = self.gl.get_uniform_location(self.program, "image");
+            self.gl.uniform_1_i32(image_location.as_ref(), 0);
+            if texture_target == gl::TEXTURE_RECTANGLE {
+                let image_size_location = self.gl.get_uniform_location(self.program, "image_size");
+                self.gl.uniform_2_f32(
+                    image_size_location.as_ref(),
+                    texture_size.width as f32,
+                    texture_size.height as f32,
+                );
+            }
 
             match self.mode {
                 GlWindowMode::StereoRedCyan => {

@@ -82,7 +82,7 @@ use crate::dom::bindings::inheritance::{
 use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
 };
-use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comparator::{DomPositionContainment, compare_dom_positions};
 use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext};
@@ -475,8 +475,9 @@ impl Node {
             }
         };
 
-        for node in root.traverse_preorder(ShadowIncluding::No) {
-            cleanup_node(cx, &node);
+        rooted_vec!(let nodes <- root.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No).map(|node| Dom::from_ref(&**node)));
+        for node in nodes.iter() {
+            cleanup_node(cx, node);
 
             // Make sure that we don't accidentally initialize the rare data for this node
             // by setting it to None
@@ -801,7 +802,7 @@ impl Node {
                 let Some(cursor) = entry.upgrade() else {
                     return false;
                 };
-                cursor.pre_remove_steps(&root, self);
+                cursor.pre_remove_steps(no_gc, &root, self);
                 true
             });
         }
@@ -1095,39 +1096,31 @@ impl Node {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor>
-    pub(crate) fn is_inclusive_ancestor_of(&self, child: &Node) -> bool {
+    pub(crate) fn is_inclusive_ancestor_of(&self, no_gc: &NoGC, child: &Node) -> bool {
         // > An inclusive ancestor is an object or one of its ancestors.
-        self == child || self.is_ancestor_of(child)
+        self == child || self.is_ancestor_of(no_gc, child)
     }
 
     /// <https://dom.spec.whatwg.org/#concept-tree-ancestor>
-    pub(crate) fn is_ancestor_of(&self, possible_descendant: &Node) -> bool {
+    pub(crate) fn is_ancestor_of(&self, no_gc: &NoGC, possible_descendant: &Node) -> bool {
         // > An object A is called an ancestor of an object B if and only if B is a descendant of A.
-        let mut current = &possible_descendant.parent_node;
-        let mut done = false;
-
-        while let Some(node) = current.if_is_some(|node| {
-            done = node == self;
-            &node.parent_node
-        }) {
-            if done {
-                break;
-            }
-            current = node
-        }
-        done
+        possible_descendant
+            .ancestors_unrooted(no_gc)
+            .any(|ancestor| ancestor == *self)
     }
 
     /// <https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor>
-    fn is_host_including_inclusive_ancestor(&self, child: &Node) -> bool {
+    fn is_host_including_inclusive_ancestor(&self, no_gc: &NoGC, child: &Node) -> bool {
         // An object A is a host-including inclusive ancestor of an object B, if either A is an inclusive ancestor of B,
         // or if B’s root has a non-null host and A is a host-including inclusive ancestor of B’s root’s host.
-        self.is_inclusive_ancestor_of(child) ||
+        self.is_inclusive_ancestor_of(no_gc, child) ||
             child
                 .GetRootNode(&GetRootNodeOptions::empty())
                 .downcast::<DocumentFragment>()
                 .and_then(|fragment| fragment.host())
-                .is_some_and(|host| self.is_host_including_inclusive_ancestor(host.upcast()))
+                .is_some_and(|host| {
+                    self.is_host_including_inclusive_ancestor(no_gc, host.upcast())
+                })
     }
 
     /// <https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor>
@@ -1466,7 +1459,7 @@ impl Node {
 
         // Step 2. If node is a host-including inclusive ancestor of newParent, then throw a
         // "HierarchyRequestError" DOMException.
-        if node.is_host_including_inclusive_ancestor(new_parent) {
+        if node.is_host_including_inclusive_ancestor(cx.no_gc(), new_parent) {
             return Err(Error::HierarchyRequest(Some(
                 "`node` node cannot be the inclusive ancestor of the `newParent` node".into(),
             )));
@@ -1725,7 +1718,7 @@ impl Node {
     pub(crate) fn query_selector(
         &self,
         no_gc: &NoGC,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<Option<DomRoot<Element>>> {
         embedder_traits::navigation_observation::Effect::Lookup.record();
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
@@ -1743,7 +1736,7 @@ impl Node {
         let first_matching_element = with_layout_state(|| {
             let layout_node: LayoutDom<'_, _> = unsafe { traced_node.to_layout() };
             ServoDangerousStyleNode::from(layout_node)
-                .scope_match_a_selectors_string::<QueryFirst>(document_url, &selectors.str())
+                .scope_match_a_selectors_string::<QueryFirst>(document_url, selectors.as_str(no_gc))
         })?;
 
         Ok(first_matching_element.map(ServoDangerousStyleElement::rooted))
@@ -1755,7 +1748,7 @@ impl Node {
     pub(crate) fn query_selector_all(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<DomRoot<NodeList>> {
         embedder_traits::navigation_observation::Effect::Lookup.record();
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
@@ -1770,8 +1763,10 @@ impl Node {
         let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
         let matching_elements = with_layout_state(|| {
             let layout_node: LayoutDom<'_, _> = unsafe { unrooted_node.to_layout() };
-            ServoDangerousStyleNode::from(layout_node)
-                .scope_match_a_selectors_string::<QueryAll>(document_url, &selectors.str())
+            ServoDangerousStyleNode::from(layout_node).scope_match_a_selectors_string::<QueryAll>(
+                document_url,
+                selectors.as_str(cx.no_gc()),
+            )
         })?;
         let iter = matching_elements
             .into_iter()
@@ -1975,7 +1970,7 @@ impl Node {
     #[cfg(feature = "devtools")]
     pub(crate) fn summarize(&self, cx: &mut JSContext) -> devtools_traits::NodeInfo {
         use crate::conversions::Convert;
-        use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+        use crate::dom::bindings::codegen::Bindings::CSSStylePropertiesBinding::CSSStylePropertiesMethods;
         let USVString(base_uri) = self.BaseURI();
         let node_type = self.NodeType();
         let pipeline = self.owner_window().pipeline_id();
@@ -2006,7 +2001,7 @@ impl Node {
         let element = self.downcast::<Element>();
         let display = element
             .map(|elem| window.GetComputedStyle(cx, elem, None))
-            .map(|style| style.Display(cx.no_gc()).into());
+            .map(|style| style.Display(cx).into());
 
         // It is not entirely clear when this should be set to false.
         // Firefox considers nodes with "display: contents" to be displayed.
@@ -2510,7 +2505,7 @@ impl Node {
         };
 
         // Step 5. If node has a form owner:
-        if button.form_owner().is_some() {
+        if button.form_owner_unrooted(cx.no_gc()).is_some() {
             // Step 5.1. If element is a submit button, then return null.
             if button.is_submit_button() {
                 return None;
@@ -2668,7 +2663,8 @@ impl Node {
         // of node’s shadow-including inclusive descendants, in shadow-including
         // tree order:
         if &*old_doc != document {
-            for descendant in node.traverse_preorder(ShadowIncluding::Yes) {
+            rooted_vec!(let nodes <- node.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes).map(|node| Dom::from_ref(&**node)));
+            for descendant in nodes.iter() {
                 // Step 3.1. Set inclusiveDescendant’s node document to document.
                 descendant.set_owner_doc(document);
 
@@ -2737,7 +2733,7 @@ impl Node {
                 }
 
                 // Step 3.4. Run the adopting steps with inclusiveDescendant and oldDocument.
-                vtable_for(&descendant).adopting_steps(cx, &old_doc);
+                vtable_for(descendant).adopting_steps(cx, &old_doc);
             }
 
             // It's possible that in the process of adopting this node a Range has moved from the
@@ -2774,7 +2770,7 @@ impl Node {
         }
 
         // Step 2. If node is a host-including inclusive ancestor of parent, then throw a "HierarchyRequestError" DOMException.
-        if node.is_host_including_inclusive_ancestor(parent) {
+        if node.is_host_including_inclusive_ancestor(no_gc, parent) {
             return Err(Error::HierarchyRequest(Some(
                 "Node is a host-including inclusive ancestor of parent".to_owned(),
             )));
@@ -2872,7 +2868,7 @@ impl Node {
                         .any(|c| !excluded(c.upcast()))
                     {
                         return Err(Error::HierarchyRequest(Some(
-                            "Parent has an element child".to_owned(),
+                            "Document may only have one child Element".to_owned(),
                         )));
                     }
                     if let Some(child) = child &&
@@ -3083,7 +3079,8 @@ impl Node {
 
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
-            for descendant in kid.traverse_preorder(ShadowIncluding::Yes) {
+            rooted_vec!(let descendants <- kid.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes).map(|node| Dom::from_ref(&**node)));
+            for descendant in descendants.iter() {
                 // Step 7.7.1. Run the insertion steps with inclusiveDescendant.
                 // This is done in `parent.add_child()`.
 
@@ -3139,8 +3136,7 @@ impl Node {
                 // is scoped is true, then append inclusiveDescendant’s node
                 // document to inclusiveDescendant’s custom element registry’s
                 // scoped document set.
-                else if let Some(shadow_root) =
-                    DomRoot::downcast::<ShadowRoot>(descendant.clone()) &&
+                else if let Some(shadow_root) = descendant.clone().downcast::<ShadowRoot>() &&
                     let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
                     custom_element_registry.is_scoped()
                 {
@@ -3151,7 +3147,7 @@ impl Node {
                 //           in shadow-including tree order, append inclusiveDescendant to staticNodeList.
                 static_node_list
                     .get_or_insert_default()
-                    .push(descendant.as_traced());
+                    .push(descendant.clone());
             }
         }
 
@@ -3234,7 +3230,7 @@ impl Node {
         document.add_script_and_layout_blocker();
 
         // Step 1. Let removedNodes be parent’s children.
-        rooted_vec!(let removed_nodes <- parent.children().map(|child| DomRoot::as_traced(&child)));
+        rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
 
         // Step 2. Let addedNodes be the empty set.
         // Step 3. If node is a DocumentFragment node, then set addedNodes to node’s children.
@@ -3480,6 +3476,7 @@ impl Node {
                     None,
                     // https://github.com/whatwg/dom/issues/378
                     document.origin().clone(),
+                    None,
                     is_html_doc,
                     None,
                     None,
@@ -3957,6 +3954,29 @@ impl Node {
                     .any(|sibling| sibling == my_ancestors[i])
             );
             Ordering::Less
+        }
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-node-getrootnode>
+    ///
+    /// > The getRootNode(options) method steps are to return
+    /// > this’s shadow-including root if options["composed"] is true;
+    /// > otherwise this’s root.
+    ///
+    /// Since options["composed"] is by default false, this assumes that
+    /// no GetRootNodeOptions are passed from JS. Therefore, only use this
+    /// method internally when you know it does not need to be composed.
+    pub(crate) fn root_node_unrooted<'a>(&self, no_gc: &'a NoGC) -> UnrootedDom<'a, Node> {
+        if let Some(shadow_root) = self.containing_shadow_root_unrooted(no_gc) {
+            return UnrootedDom::upcast::<Node>(shadow_root);
+        }
+
+        if self.is_connected() {
+            UnrootedDom::upcast::<Node>(self.owner_document_unrooted(no_gc))
+        } else {
+            self.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
+                .last()
+                .unwrap()
         }
     }
 }
@@ -4564,9 +4584,8 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         // DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC, and either
         // DOCUMENT_POSITION_PRECEDING or DOCUMENT_POSITION_FOLLOWING, with the constraint
         // that this is to be consistent, together.
-        let options = GetRootNodeOptions { composed: false };
-        let node1_root = node1.map(|node| node.GetRootNode(&options));
-        let node2_root = node2.map(|node| node.GetRootNode(&options));
+        let node1_root = node1.map(|node| node.root_node_unrooted(no_gc));
+        let node2_root = node2.map(|node| node.root_node_unrooted(no_gc));
         if node1_root.is_none() || node2_root.is_none() || node1_root != node2_root {
             // Auto-deref and compare the addresses of GC-owned `&Node`s,
             // more stable than addresses of SmallVec-owned `&Root<Dom<Node>>`
@@ -4621,10 +4640,10 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-node-contains>
-    fn Contains(&self, maybe_other: Option<&Node>) -> bool {
+    fn Contains(&self, no_gc: &NoGC, maybe_other: Option<&Node>) -> bool {
         match maybe_other {
             None => false,
-            Some(other) => self.is_inclusive_ancestor_of(other),
+            Some(other) => self.is_inclusive_ancestor_of(no_gc, other),
         }
     }
 
@@ -4699,6 +4718,11 @@ pub(crate) trait NodeTraits {
     fn owner_global(&self) -> DomRoot<GlobalScope>;
     /// If this [`Node`] is contained in a [`ShadowRoot`] return it, otherwise `None`.
     fn containing_shadow_root(&self) -> Option<DomRoot<ShadowRoot>>;
+    /// If this [`Node`] is contained in a [`ShadowRoot`] return it, otherwise `None`.
+    fn containing_shadow_root_unrooted<'no_gc>(
+        &self,
+        no_gc: &'no_gc NoGC,
+    ) -> Option<UnrootedDom<'no_gc, ShadowRoot>>;
     /// Get the stylesheet owner for this node: either the [`Document`] or the [`ShadowRoot`]
     /// of the node.
     fn stylesheet_list_owner(&self) -> StyleSheetListOwner;
@@ -4730,6 +4754,13 @@ impl<T: DerivedFrom<Node> + DomObject> NodeTraits for T {
 
     fn containing_shadow_root(&self) -> Option<DomRoot<ShadowRoot>> {
         Node::containing_shadow_root(self.upcast())
+    }
+
+    fn containing_shadow_root_unrooted<'no_gc>(
+        &self,
+        no_gc: &'no_gc NoGC,
+    ) -> Option<UnrootedDom<'no_gc, ShadowRoot>> {
+        Node::containing_shadow_root_unrooted(self.upcast(), no_gc)
     }
 
     fn stylesheet_list_owner(&self) -> StyleSheetListOwner {
@@ -4785,6 +4816,7 @@ impl VirtualMethods for Node {
         }
 
         if event.type_() == atom!("keydown") &&
+            event.IsTrusted() &&
             let Some(event) = event.downcast::<KeyboardEvent>()
         {
             self.owner_document()

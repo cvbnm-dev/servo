@@ -97,6 +97,17 @@ impl<T> RangeAny<T> {
         })
     }
 
+    /// Return a zero-length range collapsed at the given index.
+    pub fn collapsed_at(index: T) -> Self
+    where
+        T: Copy,
+    {
+        Self(RangeAnyInner::Range {
+            start: index,
+            end: index,
+        })
+    }
+
     /// Returns a `RangeAny` that represents the range from the start to the given end.
     pub fn from_start_to(end: T) -> Self {
         Self(RangeAnyInner::RangeTo { end })
@@ -196,6 +207,11 @@ macro_rules! unicode_length_type {
 
         impl $type_name {
             const ZERO: Self = Self(0);
+
+            #[inline]
+            pub fn saturating_add(self, value: Self) -> Self {
+                Self(self.0.saturating_add(value.0))
+            }
 
             #[inline]
             pub fn saturating_sub(self, value: Self) -> Self {

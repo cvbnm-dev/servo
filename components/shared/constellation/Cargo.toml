@@ -17,12 +17,13 @@ path = "lib.rs"
 bluetooth = []
 subtlecrypto = []
 devtools = ["dep:devtools_traits"]
-webgpu = ["dep:webgpu_traits", "dep:wgpu-core"]
+webgpu = ["dep:webgpu_traits"]
 webgl = []
 
 [dependencies]
 accesskit = { workspace = true }
 base64 = { workspace = true }
+bytes = { workspace = true }
 content-security-policy = { workspace = true }
 devtools_traits = { workspace = true, optional = true }
 embedder_traits = { workspace = true }
@@ -49,7 +50,6 @@ strum = { workspace = true }
 uuid = { workspace = true }
 webgpu_traits = { workspace = true, optional = true }
 webrender_api = { workspace = true }
-wgpu-core = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [lints]

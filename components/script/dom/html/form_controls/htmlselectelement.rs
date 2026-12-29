@@ -59,7 +59,7 @@ use crate::dom::shadowroot::ua_shadowroot::{CreateUAShadowRootForSelf, UAShadowR
 use crate::dom::text::Text;
 use crate::dom::types::{FocusEvent, HTMLDataListElement, MouseEvent};
 use crate::dom::validation::{is_barred_by_datalist_ancestor, Validatable};
-use crate::dom::validitystate::{ValidationFlags, ValidityState};
+use crate::dom::validitystate::{ValidationFlags, ValidityState, ValidityStateData};
 use crate::dom::node::virtualmethods::VirtualMethods;
 
 const DEFAULT_SELECT_SIZE: u32 = 0;
@@ -67,7 +67,6 @@ const DEFAULT_SELECT_SIZE: u32 = 0;
 const SELECT_BOX_STYLE: &str = "
     display: flex;
     align-items: center;
-    height: 100%;
     gap: 4px;
 ";
 
@@ -131,7 +130,7 @@ pub(crate) struct HTMLSelectElement {
     labels_node_list: MutNullableDom<NodeList>,
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
     user_validity: Cell<bool>,
-    validity_state: MutNullableDom<ValidityState>,
+    validity_state: ValidityStateData,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
 }
 
@@ -301,8 +300,7 @@ impl HTMLSelectElement {
     }
 
     pub(crate) fn update_related_validity_states(&self, cx: &mut JSContext) {
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
+        self.perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
         self.update_user_valid_state(cx.no_gc());
     }
 
@@ -343,7 +341,7 @@ impl HTMLSelectElement {
             opt.set_dirtiness(false);
         }
         // Step 3. Run the selectedness setting algorithm given selectElement.
-        self.selectedness_setting_algorithm(cx);
+        self.selectedness_setting_algorithm(cx.no_gc());
         // Step 4. Update a select's descendant selectedcontent elements
         // given selectElement.
         self.update_a_selects_descendant_selectedcontent_elements(cx);
@@ -355,7 +353,8 @@ impl HTMLSelectElement {
         self.update_a_selects_descendant_selectedcontent_elements(cx);
 
         // Keep the cached validity and displayed selection in sync.
-        self.update_related_validity_states(cx);
+        self.perform_validation_and_update(cx, ValidationFlags::all());
+        self.update_user_valid_state(cx.no_gc());
         self.update_shadow_tree(cx);
     }
 
@@ -946,7 +945,7 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
-        self.validity_state(cx).set_custom_error_message(cx, error);
+        self.set_custom_error_message(cx, error);
     }
 }
 
@@ -1036,7 +1035,7 @@ impl VirtualMethods for HTMLSelectElement {
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
         self.super_type().unwrap().handle_event(cx, event);
         if let Some(event) = event.downcast::<FocusEvent>() &&
-            *event.upcast::<Event>().type_() != *"blur"
+            *event.upcast::<Event>().type_() == *"blur"
         {
             self.owner_document()
                 .embedder_controls()
@@ -1062,6 +1061,10 @@ impl FormControl for HTMLSelectElement {
         self.form_owner.get()
     }
 
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
+    }
+
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
@@ -1076,16 +1079,8 @@ impl Validatable for HTMLSelectElement {
         self.upcast()
     }
 
-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
-        self.validity_state
-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
-    }
-
-    fn satisfies_constraints(&self) -> bool {
-        let Some(validity_state) = self.validity_state.get() else {
-            return true;
-        };
-        validity_state.invalid_flags().is_empty()
+    fn validity_data(&self) -> &ValidityStateData {
+        &self.validity_state
     }
 
     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {

@@ -48,6 +48,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::{
     self, GetProtoObject, WindowMethods,
 };
 use script_bindings::conversions::jsid_to_string;
+use script_bindings::dom::MutNullableDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::js::{GetPropertyKeys, JS_GetOwnPropertyDescriptorById};
 use script_bindings::proxyhandler::{
@@ -59,20 +60,24 @@ use script_bindings::proxyhandler::{
     set_property_descriptor,
 };
 use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
-use script_traits::{NewPipelineInfo, WebViewState};
+use script_traits::WebViewState;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel;
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, LoadData, LoadOrigin, NavigationHistoryBehavior,
-    ScriptToConstellationMessage, TargetSnapshotParams,
+    ScriptToConstellationMessage,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::webstorage_thread::WebStorageThreadMsg;
 use style::attr::parse_integer;
 
 use crate::DomTypeHolder;
+use crate::browsing_context::{
+    InitialBrowsingContextDetails, create_a_new_auxiliary_browsing_context_and_document,
+    create_a_new_top_level_browsing_context_and_document,
+};
 use crate::dom::bindings::conversions::{ToJSValConvertible, root_from_handleobject};
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -88,9 +93,9 @@ use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
-use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
+use crate::event_loop::script_thread::ScriptThread;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
-use crate::navigation::navigate;
+use crate::navigation::{SourceSnapshotParams, navigate, snapshot_source_snapshot_params};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum WindowOpenType {
@@ -143,8 +148,14 @@ pub(crate) struct WindowProxy {
     /// Has the browsing context been disowned?
     disowned: Cell<bool>,
 
+    /// <https://html.spec.whatwg.org/multipage/#is-popup>
+    is_popup: Cell<bool>,
+
     /// <https://html.spec.whatwg.org/multipage/#is-closing>
     is_closing: Cell<bool>,
+
+    /// <https://html.spec.whatwg.org/multipage/#is-created-by-web-content>
+    is_created_by_web_content: Cell<bool>,
 
     /// If the containing `<iframe>` of this [`WindowProxy`] is from a same-origin page,
     /// this will be the [`Element`] of the `<iframe>` element in the realm of the
@@ -168,6 +179,9 @@ pub(crate) struct WindowProxy {
     /// The window proxies the script thread knows.
     #[conditional_malloc_size_of]
     script_window_proxies: Rc<ScriptWindowProxies>,
+
+    /// <https://html.spec.whatwg.org/multipage/#one-permitted-sandboxed-navigator>
+    permitted_sandbox_navigator: MutNullableDom<WindowProxy>,
 }
 
 impl WindowProxy {
@@ -191,7 +205,9 @@ impl WindowProxy {
             currently_active: Cell::new(currently_active),
             discarded: Cell::new(false),
             disowned: Cell::new(false),
+            is_popup: Cell::new(false),
             is_closing: Cell::new(false),
+            is_created_by_web_content: Cell::new(false),
             frame_element: frame_element.map(Dom::from_ref),
             parent: parent.map(Dom::from_ref),
             delaying_load_events_mode: Cell::new(false),
@@ -199,6 +215,7 @@ impl WindowProxy {
             creator_url: creator.url,
             creator_origin: creator.origin,
             script_window_proxies: ScriptThread::window_proxies(),
+            permitted_sandbox_navigator: Default::default(),
         }
     }
 
@@ -213,6 +230,7 @@ impl WindowProxy {
         parent: Option<&WindowProxy>,
         opener: Option<BrowsingContextId>,
         creator: CreatorBrowsingContextInfo,
+        pipeline_id: PipelineId,
     ) -> DomRoot<WindowProxy> {
         unsafe {
             let handler = window.windowproxy_handler();
@@ -233,11 +251,10 @@ impl WindowProxy {
 
             // Create a new browsing context.
 
-            let current = Some(window.upcast::<GlobalScope>().pipeline_id());
             let window_proxy = Box::new(WindowProxy::new_inherited(
                 browsing_context_id,
                 webview_id,
-                current,
+                Some(pipeline_id),
                 frame_element,
                 parent,
                 opener,
@@ -331,6 +348,14 @@ impl WindowProxy {
         }
     }
 
+    pub(crate) fn permitted_sandbox_navigator(&self) -> Option<DomRoot<WindowProxy>> {
+        self.permitted_sandbox_navigator.get()
+    }
+
+    pub(crate) fn is_top_level(&self) -> bool {
+        self.parent.is_none()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#creating-a-new-top-level-traversable>
     fn creating_a_new_top_level_traversable(
         &self,
@@ -361,7 +386,7 @@ impl WindowProxy {
         );
         load_data.is_initial_about_blank = true;
         let load_info = AuxiliaryWebViewCreationRequest {
-            load_data: load_data.clone(),
+            load_data,
             opener_webview_id: window.webview_id(),
             opener_pipeline_id: self.currently_active.get().unwrap(),
             response_sender,
@@ -371,48 +396,53 @@ impl WindowProxy {
 
         let response = response_receiver.recv().unwrap()?;
         let new_browsing_context_id = BrowsingContextId::from(response.new_webview_id);
-        let new_pipeline_info = NewPipelineInfo {
-            webview_state: WebViewState {
-                id: response.new_webview_id,
-                // Use the current `WebView`'s theme initially, but the embedder may change
-                // this later.
-                theme: Cell::new(window.webview_theme()),
-                // WebViews start focused by default for now.
-                has_system_focus: Cell::new(true),
-                initial_page_visibility: response.initial_page_visibility,
-            },
-            parent_info: None,
-            new_pipeline_id: response.new_pipeline_id,
-            browsing_context_id: new_browsing_context_id,
-            opener: Some(self.browsing_context_id),
-            load_data,
-            viewport_details: window.viewport_details(),
-            user_content_manager_id: response.user_content_manager_id,
-            target_snapshot_params: TargetSnapshotParams {
-                sandboxing_flags: sandboxing_flag_set,
-                iframe_element_referrer_policy: ReferrerPolicy::EmptyString,
-            },
-            frame_name: None,
+        let webview_state = WebViewState {
+            id: response.new_webview_id,
+            // Use the current `WebView`'s theme initially, but the embedder may change
+            // this later.
+            theme: Cell::new(window.webview_theme()),
+            // WebViews start focused by default for now.
+            has_system_focus: Cell::new(true),
+            initial_page_visibility: response.initial_page_visibility,
         };
 
-        with_script_thread(|script_thread| {
-            script_thread.spawn_pipeline(cx, new_pipeline_info);
-        });
+        let details = InitialBrowsingContextDetails {
+            webview_state: &webview_state,
+            parent_info: None,
+            viewport_details: window.viewport_details(),
+            opener: (!noopener).then_some(self.browsing_context_id),
+            inherited_secure_context: Some(window.as_global_scope().is_secure_context()),
+            frame_name: (!name.eq_ignore_ascii_case("_blank")).then_some(name),
+            new_pipeline_id: response.new_pipeline_id,
+            browsing_context_id: new_browsing_context_id,
+            sandboxing_flag_set: Some(sandboxing_flag_set),
+            user_content_manager_id: response.user_content_manager_id,
+            inherited_upgrade_insecure_navigations_set: HashSet::new(),
+            has_trustworthy_ancestor_origin: false,
+            inherited_insecure_requests_policy: None,
+            frame_element: None,
+        };
 
-        let new_window_proxy = ScriptThread::find_document(response.new_pipeline_id)
-            .and_then(|doc| doc.browsing_context())?;
-        if !name.eq_ignore_ascii_case("_blank") {
-            new_window_proxy.set_name(&name);
-        }
         // Step 2. If opener is null, then set document to the second return value
         // of creating a new top-level browsing context and document.
-        if noopener {
-            new_window_proxy.disown();
+        // Step 3. Otherwise, set document to the second return value of creating a new auxiliary
+        //   browsing context and document given opener.
+        let document = if noopener {
+            create_a_new_top_level_browsing_context_and_document(cx, details)
         } else {
-            // After creating a new auxiliary browsing context and document,
-            // the session storage is copied over.
-            // See https://html.spec.whatwg.org/multipage/#the-sessionstorage-attribute
+            create_a_new_auxiliary_browsing_context_and_document(cx, document, details)
+        };
 
+        // Step 4. Let documentState be a new document state, with...
+        // Step 5. Let traversable be a new traversable navigable.
+        // Step 6. Initialize the navigable traversable given documentState.
+        // Step 7. Let initialHistoryEntry be traversable's active session history entry.
+        // Step 8. Set initialHistoryEntry's step to 0.
+        // Step 9. Append initialHistoryEntry to traversable's session history entries.
+        // Note: Handled by the earlier CreateAuxiliaryWebView message.
+
+        // Step 10. If opener is non-null, then legacy-clone a traversable storage shed given opener's top-level traversable and traversable.
+        if !noopener {
             let (sender, receiver) = generic_channel::channel().unwrap();
 
             let msg = WebStorageThreadMsg::Clone {
@@ -424,8 +454,15 @@ impl WindowProxy {
             GenericSend::send(document.global().storage_threads(), msg).unwrap();
             receiver.recv().unwrap();
         }
+
+        // Step 11. Append traversable to the user agent's top-level traversable set.
+        // Note: Handled by the earlier CreateAuxiliaryWebView message.
+
+        // Step 12. Invoke WebDriver BiDi navigable created with traversable and openerNavigableForWebDriver.
+        // TODO
+
         // Step 13. Return traversable.
-        Some(new_window_proxy)
+        document.browsing_context()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#delaying-load-events-mode>
@@ -443,6 +480,16 @@ impl WindowProxy {
         self.disowned.set(true);
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#is-popup>
+    pub(crate) fn set_is_popup(&self, value: bool) {
+        self.is_popup.set(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#is-popup>
+    pub(crate) fn is_popup(&self) -> bool {
+        self.is_popup.get()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
     /// Step 3.1, set BCs `is_closing` to true.
     pub(crate) fn close(&self) {
@@ -452,6 +499,16 @@ impl WindowProxy {
     /// <https://html.spec.whatwg.org/multipage/#is-closing>
     pub(crate) fn is_closing(&self) -> bool {
         self.is_closing.get()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#is-created-by-web-content>
+    pub(crate) fn set_is_created_by_web_content(&self) {
+        self.is_created_by_web_content.set(true);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#is-created-by-web-content>
+    pub(crate) fn is_created_by_web_content(&self) -> bool {
+        self.is_created_by_web_content.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
@@ -544,7 +601,7 @@ impl WindowProxy {
             target
         };
         // Step 6. Let tokenizedFeatures be the result of tokenizing features.
-        let tokenized_features = tokenize_open_features(features);
+        let mut tokenized_features = tokenize_open_features(features);
         // Step 7. Let noreferrer be false.
         // Step 8. If tokenizedFeatures["noreferrer"] exists,
         // then set noreferrer to the result of parsing tokenizedFeatures["noreferrer"] as a boolean feature.
@@ -563,11 +620,23 @@ impl WindowProxy {
                 ReferrerPolicy::EmptyString,
             )
         };
-        // (TODO) Step 10. Remove tokenizedFeatures["noopener"] and tokenizedFeatures["noreferrer"].
+        // Step 10. Remove tokenizedFeatures["noopener"] and tokenizedFeatures["noreferrer"].
+        tokenized_features.swap_remove("noopener");
+        tokenized_features.swap_remove("noreferrer");
 
         // Step 13. Let targetNavigable and windowType be the result of applying the rules for
         // choosing a navigable given target, sourceDocument's node navigable, and noopener.
-        let (chosen, window_type) = match self.choose_a_navigable(cx, &non_empty_target, noopener) {
+
+        let Some(source_browsing_context) = source_document.browsing_context() else {
+            return Ok(None);
+        };
+
+        let (chosen, window_type) = match self.choose_a_navigable(
+            cx,
+            &source_browsing_context,
+            &non_empty_target,
+            noopener,
+        ) {
             (Some(chosen), window_type) => (chosen, window_type),
             // Step 14. If targetNavigable is null, then return null.
             (None, _) => return Ok(None),
@@ -590,7 +659,9 @@ impl WindowProxy {
         ) {
             // Step 15.1. Set targetNavigable's active browsing context's is popup to
             // the result of checking if a popup window is requested, given tokenizedFeatures.
-            // TODO
+            target_window
+                .window_proxy()
+                .set_is_popup(popup_window_is_requested(&tokenized_features));
 
             // TODO Step 15.2, Set up browsing context features for targetNavigable's
             // active browsing context given tokenizedFeatures.
@@ -612,7 +683,6 @@ impl WindowProxy {
 
                 // Step 15.5 Otherwise, navigate targetNavigable to urlRecord using sourceDocument,
                 // with referrerPolicy set to referrerPolicy and exceptionsEnabled set to true.
-                // FIXME: exceptionsEnabled not used.
                 let mut load_data =
                     target_window.load_data_for_document(url_record, source_document.pipeline_id());
                 load_data.referrer = referrer;
@@ -622,10 +692,11 @@ impl WindowProxy {
                 navigate(
                     cx,
                     target_window,
+                    Some(&*source_document),
                     NavigationHistoryBehavior::Replace,
                     false,
                     load_data,
-                );
+                )?;
             }
         } else {
             // Step 16. Otherwise:
@@ -634,16 +705,17 @@ impl WindowProxy {
             // and exceptionsEnabled set to true.
             if let Some(url_record) = url_record {
                 let mut load_data =
-                    target_window.load_data_for_document(url_record, target_window.pipeline_id());
+                    target_window.load_data_for_document(url_record, source_document.pipeline_id());
                 load_data.referrer = referrer;
                 load_data.referrer_policy = referrer_policy;
                 navigate(
                     cx,
                     target_window,
+                    Some(&*source_document),
                     NavigationHistoryBehavior::Push,
                     false,
                     load_data,
-                );
+                )?;
             }
         }
 
@@ -669,12 +741,13 @@ impl WindowProxy {
     pub(crate) fn choose_a_navigable(
         &self,
         cx: &mut JSContext,
+        current_navigable: &WindowProxy,
         name: &DOMString,
         noopener: bool,
     ) -> (Option<DomRoot<WindowProxy>>, WindowOpenType) {
         // Step 3. Let sandboxingFlagSet be currentNavigable's active document's active
         // sandboxing flag set.
-        let sandboxing_flag_set = self
+        let sandboxing_flag_set = current_navigable
             .document()
             .map(|document| document.active_sandboxing_flag_set())
             .unwrap_or_default();
@@ -682,6 +755,7 @@ impl WindowProxy {
         let chosen = if name.is_empty() || name.eq_ignore_ascii_case("_self") {
             // Step 4. If name is the empty string or an ASCII case-insensitive match for
             // "_self", then set chosen to currentNavigable.
+            // <https://github.com/whatwg/html/issues/13484> for why we use `self`.
             Some(DomRoot::from_ref(self))
         } else if name.eq_ignore_ascii_case("_parent") {
             // Step 5. Otherwise, if name is an ASCII case-insensitive match for
@@ -742,11 +816,7 @@ impl WindowProxy {
         let mut window_type = WindowOpenType::NewAndUnrestricted;
 
         // Substep 3. Let currentDocument be currentNavigable's active document.
-        let current_document = self
-            .currently_active
-            .get()
-            .and_then(ScriptThread::find_document)
-            .unwrap();
+        let current_document = current_navigable.document().unwrap();
 
         // Substep 1. Consume user activation of currentNavigable's active window.
         current_document.window().consume_user_activation();
@@ -772,7 +842,7 @@ impl WindowProxy {
         let sandboxing_flag_set = current_document.active_sandboxing_flag_set();
         let propagate_sandbox = sandboxing_flag_set
             .contains(SandboxingFlagSet::SANDBOX_PROPOGATES_TO_AUXILIARY_BROWSING_CONTEXTS_FLAG);
-        let sandboxing_flag_set = if propagate_sandbox {
+        let new_sandboxing_flag_set = if propagate_sandbox {
             sandboxing_flag_set
         } else {
             SandboxingFlagSet::empty()
@@ -786,34 +856,45 @@ impl WindowProxy {
             // Substep 7.2. Set chosen to the result of creating a new top-level traversable
             // given null, targetName, and currentNavigable.
             // TODO: pass `null` here instead
-            self.creating_a_new_top_level_traversable(
+            current_navigable.creating_a_new_top_level_traversable(
                 cx,
                 true,
                 target_name,
                 &current_document,
-                sandboxing_flag_set,
+                new_sandboxing_flag_set,
             )
         } else {
             // Substep 8. Otherwise:
             // Substep 8.1. Set chosen to the result of creating a new top-level traversable given
             // currentNavigable's active browsing context, targetName, and currentNavigable.
             // TODO: instead of the boolean, pass the browsing context here
-            self.creating_a_new_top_level_traversable(
+            let chosen = current_navigable.creating_a_new_top_level_traversable(
                 cx,
                 false,
                 target_name,
                 &current_document,
-                sandboxing_flag_set,
-            )
+                new_sandboxing_flag_set,
+            );
 
             // Substep 8.2. If sandboxingFlagSet's sandboxed navigation browsing context flag is set,
             // then set chosen's active browsing context's one permitted sandboxed navigator
             // to currentNavigable's active browsing context.
-            // TODO
+            if sandboxing_flag_set
+                .contains(SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG) &&
+                let Some(ref chosen) = chosen
+            {
+                chosen
+                    .permitted_sandbox_navigator
+                    .set(Some(current_navigable));
+            }
+
+            chosen
         };
 
         // Substep 10. Set chosen's is created by web content to true.
-        // TODO
+        if let Some(window_proxy) = chosen.as_ref() {
+            window_proxy.set_is_created_by_web_content();
+        }
 
         // Step 9. Return chosen and windowType.
         (chosen, window_type)
@@ -822,11 +903,12 @@ impl WindowProxy {
     /// <https://html.spec.whatwg.org/multipage/#find-a-navigable-by-target-name>
     fn find_navigable_by_target_name(&self, name: &DOMString) -> Option<DomRoot<WindowProxy>> {
         // Step 1. Let currentDocument be currentNavigable's active document.
-        //
+        let current_document = self.document();
+
         // Step 2. Let sourceSnapshotParams be the result of snapshotting source snapshot
         // params given currentDocument.
-        // TODO: This is unimplemented.
-        //
+        let source_snapshot_params = snapshot_source_snapshot_params(current_document.as_deref());
+
         // Step 3. Let subtreesToSearch be an implementation-defined choice of one of the
         // following:
         //     - « currentNavigable's traversable navigable, currentNavigable »
@@ -852,9 +934,11 @@ impl WindowProxy {
             // Step 4.1. Let documentToSearch be subtreeToSearch's active document.
             // Step 4.2. For each navigable of the inclusive descendant navigables of
             // documentToSearch:
-            if let Some(result) =
-                subtree_to_search.find_navigable_by_target_name_in_descendants(name)
-            {
+            if let Some(result) = subtree_to_search.find_navigable_by_target_name_in_descendants(
+                name,
+                self,
+                &source_snapshot_params,
+            ) {
                 return Some(result);
             }
         }
@@ -900,7 +984,11 @@ impl WindowProxy {
             // navigable given sourceSnapshotParams, then optionally continue.
             // Step 7.3.3 If navigable's target name is name, then return navigable.
             // These steps are handled by `find_navigable_by_target_name_in_descendants`.
-            if let Some(result) = window_proxy.find_navigable_by_target_name_in_descendants(name) {
+            if let Some(result) = window_proxy.find_navigable_by_target_name_in_descendants(
+                name,
+                self,
+                &source_snapshot_params,
+            ) {
                 return Some(result);
             }
         }
@@ -913,6 +1001,8 @@ impl WindowProxy {
     fn find_navigable_by_target_name_in_descendants(
         &self,
         name: &DOMString,
+        source: &WindowProxy,
+        source_snapshot_params: &SourceSnapshotParams,
     ) -> Option<DomRoot<WindowProxy>> {
         // Never traverse or return a `WindowProxy` with a discarded browsing context.
         if self.is_browsing_context_discarded() {
@@ -921,7 +1011,9 @@ impl WindowProxy {
 
         // Step 4.2.1 If currentNavigable is not allowed by sandboxing to navigate
         // navigable given sourceSnapshotParams, then optionally continue.
-        // TODO: This is unimplemented.
+        if !source_snapshot_params.allowed_by_sandbox_to_navigate(source, self) {
+            return None;
+        }
 
         // Step 4.2.2. If navigable's target name is name, then return navigable.
         if self.get_name() == *name {
@@ -936,7 +1028,11 @@ impl WindowProxy {
                 .and_then(|browsing_context_id| {
                     self.script_window_proxies
                         .find_window_proxy(browsing_context_id)?
-                        .find_navigable_by_target_name_in_descendants(name)
+                        .find_navigable_by_target_name_in_descendants(
+                            name,
+                            source,
+                            source_snapshot_params,
+                        )
                 })
         })
     }
@@ -1269,19 +1365,99 @@ fn tokenize_open_features(features: DOMString) -> IndexMap<String, String> {
     tokenized_features
 }
 
+/// <https://html.spec.whatwg.org/multipage/#window-feature-is-set>
+fn window_feature_is_set(
+    tokenized_features: &IndexMap<String, String>,
+    feature_name: &str,
+    default_value: bool,
+) -> bool {
+    if tokenized_features.contains_key(feature_name) {
+        // Step 1. If tokenizedFeatures[featureName] exists, then return the result of
+        // parsing tokenizedFeatures[featureName] as a boolean feature.
+        parse_open_feature_boolean(tokenized_features, feature_name)
+    } else {
+        // Step 2. Return defaultValue.
+        default_value
+    }
+}
+
+/// <https://html.spec.whatwg.org/multipage/#popup-window-is-requested>
+pub(crate) fn popup_window_is_requested(tokenized_features: &IndexMap<String, String>) -> bool {
+    // Step 1. If tokenizedFeatures is empty, then return false.
+    if tokenized_features.is_empty() {
+        return false;
+    }
+
+    // Step 2. If tokenizedFeatures["popup"] exists, then return the result of parsing
+    // tokenizedFeatures["popup"] as a boolean feature.
+    if tokenized_features.contains_key("popup") {
+        return parse_open_feature_boolean(tokenized_features, "popup");
+    }
+
+    // Step 3. Let location be the result of checking if a window feature is set,
+    // given tokenizedFeatures, "location", and false.
+    let location = window_feature_is_set(tokenized_features, "location", false);
+    // Step 4. Let toolbar be the result of checking if a window feature is set,
+    // given tokenizedFeatures, "toolbar", and false.
+    let toolbar = window_feature_is_set(tokenized_features, "toolbar", false);
+    // Step 5. If location and toolbar are both false, then return true.
+    if !(location || toolbar) {
+        return true;
+    }
+
+    // Step 6. Let menubar be the result of checking if a window feature is set,
+    // given tokenizedFeatures, "menubar", and false.
+    let menubar = window_feature_is_set(tokenized_features, "menubar", false);
+    // Step 7. If menubar is false, then return true.
+    if !menubar {
+        return true;
+    }
+
+    // Step 8. Let resizable be the result of checking if a window feature is set,
+    // given tokenizedFeatures, "resizable", and true.
+    let resizable = window_feature_is_set(tokenized_features, "resizable", true);
+    // Step 9. If resizable is false, then return true.
+    if !resizable {
+        return true;
+    }
+
+    // Step 10. Let scrollbars be the result of checking if a window feature is set,
+    // given tokenizedFeatures, "scrollbars", and false.
+    let scrollbars = window_feature_is_set(tokenized_features, "scrollbars", false);
+    // Step 11. If scrollbars is false, then return true.
+    if !scrollbars {
+        return true;
+    }
+
+    // Step 12. Let status be the result of checking if a window feature is set,
+    // given tokenizedFeatures, "status", and false.
+    let status = window_feature_is_set(tokenized_features, "status", false);
+    // Step 13. If status is false, then return true.
+    if !status {
+        return true;
+    }
+
+    // Step 14. Return false.
+    false
+}
+
 /// <https://html.spec.whatwg.org/multipage/#concept-window-open-features-parse-boolean>
 fn parse_open_feature_boolean(tokenized_features: &IndexMap<String, String>, name: &str) -> bool {
     if let Some(value) = tokenized_features.get(name) {
-        // Step 1 & 2
-        if value.is_empty() || value == "yes" {
+        // Step 1. If value is the empty string, then return true.
+        // Step 2. If value is "yes", then return true.
+        // Step 3. If value is "true", then return true.
+        if value.is_empty() || value == "yes" || value == "true" {
             return true;
         }
-        // Step 3 & 4
+        // Step 4. Let parsed be the result of parsing value as an integer.
         if let Ok(int) = parse_integer(value.chars()) {
+            // Step 6. Return false if parsed is 0, and true otherwise.
             return int != 0;
         }
     }
-    // Step 5
+    // Step 5. If parsed is an error, then set it to 0.
+    // In practice this just means returning false on a failed parse.
     false
 }
 

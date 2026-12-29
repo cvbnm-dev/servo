@@ -26,10 +26,13 @@ use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, Origin, ParserMetadata,
     PreloadedResources, Referrer, RequestBuilder, RequestClient, RequestMode,
 };
+use pixels::ImageCodec;
 use script_bindings::cell::DomRefCell;
 use script_bindings::interfaces::HasOrigin;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
-use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
+use servo_base::id::{
+    BrowsingContextId, PipelineId, ScriptEventLoopId, ServiceWorkerRegistrationId, WebViewId,
+};
 use servo_constellation_traits::{
     ScriptToConstellationMessage, WorkerAnimationFrameTick, WorkerGlobalScopeInit,
     WorkerScriptLoadOrigin,
@@ -113,6 +116,7 @@ pub(crate) enum DedicatedWorkerControlMsg {
     Exit,
     AnimationFrameProviderUnsupported,
     SetNetworkOnlineState(bool),
+    ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
 }
 
 #[derive(MallocSizeOf)]
@@ -198,9 +202,6 @@ unsafe_no_jsmanaged_fields!(TaskQueue<DedicatedWorkerScriptMsg>);
 #[dom_struct]
 pub(crate) struct DedicatedWorkerGlobalScope {
     workerglobalscope: WorkerGlobalScope,
-    /// The [`WebViewId`] of the `WebView` that this worker is associated with.
-    #[no_trace]
-    webview_id: WebViewId,
     task_queue: TaskQueue<DedicatedWorkerScriptMsg>,
     own_sender: Sender<DedicatedWorkerScriptMsg>,
     worker: DomRefCell<Option<TrustedWorkerAddress>>,
@@ -209,8 +210,6 @@ pub(crate) struct DedicatedWorkerGlobalScope {
     #[ignore_malloc_size_of = "ImageCache"]
     #[no_trace]
     image_cache: Arc<dyn ImageCache>,
-    #[no_trace]
-    browsing_context: Option<BrowsingContextId>,
     #[conditional_malloc_size_of]
     animation_frame_provider_supported: Arc<AtomicBool>,
     animation_frame_provider_registered: Cell<bool>,
@@ -304,17 +303,20 @@ impl DedicatedWorkerGlobalScope {
         closing: Arc<AtomicBool>,
         animation_frame_provider_supported: Arc<AtomicBool>,
         image_cache: Arc<dyn ImageCache>,
-        browsing_context: Option<BrowsingContextId>,
+        browsing_context_id: BrowsingContextId,
         animation_frame_tick_sender: Option<GenericSender<WorkerAnimationFrameTick>>,
         animation_frame_tick_receiver: Option<RoutedReceiver<WorkerAnimationFrameTick>>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         control_receiver: Receiver<DedicatedWorkerControlMsg>,
         insecure_requests_policy: InsecureRequestsPolicy,
         font_context: Arc<FontContext>,
+        image_codec: Arc<dyn ImageCodec>,
     ) -> DedicatedWorkerGlobalScope {
         DedicatedWorkerGlobalScope {
             workerglobalscope: WorkerGlobalScope::new_inherited(
                 init,
+                webview_id,
+                browsing_context_id,
                 worker_name,
                 worker_type,
                 worker_url,
@@ -326,14 +328,13 @@ impl DedicatedWorkerGlobalScope {
                 insecure_requests_policy,
                 font_context,
                 None,
+                image_codec,
             ),
-            webview_id,
             task_queue: TaskQueue::new(receiver),
             own_sender,
             parent_event_loop_sender,
             worker: DomRefCell::new(None),
             image_cache,
-            browsing_context,
             animation_frame_provider_supported,
             animation_frame_provider_registered: Cell::new(false),
             animation_frame_ident: Cell::new(0),
@@ -363,7 +364,7 @@ impl DedicatedWorkerGlobalScope {
         closing: Arc<AtomicBool>,
         animation_frame_provider_supported: Arc<AtomicBool>,
         image_cache: Arc<dyn ImageCache>,
-        browsing_context: Option<BrowsingContextId>,
+        browsing_context_id: BrowsingContextId,
         animation_frame_tick_sender: Option<GenericSender<WorkerAnimationFrameTick>>,
         animation_frame_tick_receiver: Option<RoutedReceiver<WorkerAnimationFrameTick>>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
@@ -372,6 +373,7 @@ impl DedicatedWorkerGlobalScope {
         font_context: Arc<FontContext>,
         #[cfg(feature = "devtools")] debugger_global: Option<&DebuggerGlobalScope>,
         cx: &mut js::context::JSContext,
+        image_codec: Arc<dyn ImageCodec>,
     ) -> DomRoot<DedicatedWorkerGlobalScope> {
         let scope = Box::new(DedicatedWorkerGlobalScope::new_inherited(
             init,
@@ -387,7 +389,7 @@ impl DedicatedWorkerGlobalScope {
             closing,
             animation_frame_provider_supported,
             image_cache,
-            browsing_context,
+            browsing_context_id,
             animation_frame_tick_sender,
             animation_frame_tick_receiver,
             #[cfg(feature = "webgpu")]
@@ -395,6 +397,7 @@ impl DedicatedWorkerGlobalScope {
             control_receiver,
             insecure_requests_policy,
             font_context,
+            image_codec,
         ));
         let scope = DedicatedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
             cx,
@@ -428,17 +431,21 @@ impl DedicatedWorkerGlobalScope {
         closing: Arc<AtomicBool>,
         animation_frame_provider_supported: Arc<AtomicBool>,
         image_cache: Arc<dyn ImageCache>,
-        browsing_context: Option<BrowsingContextId>,
+        browsing_context_id: BrowsingContextId,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         control_receiver: Receiver<DedicatedWorkerControlMsg>,
         context_sender: Sender<ThreadSafeJSContext>,
         insecure_requests_policy: InsecureRequestsPolicy,
         policy_container: Arc<PolicyContainer>,
         font_context: Arc<FontContext>,
+        image_codec: Arc<dyn ImageCodec>,
     ) -> JoinHandle<()> {
         let event_loop_id = ScriptEventLoopId::installed()
             .expect("Should always be in a ScriptThread or in a dedicated worker");
         let current_global = GlobalScope::current().expect("No current global object");
+        let shared_worker_control = current_global
+            .downcast::<WorkerGlobalScope>()
+            .and_then(WorkerGlobalScope::shared_worker_control);
         let origin = current_global.origin().immutable().clone();
         let referrer = current_global.get_referrer();
         let parent = current_global.runtime_handle();
@@ -558,7 +565,7 @@ impl DedicatedWorkerGlobalScope {
                     closing,
                     animation_frame_provider_supported,
                     image_cache,
-                    browsing_context,
+                    browsing_context_id,
                     animation_frame_tick_sender,
                     animation_frame_tick_receiver,
                     #[cfg(feature = "webgpu")]
@@ -569,6 +576,7 @@ impl DedicatedWorkerGlobalScope {
                     #[cfg(feature = "devtools")]
                     debugger_global.as_deref(),
                     cx,
+                    image_codec,
                 );
 
                 #[cfg(feature = "devtools")]
@@ -582,6 +590,11 @@ impl DedicatedWorkerGlobalScope {
                 }
                 let worker_global_scope =
                     dedicated_worker_global_scope.upcast::<WorkerGlobalScope>();
+                if let Some(control) = shared_worker_control {
+                    // <https://html.spec.whatwg.org/multipage/#active-needed-worker>
+                    // Step 2.2. If owner is a WorkerGlobalScope that is actively needed, then return true.
+                    worker_global_scope.set_shared_worker_control(control);
+                }
                 let global_scope = dedicated_worker_global_scope.upcast::<GlobalScope>();
 
                 // Step 12. Obtain script by switching on options["type"]:
@@ -647,10 +660,6 @@ impl DedicatedWorkerGlobalScope {
                 worker_global_scope.clear_js_runtime();
             })
             .expect("Thread spawning failed")
-    }
-
-    pub(crate) fn webview_id(&self) -> WebViewId {
-        self.webview_id
     }
 
     pub(crate) fn animation_frame_provider_supported(&self) -> bool {
@@ -994,6 +1003,12 @@ impl DedicatedWorkerGlobalScope {
                         .set_network_online_state_on_dedicated_workers(online);
                 }
             },
+            MixedMessage::Control(DedicatedWorkerControlMsg::ServiceWorkerUpdateFound(
+                registration_id,
+            )) => {
+                self.upcast::<GlobalScope>()
+                    .fire_update_found(cx, registration_id);
+            },
             MixedMessage::AnimationFrameTick(_) => {
                 // Step 6.1.2. Run the animation frame callbacks for that
                 // DedicatedWorkerGlobalScope, passing in now as the timestamp.
@@ -1066,10 +1081,6 @@ impl DedicatedWorkerGlobalScope {
             ))
             .expect("Sending to parent failed");
         Ok(())
-    }
-
-    pub(crate) fn browsing_context(&self) -> Option<BrowsingContextId> {
-        self.browsing_context
     }
 
     pub(crate) fn report_csp_violations(&self, violations: Vec<Violation>) {

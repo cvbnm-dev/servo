@@ -37,7 +37,9 @@ use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
+use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
@@ -129,7 +131,7 @@ unsafe extern "C" fn on_load_requested_modules_resolved(
     // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
     if !link {
         let exception = RethrowError::from_pending_exception(cx);
-        module_script.set_rethrow_error(exception.handle());
+        module_script.set_rethrow_error(cx.no_gc(), exception.handle());
     }
 
     // Step 6.2. Run onComplete given moduleScript.
@@ -166,7 +168,7 @@ unsafe extern "C" fn on_load_requested_modules_rejected(
     // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to
     // state.[[ErrorToRethrow]] and run onComplete given moduleScript.
     if !error.is_undefined() {
-        module_script.set_rethrow_error(error);
+        module_script.set_rethrow_error(cx.no_gc(), error);
         on_complete(cx, Some(module_script));
     } else {
         // Step 7.2. Otherwise, run onComplete given null.
@@ -404,13 +406,24 @@ pub(crate) fn host_load_imported_module(
 
     let load_state = load_state_from_handle_value(host_defined);
 
-    // TODO Step 2. If settingsObject's global object implements WorkletGlobalScope or ServiceWorkerGlobalScope and loadState is undefined, then:
+    // Step 2. If settingsObject's global object implements WorkletGlobalScope or
+    // ServiceWorkerGlobalScope and loadState is undefined, then:
+    if (global_scope.is::<WorkletGlobalScope>() || global_scope.is::<ServiceWorkerGlobalScope>()) &&
+        load_state.is_none()
+    {
+        // Step 2.1. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(a new TypeError)).
+        throw_type_error(cx, c"Dynamic import is not supported in this scope");
+        unsafe { FinishLoadingImportedModuleFailedWithPendingException(cx, payload) };
+
+        // Step 2.2. Return.
+        return;
+    }
 
     // Step 3. Let referencingScript be null.
     rooted!(&in(cx) let mut script_private = UndefinedValue());
 
     // Step 4. Let originalFetchOptions be the default script fetch options.
-    let mut original_fetch_options = ScriptFetchOptions::default_classic_script();
+    let mut original_fetch_options = ScriptFetchOptions::default();
 
     // Step 5. Let fetchReferrer be "client".
     let mut fetch_referrer = global_scope.get_referrer();

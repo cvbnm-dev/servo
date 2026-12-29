@@ -23,7 +23,8 @@ textarea {
 }
 
 input:not([type="image"]) {
-    padding: 1px 2px;
+    padding-block: 1px;
+    padding-inline: 2px;
 }
 
 /* Matches https://searchfox.org/mozilla-central/rev/a1f4cb9fc03d81be41ca2ba81294592df784364d/layout/style/res/forms.css#120-132 */
@@ -54,21 +55,13 @@ input[type="radio"]:disabled {
   border: none;
 }
 
-/* FIXME(#36982): Use `display: block; align-content: center` instead of flex. */
 input::-servo-text-control-inner-container {
-  display: flex;
-  height: stretch;
   pointer-events: none;
   position: relative;
 }
 
 input::-servo-text-control-inner-editor,
 input::placeholder {
-  /* This limits the block size of the inner div to that of the text size so that
-     it can be centered in the container. This is only necessary for <input>. */
-  block-size: fit-content !important;
-  inset-block: 0 !important;
-  margin-block: auto !important;
   white-space: pre;
   overflow-wrap: normal;
 }
@@ -78,6 +71,7 @@ input::placeholder,
 textarea::-servo-text-control-inner-editor,
 textarea::placeholder {
   min-width: stretch;
+  overflow-wrap: normal;
 }
 
 input:not(:placeholder-shown)::placeholder,
@@ -198,8 +192,8 @@ input[type="file"] {
 }
 
 input[type="color"] {
-  width: 64px;
-  height: 32px;
+  inline-size: 64px;
+  block-size: 32px;
 }
 
 input::color-swatch {
@@ -213,10 +207,10 @@ input::color-swatch {
 
 /* Range inputs */
 input[type="range"] {
-  margin-inline: 8px;
-  width: 100px;
-  min-height: 16px;
+  inline-size: 100px;
+  min-block-size: 16px;
   padding: 0px;
+  margin: 2px;
   position: relative;
   background: initial;
   border: initial;
@@ -225,11 +219,15 @@ input[type="range"] {
 input[type="range"]::slider-track,
 input[type="range"]::slider-fill,
 input[type="range"]::slider-thumb {
-  /* All slider elements are centered vertically and use the default cursor. */
-  top: 50%;
-  transform: translateY(-50%);
   position: absolute;
   cursor: default;
+}
+
+input[type="range"]::slider-track,
+input[type="range"]::slider-thumb {
+  /* Center the track and thumb in the input's block axis */
+  inset-block: 0;
+  margin-block: auto;
 }
 
 input[type="range"]::slider-track,
@@ -240,8 +238,9 @@ input[type="range"]::slider-fill {
 }
 
 input[type="range"]::slider-track {
-  width: 100%;
-  height: 4px;
+  block-size: 4px;
+  inset-inline: 0;
+  box-sizing: border-box;
   background-color: ButtonFace;
   border-color: ButtonBorder;
 }
@@ -256,20 +255,25 @@ input[type="range"]:active::slider-track {
 }
 
 input[type="range"]::slider-fill {
-  height: 4px;
+  /* Fill the track's block axis completely, extending 1px over the track's
+     border on each side so that the fill covers it. */
+  inset-block: -1px;
+  inset-inline-start: 0;
+  box-sizing: border-box;
   background-color: #007aff;
   border-color: #007aff;
 }
 
 input[type="range"]::slider-thumb {
-  width: 16px;
-  height: 16px;
+  inline-size: 16px;
+  block-size: 16px;
+  /* Center the thumb on the range value: the inline-start edge is placed at
+     `progress` fraction of the space left over after subtracting the thumb's
+     inline size */
+  inset-inline-start: calc(var(--progress) * (100% - 16px));
+  box-sizing: border-box;
   border-radius: 50%;
   background: #007aff;
-
-  /* The thumb is placed by setting `inset-inline-start` to the value's position within the
-     input's padding box. Adjust inline direction by width so thumb is centered on range value. */
-  margin-inline-start: -8px;
 }
 
 input[type="range"]:disabled::slider-fill,
@@ -498,31 +502,51 @@ svg > * {
   container: unset;
   scroll-margin: unset;
 
+  /* <https://drafts.csswg.org/css-tables/#global-style-overrides>
+     Properties that can force the used value of `transform-style` to `flat`
+     take effect on the table wrapper box and not the table grid box. The
+     wrapper's effect already covers the grid and the captions, so if the grid
+     inherited these too, they would take effect twice on the table's contents.
+     `will-change` is not in the spec's list, but it is unset so that it can't
+     make the grid establish a stacking context or containing block on behalf
+     of those properties. `overflow` is intentionally left on the grid. */
+  opacity: unset;
+  filter: unset;
+  mix-blend-mode: unset;
+  isolation: unset;
+  clip-path: unset;
+  perspective: unset;
+  perspective-origin: unset;
+  will-change: unset;
+
   /* The grid needs to be block-level, so avoid inheriting `display: inline-table`. */
   display: table;
 }
 
 meter {
   display: inline-block;
-  width: 100px;
-  height: 12px;
+  inline-size: 100px;
+  block-size: 12px;
   border-radius: 6px;
+  /* TODO: This gradient (and the ones for `::-moz-meter-bar`) uses the `to bottom` default,
+   * but vertical writing modes would need `to block-end`, which doesn't exist yet.
+   * See the discussion in https://github.com/w3c/csswg-drafts/issues/1724
+   */
   background: linear-gradient(#e6e6e6, #e6e6e6, #eeeeee 20%, #cccccc 45%, #cccccc 55%);
   overflow: clip;
 }
 
-/* FIXME: These should use the ::-moz-meter-bar pseudo element */
-meter div {
-  height: 100%;
+meter::-moz-meter-bar {
+  block-size: 100%;
 }
 
-meter:-moz-meter-optimum div {
+meter:-moz-meter-optimum::-moz-meter-bar {
   background: linear-gradient(#ad7, #ad7, #cea 20%, #7a3 45%, #7a3 55%);
 }
-meter:-moz-meter-sub-optimum div {
+meter:-moz-meter-sub-optimum::-moz-meter-bar {
   background: linear-gradient(#fe7, #fe7, #ffc 20%, #db3 45%, #db3 55%);
 }
-meter:-moz-meter-sub-sub-optimum div {
+meter:-moz-meter-sub-sub-optimum::-moz-meter-bar {
   background: linear-gradient(#f77, #f77, #fcc 20%, #d44 45%, #d44 55%);
 }
 
@@ -542,15 +566,15 @@ details[open] > summary:first-of-type {
 /* Styles for the <progress> element */
 progress {
   display: inline-block;
-  width: 200px;
-  height: 6px;
+  inline-size: 200px;
+  block-size: 6px;
   border-radius: 3px;
   border: 1px solid rgba(0, 0, 0, 0.5);
 }
 
 progress::-moz-progress-bar {
   display: block;
-  height: 100%;
+  block-size: 100%;
   background-color: #7a3;
 }
 

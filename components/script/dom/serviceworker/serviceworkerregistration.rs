@@ -143,24 +143,21 @@ impl ServiceWorkerRegistration {
         };
 
         #[cfg(feature = "webgl")]
-        let webgl_chan = global
-            .downcast::<Window>()
-            .and_then(|window| window.webgl_chan());
+        let webgl_chan = global.webgl_chan();
         let worker_id = WorkerId(Uuid::new_v4());
         #[cfg(feature = "devtools")]
         let devtools_chan = global.devtools_chan().cloned();
         let init = prepare_workerscope_init(
             global,
+            global.is_secure_context(),
+            global.origin().immutable().clone(),
             #[cfg(feature = "devtools")]
             None,
             Some(worker_id),
             #[cfg(feature = "webgl")]
             webgl_chan,
         );
-        let browsing_context_id = global
-            .downcast::<Window>()
-            .map(|w: &Window| w.window_proxy().browsing_context_id())
-            .expect("Service worker must be registered from a Window global");
+        let browsing_context_id = global.browsing_context_id();
         let webview_id = global
             .webview_id()
             .expect("Service worker must have a WebViewId");

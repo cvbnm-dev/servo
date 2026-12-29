@@ -13,8 +13,6 @@ use layout_api::{QueryMsg, ScrollContainerQueryFlags, ScrollContainerResponse};
 use rustc_hash::FxHashSet;
 use script_bindings::callback::RootedCallback;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
-use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
-use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::dom::UnrootedDom;
 use style::attr::AttrValue;
 use stylo_dom::ElementState;
@@ -43,12 +41,10 @@ use crate::dom::characterdata::CharacterData;
 use crate::dom::closewatcher::internalclosewatcher::{
     InternalCloseWatcher, InternalCloseWatcherOwner,
 };
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::customelementregistry::{CustomElementRegistry, CustomElementState};
 use crate::dom::document::Document;
-use crate::dom::document::focus::FocusableArea;
 use crate::dom::document_event_handler::character_to_code;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domstringmap::DOMStringMap;
@@ -84,8 +80,7 @@ use crate::dom::node::{
 };
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::text::Text;
-use crate::dom::toggleevent::ToggleEvent;
-use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
+use crate::dom::toggleevent::{ToggleEvent, ToggleTaskId, ToggleTaskTracker};
 
 /// <https://html.spec.whatwg.org/multipage/#attr-popover>
 #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq)]
@@ -133,7 +128,7 @@ impl PopoverState {
 #[dom_struct]
 pub(crate) struct HTMLElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -588,24 +583,42 @@ impl HTMLElement {
         cleanup_showing_steps();
 
         // Step 26. Queue a popover toggle event task given element, "closed", "open", and source.
-        self.queue_a_popover_toggle_event_task("closed", "open", source);
+        self.queue_a_popover_toggle_event_task(cx.no_gc(), "closed", "open", source);
         Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#queue-a-popover-toggle-event-task>
     fn queue_a_popover_toggle_event_task(
         &self,
+        no_gc: &NoGC,
         old_state: &'static str,
         new_state: &'static str,
         source: Option<&HTMLElement>,
     ) {
-        // TODO: Step 1. If element's popover toggle task tracker is not null, then:
-        // TODO: Step 1.1. Set oldState to element's popover toggle task tracker's old state.
-        // TODO: Step 1.2. Remove element's popover toggle task tracker's task from its task queue.
-        // TODO: Step 1.3. Set element's popover toggle task tracker to null.
+        let old_state = {
+            let mut old_state = old_state;
+
+            // Step 1. If element's popover toggle task tracker is not null, then:
+            let mut rare_data = self.upcast::<Element>().ensure_rare_data(no_gc);
+            let tracker = &mut rare_data.popover_toggle_task_tracker;
+            if let Some(existing_tracker) = tracker.as_ref() {
+                // Step 1.1. Set oldState to element's popover toggle task tracker's old state.
+                old_state = existing_tracker.old_state;
+
+                // Step 1.2. Remove element's popover toggle task tracker's task from its task queue.
+                // Step 1.3. Set element's popover toggle task tracker to null.
+                //
+                // We only run a toggle task when the task tracker holds the id. That means we
+                // effectively remove the task from the queue by clearing the task tracker.
+                *tracker = None;
+            }
+
+            old_state
+        };
 
         // Step 2. Queue an element task given the DOM manipulation task source and element to run
         // the following steps:
+        let task = ToggleTaskId::next();
         let this = Trusted::new(self);
         let trusted_source = source.map(|source| Trusted::new(source.upcast::<Element>()));
         self.owner_global()
@@ -613,6 +626,23 @@ impl HTMLElement {
             .dom_manipulation_task_source()
             .queue(task!(fire_popover_toggle_event: move |cx| {
                 let this = this.root();
+
+                {
+                    // Check if task has been removed from the queue.
+                    let mut rare_data = this.upcast::<Element>().ensure_rare_data(cx.no_gc());
+                    let tracker = &mut rare_data.popover_toggle_task_tracker;
+                    if !tracker.as_ref().is_some_and(|tracker| tracker.can_task_run(task)) {
+                        return;
+                    }
+
+                    // Step 2.2. Set element's details toggle task tracker to null.
+                    //
+                    // We need to clear the toggle task tracker before step 2.1, as the event handler
+                    // might queue a new toggle event task, that would then be removed right away
+                    // after the event got handled.
+                    *tracker = None;
+                }
+
                 let source = trusted_source.map(|source| source.root());
 
                 // Step 2.1. Fire an event named toggle at element, using ToggleEvent, with the
@@ -629,12 +659,13 @@ impl HTMLElement {
                     source.as_deref(),
                 );
                 event.upcast::<Event>().fire(cx, this.upcast::<EventTarget>());
-
-                // TODO: Step 2.2. Set element's popover toggle task tracker to null.
             }));
 
-        // TODO: Step 3. Set element's popover toggle task tracker to a struct with task set to the
+        // Step 3. Set element's popover toggle task tracker to a struct with task set to the
         // just-queued task and old state set to oldState.
+        self.upcast::<Element>()
+            .ensure_rare_data(no_gc)
+            .popover_toggle_task_tracker = Some(ToggleTaskTracker { task, old_state });
     }
 
     /// <https://html.spec.whatwg.org/multipage/#hide-popover-algorithm>
@@ -837,7 +868,7 @@ impl HTMLElement {
         // Step 18. If fireEvents is true, then queue a popover toggle event task given element,
         // "open", "closed", and source.
         if fire_events {
-            self.queue_a_popover_toggle_event_task("open", "closed", source);
+            self.queue_a_popover_toggle_event_task(cx.no_gc(), "open", "closed", source);
         }
 
         // Step 19. Let previouslyFocusedElement be element's previously focused element.
@@ -1045,12 +1076,11 @@ impl HTMLElement {
         }
 
         // 3. If node has a form owner and node is a submit button, then return null.
-        if self
-            .downcast::<HTMLButtonElement>()
-            .is_some_and(|button| button.form_owner().is_some() && button.is_submit_button()) ||
-            self.downcast::<HTMLInputElement>()
-                .is_some_and(|input| input.form_owner().is_some() && input.is_submit_button())
-        {
+        if self.downcast::<HTMLButtonElement>().is_some_and(|button| {
+            button.form_owner_unrooted(cx.no_gc()).is_some() && button.is_submit_button()
+        }) || self.downcast::<HTMLInputElement>().is_some_and(|input| {
+            input.form_owner_unrooted(cx.no_gc()).is_some() && input.is_submit_button()
+        }) {
             return None;
         }
 
@@ -1202,10 +1232,10 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),
@@ -1520,55 +1550,13 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-focus>
     fn Focus(&self, cx: &mut JSContext, options: &FocusOptions) {
-        // 1. If the allow focus steps given this's node document return false, then return.
-        // TODO: Implement this.
-
-        // 2. Run the focusing steps for this.
-        if !self
-            .upcast::<Node>()
-            .run_the_focusing_steps(cx, None, FocusTrigger::Script)
-        {
-            // The specification seems to imply we should scroll into view even if this element
-            // is not a focusable area. No browser does this, so we return early in that case.
-            // See https://github.com/whatwg/html/issues/12231.
-            return;
-        }
-
-        // > 3. If options["focusVisible"] is true, or does not exist but in an
-        // >    implementation-defined  way the user agent determines it would be best to do so,
-        // >    then indicate focus. TODO: Implement this.
-
-        // > 4. If options["preventScroll"] is false, then scroll a target into view given this,
-        // >    "auto", "center", and "center".
-        if !options.preventScroll {
-            let scroll_axis = ScrollAxisState {
-                position: ScrollLogicalPosition::Center,
-                requirement: ScrollRequirement::IfNotVisible,
-            };
-            self.upcast::<Element>().scroll_into_view_with_options(
-                cx,
-                ScrollBehavior::Smooth,
-                scroll_axis,
-                scroll_axis,
-                None,
-                None,
-            );
-        }
+        self.upcast::<Element>()
+            .focus(cx, options, FocusTrigger::Script);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-blur>
     fn Blur(&self, cx: &mut JSContext) {
-        // TODO: Run the unfocusing steps. Focus the top-level document, not
-        //       the current document.
-        if !self.as_element().focus_state() {
-            return;
-        }
-        // <https://html.spec.whatwg.org/multipage/#unfocusing-steps>
-        self.owner_document().focus_handler().focus(
-            cx,
-            &FocusableArea::Viewport,
-            FocusTrigger::Script,
-        );
+        self.upcast::<Element>().blur(cx);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-scrollparent>
@@ -1909,7 +1897,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         self.popover_state().reflect_attribute()
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-popover
+    /// <https://html.spec.whatwg.org/multipage/#dom-popover>
     fn SetPopover(&self, cx: &mut JSContext, value: Option<DOMString>) {
         let element = self.upcast::<Element>();
         if let Some(value) = value {
@@ -2066,7 +2054,7 @@ impl HTMLElement {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
+    /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
     // This gets the nth label in tree order.
     pub(crate) fn label_at<'a>(
         &self,
@@ -2098,7 +2086,7 @@ impl HTMLElement {
             .map(UnrootedDom::upcast)
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
+    /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
     // This counts the labels of the element, to support NodeList::Length
     pub(crate) fn labels_count(&self, no_gc: &NoGC) -> u32 {
         // see label_at comments about performance
@@ -2115,7 +2103,7 @@ impl HTMLElement {
             .count() as u32
     }
 
-    // https://html.spec.whatwg.org/multipage/#the-directionality.
+    /// <https://html.spec.whatwg.org/multipage/#the-directionality.>
     // returns Some if can infer direction by itself or from child nodes
     // returns None if requires to go up to parent
     pub(crate) fn directionality(&self) -> Option<String> {
@@ -2578,6 +2566,13 @@ impl FormControl for HTMLElement {
         self.element
             .get_element_internals()
             .and_then(|e| e.form_owner())
+    }
+
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        debug_assert!(self.is_form_associated_custom_element());
+        self.element
+            .get_element_internals()
+            .and_then(|e| e.form_owner_unrooted(no_gc))
     }
 
     fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>) {

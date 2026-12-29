@@ -54,7 +54,9 @@ impl HTMLTableCaptionElement {
 }
 
 impl HTMLTableCaptionElementMethods<crate::DomTypeHolder> for HTMLTableCaptionElement {
-    // https://html.spec.whatwg.org/multipage/#htmltablecaptionelement
+    // <https://html.spec.whatwg.org/multipage/#dom-caption-align>
     make_getter!(Align, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-caption-align>
     make_setter!(SetAlign, "align");
 }

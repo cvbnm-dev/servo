@@ -42,7 +42,6 @@ default_base = [
     "default_web_features",
     "default_tooling",
     "jemalloc",
-    "harfrust",
     "max_log_level",
     "multiprocess",
     "js_jit",
@@ -63,8 +62,6 @@ crown = ["servo/crown"]
 debugmozjs = ["servo/debugmozjs"]
 devtools = ["servo/devtools"]
 gamepad = ["servo/gamepad"]
-harfrust = ["servo/harfrust"]
-harfbuzz = ["servo/harfbuzz"]
 jitspew = ["servo/jitspew"]
 js_backtrace = ["servo/js_backtrace"]
 js_jit = ["servo/js_jit"]
@@ -73,11 +70,11 @@ media-gstreamer = ["servo/media-gstreamer"]
 multiprocess = ["servo/multiprocess"]
 native-bluetooth = ["servo/native-bluetooth"]
 profilemozjs = ["servo/profilemozjs"]
+storage-sql-conformance = ["servo/storage-sql-conformance"]
 subtlecrypto = ["servo/subtlecrypto"]
 tracing = ["dep:tracing", "dep:tracing-subscriber", "servo/tracing"]
 tracing-hitrace = ["tracing", "dep:hitrace"]
 tracing-perfetto = ["tracing", "dep:tracing-perfetto"]
-vello = ["servo/vello"]
 webgl_backtrace = ["servo/webgl_backtrace"]
 webgl = ["servo/webgl"]
 webgpu = ["servo/webgpu"]
@@ -91,6 +88,7 @@ crossbeam-channel = { workspace = true }
 dpi = { workspace = true }
 euclid = { workspace = true }
 flate2 = { workspace = true }
+headers = { workspace = true }
 hitrace = { workspace = true, optional = true }
 image = { workspace = true }
 keyboard-types = { workspace = true }
@@ -150,7 +148,6 @@ egui-winit = { workspace = true, features = ["accesskit", "clipboard", "wayland"
 egui_glow = { workspace = true, features = ["winit"] }
 gilrs = { workspace = true }
 glow = { workspace = true }
-headers = { workspace = true }
 itertools = { workspace = true }
 rfd = { workspace = true }
 serde_json = { workspace = true }

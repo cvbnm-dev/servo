@@ -11,13 +11,14 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use devtools_traits::WorkerId;
 use log::{debug, warn};
-use malloc_size_of::MallocSizeOf;
+use malloc_size_of::{MallocShallowSizeOf, MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use servo_base::id::PipelineId;
+use servo_base::id::{BrowsingContextId, PipelineId};
 
 use crate::StreamId;
 use crate::protocol::{ClientRequest, DevtoolsConnection, JsonPacketStream};
@@ -71,6 +72,44 @@ pub(crate) fn new_actor_name<T: ?Sized>() -> String {
     }
 }
 
+/// Logical ownership scope of a DevTools actor for `about:memory` attribution.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, MallocSizeOf, PartialEq)]
+pub(crate) enum ActorScope {
+    #[default]
+    Server,
+    BrowsingContext(BrowsingContextId),
+    Pipeline(PipelineId),
+    Worker(WorkerId),
+}
+
+/// Subsystem category of a DevTools actor for `about:memory` reporting.
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub(crate) enum MemoryCategory {
+    Console,
+    Debugger,
+    Inspector,
+    Network,
+    Objects,
+    Server,
+    Sources,
+    Target,
+}
+
+impl MemoryCategory {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Console => "console",
+            Self::Debugger => "debugger",
+            Self::Inspector => "inspector",
+            Self::Network => "network",
+            Self::Objects => "objects",
+            Self::Server => "server",
+            Self::Sources => "sources",
+            Self::Target => "target",
+        }
+    }
+}
+
 /// A common trait for all devtools actors that encompasses an immutable name
 /// and the ability to process messages that are directed to particular actors.
 pub(crate) trait Actor: Any + ActorAsAny + Send + Sync + MallocSizeOf {
@@ -86,7 +125,23 @@ pub(crate) trait Actor: Any + ActorAsAny + Send + Sync + MallocSizeOf {
         Err(ActorError::UnrecognizedPacketType)
     }
     fn name(&self) -> &str;
+    fn scope(&self) -> ActorScope;
     fn cleanup(&self, _id: StreamId) {}
+    /// Clean up client-session state on persistent actors once all devtools clients
+    /// have disconnected.
+    fn cleanup_after_last_client_exit(&self) {}
+    /// Whether this actor only exists for an active client session and can be
+    /// removed from [`ActorRegistry`] once all clients disconnect.
+    fn is_client_session_actor(&self) -> bool {
+        false
+    }
+    fn memory_category(&self) -> MemoryCategory;
+    fn collect_extra_memory_reports(
+        &self,
+        _ops: &mut MallocSizeOfOps,
+        _add: &mut dyn FnMut(ActorScope, MemoryCategory, usize),
+    ) {
+    }
 }
 
 pub(crate) trait ActorAsAny {
@@ -233,17 +288,17 @@ impl ActorRegistry {
 
     /// Find an actor by registered name
     pub(crate) fn find<T: Actor>(&self, name: &str) -> DowncastableActorArc<T> {
-        let actor = self
-            .read()
-            .actors
-            .get(name)
+        self.try_find(name)
             .expect("Should never look for a nonexistent actor")
-            .0
-            .clone();
-        DowncastableActorArc {
+    }
+
+    /// Find an actor by registered name, returning `None` if it is not registered.
+    pub(crate) fn try_find<T: Actor>(&self, name: &str) -> Option<DowncastableActorArc<T>> {
+        let actor = self.read().actors.get(name)?.0.clone();
+        Some(DowncastableActorArc {
             actor,
             _phantom: PhantomData,
-        }
+        })
     }
 
     /// Find an actor by registered name and return its serialization
@@ -357,13 +412,79 @@ impl ActorRegistry {
         self.read().inline_source_content.get(&pipeline_id).cloned()
     }
 
-    /// This is a no-op, we don't currently handle removals from the actor registry
-    pub(crate) fn remove(&self, _name: String) {}
+    /// Remove an actor from the registry by name.
+    pub(crate) fn remove(&self, name: String) {
+        self.write().actors.remove(name.as_str());
+    }
+
+    /// Remove all client-session actors, clear their auxiliary lookup tables, and
+    /// notify surviving actors that the last client has disconnected.
+    /// Should only be called when no devtools clients are connected.
+    pub(crate) fn purge_client_session_actors(&self) {
+        let remaining_actors: Vec<Arc<dyn Actor>> = {
+            let mut lock = self.write();
+            lock.actors
+                .retain(|registered| !registered.0.is_client_session_actor());
+            lock.script_to_actor.clear();
+            lock.actor_to_script.clear();
+            lock.actors
+                .iter()
+                .map(|registered| registered.0.clone())
+                .collect()
+        };
+
+        for actor in remaining_actors {
+            actor.cleanup_after_last_client_exit();
+        }
+    }
 
     pub(crate) fn cleanup(&self, stream_id: StreamId) {
         let actors = self.read().actors.clone();
         for actor in actors {
             actor.0.cleanup(stream_id);
         }
+    }
+
+    /// Measure all actors and inline source contents by [`ActorScope`] and [`MemoryCategory`],
+    /// returning the heap bytes used by [`ActorRegistry`] bookkeeping tables themselves.
+    pub(crate) fn collect_memory_reports(
+        &self,
+        ops: &mut MallocSizeOfOps,
+        add: &mut dyn FnMut(ActorScope, MemoryCategory, usize),
+    ) -> usize {
+        let (registry_bytes, inline_sources, actors) = {
+            let lock = self.read();
+            let registry_bytes = lock.actors.shallow_size_of(ops) +
+                lock.script_to_actor.size_of(ops) +
+                lock.actor_to_script.size_of(ops) +
+                lock.source_actor_names.size_of(ops) +
+                lock.inline_source_content.shallow_size_of(ops);
+            let inline_sources: Vec<(PipelineId, usize)> = lock
+                .inline_source_content
+                .iter()
+                .map(|(&pipeline_id, content)| (pipeline_id, content.size_of(ops)))
+                .collect();
+            let actors: Vec<Arc<dyn Actor>> = lock
+                .actors
+                .iter()
+                .map(|registered| registered.0.clone())
+                .collect();
+            (registry_bytes, inline_sources, actors)
+        };
+
+        for (pipeline_id, size) in inline_sources {
+            add(
+                ActorScope::Pipeline(pipeline_id),
+                MemoryCategory::Sources,
+                size,
+            );
+        }
+
+        for actor in actors {
+            add(actor.scope(), actor.memory_category(), actor.size_of(ops));
+            actor.collect_extra_memory_reports(ops, add);
+        }
+
+        registry_bytes
     }
 }

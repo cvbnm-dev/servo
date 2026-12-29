@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
-
 use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
@@ -14,10 +12,7 @@ use cssparser::Parser;
 use cssparser::color::clamp_unit_f32;
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
 use euclid::{Vector2D, vec2};
-use fonts::{
-    FontBaseline, FontContext, FontGroup, FontIdentifier, FontMetrics, FontRef, ShapingFlags,
-    ShapingOptions,
-};
+use fonts::{FontContext, FontGroup, FontIdentifier, FontRef, ShapingFlags, ShapingOptions};
 use icu_locale_core::LanguageIdentifier;
 use js::context::{JSContext, NoGC};
 use net_traits::image_cache::{ImageCache, ImageResponse};
@@ -90,9 +85,6 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::offscreencanvas::OffscreenCanvas;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::textmetrics::TextMetrics;
-
-const HANGING_BASELINE_DEFAULT: f64 = 0.8;
-const IDEOGRAPHIC_BASELINE_DEFAULT: f64 = 0.5;
 
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -578,7 +570,9 @@ impl CanvasState {
             CanvasImageSource::HTMLCanvasElement(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Canvas is zero-sized".to_string(),
+                    )));
                 }
 
                 self.draw_html_canvas_element(canvas, htmlcanvas, sx, sy, sw, sh, dx, dy, dw, dh)
@@ -586,7 +580,9 @@ impl CanvasState {
             CanvasImageSource::ImageBitmap(ref bitmap) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if bitmap.is_detached() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Image bitmap is detached".to_string(),
+                    )));
                 }
 
                 self.draw_image_bitmap(bitmap, htmlcanvas, sx, sy, sw, sh, dx, dy, dw, dh);
@@ -595,15 +591,17 @@ impl CanvasState {
             CanvasImageSource::OffscreenCanvas(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Offscreen canvas is zero-ized".to_string(),
+                    )));
                 }
 
                 self.draw_offscreen_canvas(canvas, htmlcanvas, sx, sy, sw, sh, dx, dy, dw, dh)
             },
             CanvasImageSource::CSSStyleValue(ref value) => {
-                let url = value
-                    .get_url(self.base_url.clone())
-                    .ok_or(Error::InvalidState(None))?;
+                let url = value.get_url(self.base_url.clone()).ok_or_else(|| {
+                    Error::InvalidState(Some("Invalid URL for style value".to_string()))
+                })?;
                 self.fetch_and_draw_image_data(
                     htmlcanvas, url, None, sx, sy, sw, sh, dx, dy, dw, dh,
                 )
@@ -809,7 +807,11 @@ impl CanvasState {
                         self.state.borrow().transform,
                     ));
                 },
-                OffscreenRenderingContext::Detached => return Err(Error::InvalidState(None)),
+                OffscreenRenderingContext::Detached => {
+                    return Err(Error::InvalidState(Some(
+                        "Offscreen canvas is detached".to_string(),
+                    )));
+                },
             }
         } else {
             self.send_canvas_command(CanvasCommand::DrawEmptyImage(
@@ -889,9 +891,41 @@ impl CanvasState {
                         self.state.borrow().transform,
                     ));
                 },
+                #[cfg(feature = "webgl")]
+                RenderingContext::WebGL(ref context) => {
+                    let Some(snapshot) = context.get_image_data() else {
+                        return Ok(());
+                    };
+                    self.send_canvas_command(CanvasCommand::DrawImage(
+                        snapshot.into_shared(),
+                        dest_rect,
+                        source_rect,
+                        smoothing_enabled,
+                        self.state.borrow().shadow_options(),
+                        self.state.borrow().composition_options(),
+                        self.state.borrow().transform,
+                    ));
+                },
+                #[cfg(feature = "webgl")]
+                RenderingContext::WebGL2(ref context) => {
+                    let Some(snapshot) = context.get_image_data() else {
+                        return Ok(());
+                    };
+                    self.send_canvas_command(CanvasCommand::DrawImage(
+                        snapshot.into_shared(),
+                        dest_rect,
+                        source_rect,
+                        smoothing_enabled,
+                        self.state.borrow().shadow_options(),
+                        self.state.borrow().composition_options(),
+                        self.state.borrow().transform,
+                    ));
+                },
                 RenderingContext::Placeholder(ref context) => {
                     let Some(context) = context.context() else {
-                        return Err(Error::InvalidState(None));
+                        return Err(Error::InvalidState(Some(
+                            "Placeholder is missing a context".to_string(),
+                        )));
                     };
                     match *context {
                         OffscreenRenderingContext::Context2d(ref context) => {
@@ -955,11 +989,17 @@ impl CanvasState {
                             ));
                         },
                         OffscreenRenderingContext::Detached => {
-                            return Err(Error::InvalidState(None));
+                            return Err(Error::InvalidState(Some(
+                                "Placeholder context is detached".to_string(),
+                            )));
                         },
                     }
                 },
-                _ => return Err(Error::InvalidState(None)),
+                _ => {
+                    return Err(Error::InvalidState(Some(
+                        "Unsupported rendering context".to_string(),
+                    )));
+                },
             }
         } else {
             self.send_canvas_command(CanvasCommand::DrawEmptyImage(
@@ -994,7 +1034,7 @@ impl CanvasState {
         debug!("Fetching image {}.", url);
         let snapshot = self
             .fetch_image_data(url, cors_setting)
-            .ok_or(Error::InvalidState(None))?;
+            .ok_or_else(|| Error::InvalidState(Some("Invalid URL".to_string())))?;
         let image_size = snapshot.size();
 
         let dw = dw.unwrap_or(image_size.width as f64);
@@ -1345,16 +1385,16 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createlineargradient>
     pub(super) fn create_linear_gradient(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         x0: Finite<f64>,
         y0: Finite<f64>,
         x1: Finite<f64>,
         y1: Finite<f64>,
     ) -> DomRoot<CanvasGradient> {
         CanvasGradient::new(
-            global,
             cx,
+            global,
             CanvasGradientStyle::Linear(LinearGradientStyle::new(*x0, *y0, *x1, *y1, Vec::new())),
         )
     }
@@ -1363,8 +1403,8 @@ impl CanvasState {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn create_radial_gradient(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         x0: Finite<f64>,
         y0: Finite<f64>,
         r0: Finite<f64>,
@@ -1373,12 +1413,14 @@ impl CanvasState {
         r1: Finite<f64>,
     ) -> Fallible<DomRoot<CanvasGradient>> {
         if *r0 < 0. || *r1 < 0. {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "r0 or r1 is less than 0".to_string(),
+            )));
         }
 
         Ok(CanvasGradient::new(
-            global,
             cx,
+            global,
             CanvasGradientStyle::Radial(RadialGradientStyle::new(
                 *x0,
                 *y0,
@@ -1394,8 +1436,8 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
     pub(super) fn create_pattern(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         image: CanvasImageSource,
         mut repetition: DOMString,
     ) -> Fallible<Option<DomRoot<CanvasPattern>>> {
@@ -1406,9 +1448,9 @@ impl CanvasState {
                     return Ok(None);
                 }
 
-                image
-                    .get_raster_image_data()
-                    .ok_or(Error::InvalidState(None))?
+                image.get_raster_image_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get image pixels".to_string()))
+                })?
             },
             CanvasImageSource::HTMLVideoElement(ref video) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
@@ -1416,41 +1458,50 @@ impl CanvasState {
                     return Ok(None);
                 }
 
-                video
-                    .get_current_frame_data()
-                    .ok_or(Error::InvalidState(None))?
+                video.get_current_frame_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get video pixels".to_string()))
+                })?
             },
             CanvasImageSource::HTMLCanvasElement(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Canvas is zero-sized".to_string(),
+                    )));
                 }
 
-                canvas.get_image_data().ok_or(Error::InvalidState(None))?
+                canvas.get_image_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get canvas pixels".to_string()))
+                })?
             },
             CanvasImageSource::ImageBitmap(ref bitmap) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if bitmap.is_detached() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some("Bitmap is detached".to_string())));
                 }
 
-                bitmap
-                    .bitmap_data()
-                    .clone()
-                    .ok_or(Error::InvalidState(None))?
+                bitmap.bitmap_data().clone().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get bitmap pixels".to_string()))
+                })?
             },
             CanvasImageSource::OffscreenCanvas(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Offscreen canvas is zero-sized".to_string(),
+                    )));
                 }
 
-                canvas.get_image_data().ok_or(Error::InvalidState(None))?
+                canvas.get_image_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get offscreen canvas pixels".to_string()))
+                })?
             },
             CanvasImageSource::CSSStyleValue(ref value) => value
                 .get_url(self.base_url.clone())
                 .and_then(|url| self.fetch_image_data(url, None))
-                .ok_or(Error::InvalidState(None))?,
+                .ok_or_else(|| {
+                    Error::InvalidState(Some("Could not fetch CSS value pixels".to_string()))
+                })?,
         };
 
         if repetition.is_empty() {
@@ -1460,15 +1511,15 @@ impl CanvasState {
         if let Ok(rep) = RepetitionStyle::from_str(&repetition.str()) {
             let size = snapshot.size();
             Ok(Some(CanvasPattern::new(
-                global,
                 cx,
+                global,
                 snapshot,
                 size.cast(),
                 rep,
                 self.is_origin_clean(image),
             )))
         } else {
-            Err(Error::Syntax(None))
+            Err(Error::Syntax(Some("Invalid repetition value".to_string())))
         }
     }
 
@@ -1635,10 +1686,10 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#textmetrics>
     pub(super) fn measure_text(
         &self,
+        cx: &mut JSContext,
         global: &GlobalScope,
         canvas: Option<&HTMLCanvasElement>,
         text: DOMString,
-        cx: &mut JSContext,
     ) -> DomRoot<TextMetrics> {
         // > Step 1: If maxWidth was provided but is less than or equal to zero or equal to NaN, then return an empty array.0
         // Max width is not provided for `measureText()`.
@@ -1662,10 +1713,10 @@ impl CanvasState {
         let font_group = font_context.font_group(font_style);
         let Some(font) = font_group.first(font_context) else {
             warn!("Could not measure canvas text, because there was no first font.");
-            return TextMetrics::new(global, cx, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
+            return TextMetrics::new(cx, global, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
         };
-        let ascent = font.metrics().ascent.to_f64_px();
-        let descent = font.metrics().descent.to_f64_px();
+        let ascent = font.horizontal_metrics().ascent.to_f64_px();
+        let descent = font.horizontal_metrics().descent.to_f64_px();
         let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
 
         let mut total_advance = 0.0;
@@ -1684,15 +1735,6 @@ impl CanvasState {
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
 
-        let baseline = font.baseline().unwrap_or_else(|| FontBaseline {
-            hanging_baseline: (ascent * HANGING_BASELINE_DEFAULT) as f32,
-            ideographic_baseline: (-descent * IDEOGRAPHIC_BASELINE_DEFAULT) as f32,
-            alphabetic_baseline: 0.,
-        });
-        let ideographic_baseline = baseline.ideographic_baseline as f64;
-        let alphabetic_baseline = baseline.alphabetic_baseline as f64;
-        let hanging_baseline = baseline.hanging_baseline as f64;
-
         let state = self.state.borrow();
         let anchor_x = match state.text_align {
             CanvasTextAlign::End => total_advance,
@@ -1700,18 +1742,12 @@ impl CanvasState {
             CanvasTextAlign::Right => total_advance,
             _ => 0.,
         } as f64;
-        let anchor_y = match state.text_baseline {
-            CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => hanging_baseline,
-            CanvasTextBaseline::Ideographic => ideographic_baseline,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
-            CanvasTextBaseline::Alphabetic => alphabetic_baseline,
-            CanvasTextBaseline::Bottom => -descent,
-        };
 
+        let baselines = font.horizontal_baselines();
+        let anchor_y = anchor_from_baseline_and_font(state.text_baseline, &font);
         TextMetrics::new(
-            global,
             cx,
+            global,
             total_advance as f64,
             anchor_x - bounding_box.min_x(),
             bounding_box.max_x() - anchor_x,
@@ -1721,9 +1757,9 @@ impl CanvasState {
             descent + anchor_y,
             ascent - anchor_y,
             descent + anchor_y,
-            hanging_baseline - anchor_y,
-            alphabetic_baseline - anchor_y,
-            ideographic_baseline - anchor_y,
+            baselines.hanging.to_f64_px() - anchor_y,
+            baselines.alphabetic.to_f64_px() - anchor_y,
+            baselines.ideographic_under.to_f64_px() - anchor_y,
         )
     }
 
@@ -1924,7 +1960,7 @@ impl CanvasState {
         sh: i32,
     ) -> Fallible<DomRoot<ImageData>> {
         if sw == 0 || sh == 0 {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some("sw or sh is 0".to_string())));
         }
         ImageData::new(cx, global, sw.unsigned_abs(), sh.unsigned_abs(), None)
     }
@@ -1955,11 +1991,11 @@ impl CanvasState {
         // overflow or underflow, this should probably be audited.
 
         if sw == 0 || sh == 0 {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some("sw or sh is 0".to_string())));
         }
 
         if !self.origin_is_clean() {
-            return Err(Error::Security(None));
+            return Err(Error::Security(Some("Origin is not clean".to_string())));
         }
 
         let (origin, size) = adjust_size_sign(Point2D::new(sx, sy), Size2D::new(sw, sh));
@@ -2298,8 +2334,8 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-gettransform>
     pub(super) fn get_transform(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
     ) -> DomRoot<DOMMatrix> {
         let transform = self.state.safe_borrow_mut(cx.no_gc()).transform;
         DOMMatrix::new(cx, global, true, transform.to_3d())
@@ -2424,7 +2460,7 @@ impl CanvasState {
         self.current_default_path
             .borrow_mut()
             .arc(x, y, r, start, end, ccw)
-            .map_err(|_| Error::IndexSize(None))
+            .map_err(|_| Error::IndexSize(Some("Invalid arc coordinates".to_string())))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-arcto>
@@ -2432,7 +2468,7 @@ impl CanvasState {
         self.current_default_path
             .borrow_mut()
             .arc_to(cp1x, cp1y, cp2x, cp2y, r)
-            .map_err(|_| Error::IndexSize(None))
+            .map_err(|_| Error::IndexSize(Some("Invalid arcTo coordinates".to_string())))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ellipse>
@@ -2451,7 +2487,7 @@ impl CanvasState {
         self.current_default_path
             .borrow_mut()
             .ellipse(x, y, rx, ry, rotation, start, end, ccw)
-            .map_err(|_| Error::IndexSize(None))
+            .map_err(|_| Error::IndexSize(Some("Invalid ellipse coordinates".to_string())))
     }
 
     fn text_with_size(
@@ -2513,8 +2549,7 @@ impl CanvasState {
         }
 
         // > Step 7: Find the anchor point for the line of text.
-        let start =
-            self.find_anchor_point_for_line_of_text(origin, first_font.metrics(), total_advance);
+        let start = self.find_anchor_point_for_line_of_text(origin, first_font, total_advance);
 
         // > Step 8: Let result be an array constructed by iterating over each glyph in the inline box
         // > from left to right (if any), adding to the array, for each glyph, the shape of the glyph
@@ -2605,7 +2640,7 @@ impl CanvasState {
     fn find_anchor_point_for_line_of_text(
         &self,
         origin: Point2D<f64>,
-        metrics: &FontMetrics,
+        font: FontRef,
         width: f64,
     ) -> Point2D<f64> {
         let state = self.state.borrow();
@@ -2627,19 +2662,23 @@ impl CanvasState {
             CanvasTextAlign::Right => -width,
             _ => 0.,
         };
-
-        let ascent = metrics.ascent.to_f64_px();
-        let descent = metrics.descent.to_f64_px();
-        let anchor_y = match self.text_baseline() {
-            CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => ascent * HANGING_BASELINE_DEFAULT,
-            CanvasTextBaseline::Ideographic => -descent * IDEOGRAPHIC_BASELINE_DEFAULT,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
-            CanvasTextBaseline::Alphabetic => 0.,
-            CanvasTextBaseline::Bottom => -descent,
-        };
-
+        let anchor_y = anchor_from_baseline_and_font(self.text_baseline(), &font);
         origin + Vector2D::new(anchor_x, anchor_y)
+    }
+}
+
+fn anchor_from_baseline_and_font(baseline: CanvasTextBaseline, font: &FontRef) -> f64 {
+    let metrics = font.horizontal_metrics();
+    let ascent = metrics.ascent.to_f64_px();
+    let descent = metrics.descent.to_f64_px();
+    let baselines = font.horizontal_baselines();
+    match baseline {
+        CanvasTextBaseline::Top => ascent,
+        CanvasTextBaseline::Hanging => baselines.hanging.to_f64_px(),
+        CanvasTextBaseline::Ideographic => baselines.ideographic_under.to_f64_px(),
+        CanvasTextBaseline::Middle => (ascent - descent) / 2.,
+        CanvasTextBaseline::Alphabetic => baselines.alphabetic.to_f64_px(),
+        CanvasTextBaseline::Bottom => -descent,
     }
 }
 
@@ -2671,15 +2710,7 @@ impl UnshapedTextRun<'_> {
     }
 
     fn script_and_font_compatible(&self, script: Script, other_font: &Option<FontRef>) -> bool {
-        if self.script != script {
-            return false;
-        }
-
-        match (&self.font, other_font) {
-            (Some(font_a), Some(font_b)) => *font_a.identifier() == *font_b.identifier(),
-            (None, None) => true,
-            _ => false,
-        }
+        self.script == script && self.font == *other_font
     }
 
     fn into_shaped_text_run(self, previous_advance: f32) -> Option<TextRun> {
@@ -2710,7 +2741,7 @@ impl UnshapedTextRun<'_> {
             .map(|glyph| {
                 let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
                 let glyph_and_position = GlyphAndPosition {
-                    id: glyph.id(),
+                    id: glyph.id().to_u32(),
                     point: Point2D::new(previous_advance + advance, glyph_offset.y.to_f32_px()),
                 };
 

@@ -4,20 +4,23 @@
 
 #![allow(clippy::non_canonical_partial_ord_impl)]
 use std::borrow::{Cow, ToOwned};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{OnceCell, Ref, RefCell, RefMut};
 use std::default::Default;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::str::FromStr;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::{fmt, slice, str};
 
 use html5ever::{LocalName, Namespace};
 use js::context::{JSContext, NoGC};
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
-use js::gc::{HandleValue, MutableHandleValue};
-use js::jsapi::{Heap, JS_GetLatin1StringCharsAndLength, JSString};
+use js::gc::{Handle, HandleValue, MutableHandleValue};
+use js::jsapi::{
+    Heap, JS_DeprecatedStringHasLatin1Chars, JS_GetLatin1StringCharsAndLength, JSString,
+};
 use js::jsval::StringValue;
+use js::rust::wrappers2::JS_GetTwoByteStringCharsAndLength;
 use js::rust::{Runtime, Trace};
 use malloc_size_of::MallocSizeOfOps;
 use num_traits::{ToPrimitive, Zero};
@@ -41,23 +44,24 @@ const ASCII_CR: u8 = 0x0D;
 const ASCII_SPACE: u8 = 0x20;
 
 /// Return the Latin1 string bytes of the given `JSString`. As a garbage collection
-/// can collect this string, it must be later bound to the lifetime of a provided `NoGC`
-/// parameter. This function will never GC.
+/// can move or collect this string's buffer, the returned slice must be bound to the
+/// lifetime of a provided `NoGC` parameter. This function will never GC.
 ///
 /// # Safety
 ///
-/// The `*mut JSString` in `rooted_traceable_box` must be non-null. The resulting slice is
+/// `string.get()` must be non-null and have Latin1 characters. The resulting slice is
 /// guaranteed to live as long as no garbage collection operation happens. Afterwards this
-/// pointer can  point to arbitrary memory. Callers should enforce this using `NoGC`. It is
+/// pointer can point to arbitrary memory. Callers should enforce this using `NoGC`. It is
 /// essential for callers that this function not trigger a garbage collection.
-unsafe fn get_latin1_string_bytes(string: &Heap<*mut JSString>) -> &[u8] {
-    debug_assert!(!string.get().is_null());
+unsafe fn get_latin1_string_bytes<'a>(string: Handle<'a, *mut JSString>) -> &'a [u8] {
+    let string = string.get();
+    debug_assert!(!string.is_null());
     let mut length = 0;
     unsafe {
         let chars = JS_GetLatin1StringCharsAndLength(
             Runtime::get().expect("JS runtime has shut down").as_ptr(),
             ptr::null(),
-            string.get(),
+            string,
             &mut length,
         );
         assert!(!chars.is_null());
@@ -182,8 +186,8 @@ impl DOMStringType {
     unsafe fn as_raw_bytes(&self) -> &[u8] {
         match self {
             DOMStringType::Rust(s) => s.as_bytes(),
-            DOMStringType::JSString(rooted_traceable_box) => unsafe {
-                get_latin1_string_bytes(rooted_traceable_box)
+            DOMStringType::JSString(heap) => unsafe {
+                get_latin1_string_bytes(Handle::from_raw(heap.handle()))
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
@@ -374,19 +378,27 @@ impl std::fmt::Debug for DOMStringType {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub struct TracedDOMString(RefCell<DOMStringType>);
 
-// TODO: Removed RootedTraceableBox if TracedDOMString is not a js type.
-#[derive(Default, MallocSizeOf, JSTraceable)]
-pub struct DOMString(RootedTraceableBox<TracedDOMString>);
+/// The storage of a [`DOMString`]. Only a string that holds a JS string needs to be rooted, so the
+/// others aren't registered as traceables.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+enum DOMStringStorage {
+    /// A string that doesn't hold a JS string. It can never change to hold one since [`DOMString`] doesn't
+    /// implement `DerefMut`.
+    Unrooted(TracedDOMString),
+    /// A string that holds a JS string, which is rooted while the [`DOMString`] lives.
+    Rooted(RootedTraceableBox<TracedDOMString>),
+}
+
+/// Unlike a [`TracedDOMString`], a `DOMString` doesn't need to be rooted: it roots its string
+/// itself when that holds a JS string.
+#[derive(MallocSizeOf, JSTraceable)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
+pub struct DOMString(DOMStringStorage);
 
 impl std::fmt::Debug for DOMString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("DOMString").field(&*self.0).finish()
-    }
-}
-
-impl DerefMut for DOMString {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        f.debug_tuple("DOMString").field(&**self).finish()
     }
 }
 
@@ -394,13 +406,22 @@ impl Deref for DOMString {
     type Target = TracedDOMString;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        match &self.0 {
+            DOMStringStorage::Unrooted(string) => string,
+            DOMStringStorage::Rooted(string) => string,
+        }
     }
 }
 
 impl Clone for DOMString {
     fn clone(&self) -> Self {
-        self.0.clone().root()
+        (**self).clone().root()
+    }
+}
+
+impl Default for DOMString {
+    fn default() -> Self {
+        DOMString::new()
     }
 }
 
@@ -466,12 +487,61 @@ impl DOMString {
         TracedDOMString(RefCell::new(DOMStringType::RustStatic(s))).root()
     }
 
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub fn traced(self) -> TracedDOMString {
-        *self.0.into_box()
+        match self.0 {
+            DOMStringStorage::Unrooted(string) => string,
+            DOMStringStorage::Rooted(string) => *string.into_box(),
+        }
     }
 
     pub fn str(&self) -> StringView<'_> {
-        self.0.str()
+        (**self).str()
+    }
+
+    /// The [`TracedDOMString`] of this string, for the methods below that change it.
+    fn inner_mut(&mut self) -> &mut TracedDOMString {
+        match &mut self.0 {
+            DOMStringStorage::Unrooted(string) => string,
+            DOMStringStorage::Rooted(string) => string,
+        }
+    }
+
+    /// See [`TracedDOMString::clear`].
+    pub fn clear(&mut self) {
+        self.inner_mut().clear();
+    }
+
+    /// See [`TracedDOMString::make_ascii_lowercase`].
+    pub fn make_ascii_lowercase(&mut self) {
+        self.inner_mut().make_ascii_lowercase();
+    }
+
+    /// See [`TracedDOMString::push_str`].
+    pub fn push_str(&mut self, string_to_push: &str) {
+        self.inner_mut().push_str(string_to_push);
+    }
+
+    /// See [`TracedDOMString::strip_leading_and_trailing_ascii_whitespace`].
+    pub fn strip_leading_and_trailing_ascii_whitespace(&mut self) {
+        self.inner_mut()
+            .strip_leading_and_trailing_ascii_whitespace();
+    }
+
+    /// See [`TracedDOMString::set_best_representation_of_the_floating_point_number`].
+    pub fn set_best_representation_of_the_floating_point_number(&mut self) {
+        self.inner_mut()
+            .set_best_representation_of_the_floating_point_number();
+    }
+
+    /// See [`TracedDOMString::strip_newlines`].
+    pub fn strip_newlines(&mut self) {
+        self.inner_mut().strip_newlines();
+    }
+
+    /// See [`TracedDOMString::normalize_newlines`].
+    pub fn normalize_newlines(&mut self) {
+        self.inner_mut().normalize_newlines();
     }
 }
 
@@ -489,7 +559,12 @@ impl From<String> for TracedDOMString {
 impl TracedDOMString {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub fn root(self) -> DOMString {
-        DOMString(RootedTraceableBox::from_box(Box::new(self)))
+        if matches!(*self.0.borrow(), DOMStringType::JSString(..)) {
+            return DOMString(DOMStringStorage::Rooted(RootedTraceableBox::from_box(
+                Box::new(self),
+            )));
+        }
+        DOMString(DOMStringStorage::Unrooted(self))
     }
 
     /// Transforms the internal storage of this [`DOMString`] into a Rust string if it is not
@@ -682,12 +757,12 @@ impl TracedDOMString {
     }
 
     pub fn parse<T: FromStr>(&self) -> Result<T, <T as FromStr>::Err> {
-        self.str().parse::<T>()
+        self.with_str_reference(|string| string.parse::<T>())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#rules-for-parsing-floating-point-number-values>
     pub fn parse_floating_point_number(&self) -> Option<f64> {
-        parse_floating_point_number(&self.str())
+        self.with_str_reference(parse_floating_point_number)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#best-representation-of-the-number-as-a-floating-point-number>
@@ -701,11 +776,11 @@ impl TracedDOMString {
     }
 
     pub fn to_lowercase(&self) -> String {
-        self.str().to_lowercase()
+        self.with_str_reference(str::to_lowercase)
     }
 
     pub fn to_uppercase(&self) -> String {
-        self.str().to_uppercase()
+        self.with_str_reference(|s| s.to_uppercase())
     }
 
     pub fn strip_newlines(&mut self) {
@@ -750,15 +825,15 @@ impl TracedDOMString {
     }
 
     pub fn starts_with_str(&self, needle: &str) -> bool {
-        self.str().starts_with(needle)
+        self.with_str_reference(|string| string.starts_with(needle))
     }
 
     pub fn ends_with_str(&self, needle: &str) -> bool {
-        self.str().ends_with(needle)
+        self.with_str_reference(|string| string.ends_with(needle))
     }
 
     pub fn contains(&self, needle: &str) -> bool {
-        self.str().contains(needle)
+        self.with_str_reference(|string| string.contains(needle))
     }
 
     /// Returns whether this [`DOMString`] is an ASCII case-insensitive match for `other`,
@@ -914,7 +989,7 @@ impl TracedDOMString {
 
     /// Call the callback with a `&str` reference of the string stored in this [`DOMString`]. Note
     /// that if the [`DOMString`] cannot be interpreted as a Rust string a conversion will be done.
-    fn with_str_reference<Result>(&self, callback: fn(&str) -> Result) -> Result {
+    fn with_str_reference<Result>(&self, callback: impl Fn(&str) -> Result) -> Result {
         // This is safe as the bytes do not leave this function and no GC can happen. The result always has a
         // different lifetime which is enforced by creating the no_gc in this scope.
         let no_gc = unsafe { NoGC::new() };
@@ -1016,13 +1091,19 @@ impl PartialOrd for TracedDOMString {
 
 impl PartialOrd for DOMString {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.0.partial_cmp(&other.0)
+        (**self).partial_cmp(&**other)
     }
 }
 
 impl Extend<char> for TracedDOMString {
     fn extend<T: IntoIterator<Item = char>>(&mut self, iter: T) {
         self.0.borrow_mut().ensure_rust_string().extend(iter)
+    }
+}
+
+impl Extend<char> for DOMString {
+    fn extend<T: IntoIterator<Item = char>>(&mut self, iter: T) {
+        self.inner_mut().extend(iter)
     }
 }
 
@@ -1053,7 +1134,7 @@ impl ToJSValConvertible for TracedDOMString {
 
 impl ToJSValConvertible for DOMString {
     fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue) {
-        self.0.to_jsval(cx, rval);
+        (**self).to_jsval(cx, rval);
     }
 }
 
@@ -1095,7 +1176,7 @@ impl std::cmp::PartialEq<str> for TracedDOMString {
 
 impl std::cmp::PartialEq<str> for DOMString {
     fn eq(&self, other: &str) -> bool {
-        self.0.eq(other)
+        (**self).eq(other)
     }
 }
 
@@ -1107,7 +1188,7 @@ impl std::cmp::PartialEq<&str> for TracedDOMString {
 
 impl std::cmp::PartialEq<&str> for DOMString {
     fn eq(&self, other: &&str) -> bool {
-        self.0.eq(*other)
+        (**self).eq(*other)
     }
 }
 
@@ -1119,7 +1200,7 @@ impl std::cmp::PartialEq<String> for TracedDOMString {
 
 impl std::cmp::PartialEq<String> for DOMString {
     fn eq(&self, other: &String) -> bool {
-        self.0.eq(other.as_str())
+        (**self).eq(other.as_str())
     }
 }
 
@@ -1131,7 +1212,7 @@ impl std::cmp::PartialEq<TracedDOMString> for String {
 
 impl std::cmp::PartialEq<DOMString> for String {
     fn eq(&self, other: &DOMString) -> bool {
-        other.0.eq(self)
+        (**other).eq(self)
     }
 }
 
@@ -1143,7 +1224,7 @@ impl std::cmp::PartialEq<TracedDOMString> for str {
 
 impl std::cmp::PartialEq<DOMString> for str {
     fn eq(&self, other: &DOMString) -> bool {
-        other.0.eq(self)
+        (**other).eq(self)
     }
 }
 
@@ -1180,7 +1261,7 @@ impl std::cmp::PartialEq for TracedDOMString {
 
 impl std::cmp::PartialEq for DOMString {
     fn eq(&self, other: &Self) -> bool {
-        *self.0 == *other.0
+        **self == **other
     }
 }
 
@@ -1203,13 +1284,21 @@ impl From<&str> for DOMString {
 
 impl From<DOMString> for LocalName {
     fn from(dom_string: DOMString) -> LocalName {
-        dom_string.with_str_reference(|string| LocalName::from(string))
+        if let DOMStringType::Atom(AtomTypes::LocalName(local_name)) = &*(*dom_string).0.borrow() {
+            local_name.clone()
+        } else {
+            dom_string.with_str_reference(|string| LocalName::from(string))
+        }
     }
 }
 
 impl From<&DOMString> for LocalName {
     fn from(dom_string: &DOMString) -> LocalName {
-        dom_string.with_str_reference(|string| LocalName::from(string))
+        if let DOMStringType::Atom(AtomTypes::LocalName(local_name)) = &*(**dom_string).0.borrow() {
+            local_name.clone()
+        } else {
+            dom_string.with_str_reference(|string| LocalName::from(string))
+        }
     }
 }
 
@@ -1307,7 +1396,7 @@ impl Zeroize for TracedDOMString {
 
 impl Zeroize for DOMString {
     fn zeroize(&mut self) {
-        self.0.zeroize()
+        self.inner_mut().zeroize()
     }
 }
 
@@ -1377,6 +1466,97 @@ macro_rules! match_domstring_ascii {
             }
         }
     };
+}
+
+/// A string argument of a DOM method that borrows the string that the method was called with,
+/// instead of owning it like a [`DOMString`]. The bindings keep that JavaScript string rooted on
+/// the stack for the duration of the call, so this needs neither an allocation nor a root of its
+/// own, and the string is only converted to a Rust string when needed. The callers of the method
+/// in Rust can borrow a Rust string instead.
+///
+/// Methods get their `DOMString` arguments as `BorrowedDOMString`s when they are listed in the
+/// `borrowed_strings` of their interface in `Bindings.conf`.
+pub struct BorrowedDOMString<'a>(BorrowedDOMStringType<'a>);
+
+enum BorrowedDOMStringType<'a> {
+    /// A JavaScript string, and its conversion to a Rust string once it's needed.
+    JSString(Handle<'a, *mut JSString>, OnceCell<String>),
+    /// A Rust string.
+    Rust(&'a str),
+}
+
+impl<'a> BorrowedDOMString<'a> {
+    /// Borrow `string`, which must not be null.
+    pub fn from_js_string(string: Handle<'a, *mut JSString>) -> Self {
+        assert!(!string.get().is_null());
+        Self(BorrowedDOMStringType::JSString(string, OnceCell::new()))
+    }
+
+    /// <https://webidl.spec.whatwg.org/#js-DOMString>
+    pub fn to_code_units(&self, cx: &JSContext) -> Arc<[u16]> {
+        // Step 3: Return the IDL DOMString value that represents the same sequence of
+        // code units as the one the JavaScript String value x represents.
+        match &self.0 {
+            BorrowedDOMStringType::Rust(string) => string.encode_utf16().collect(),
+            BorrowedDOMStringType::JSString(string, _) => unsafe {
+                if JS_DeprecatedStringHasLatin1Chars(string.get()) {
+                    return get_latin1_string_bytes(*string)
+                        .iter()
+                        .copied()
+                        .map(u16::from)
+                        .collect();
+                }
+                let mut length = 0;
+                let chars = JS_GetTwoByteStringCharsAndLength(cx, string.get(), &mut length);
+                assert!(!chars.is_null());
+                Arc::from(slice::from_raw_parts(chars, length))
+            },
+        }
+    }
+
+    /// This string as a Rust string. A JavaScript string is converted to one the first time.
+    pub fn str(&self) -> &str {
+        match &self.0 {
+            BorrowedDOMStringType::JSString(string, rust_string) => rust_string.get_or_init(|| {
+                // SAFETY: This is not a mutable JSContext and cannot trigger GC operations.
+                let cx = unsafe { JSContext::get_from_thread() };
+                let cx = cx.as_ref().expect("JS runtime has shut down");
+                // SAFETY: The string is rooted, and isn't null.
+                unsafe { jsstr_to_string(cx, NonNull::new_unchecked(string.get())) }
+            }),
+            BorrowedDOMStringType::Rust(string) => string,
+        }
+    }
+
+    /// This string as a Rust string, without converting a JavaScript string of ASCII characters:
+    /// those are borrowed instead, as long as no garbage collection can happen.
+    pub fn as_str<'b>(&'b self, _no_gc: &'b NoGC) -> &'b str {
+        if let BorrowedDOMStringType::JSString(string, rust_string) = &self.0 &&
+            rust_string.get().is_none() &&
+            unsafe { JS_DeprecatedStringHasLatin1Chars(string.get()) }
+        {
+            // SAFETY: The string isn't null, and `_no_gc` keeps its characters in place for as
+            // long as they are borrowed.
+            let latin1 = unsafe { get_latin1_string_bytes(*string) };
+            if latin1.is_ascii() {
+                // SAFETY: ASCII is valid UTF-8.
+                return unsafe { str::from_utf8_unchecked(latin1) };
+            }
+        }
+        self.str()
+    }
+}
+
+impl<'a> From<&'a str> for BorrowedDOMString<'a> {
+    fn from(string: &'a str) -> Self {
+        Self(BorrowedDOMStringType::Rust(string))
+    }
+}
+
+impl fmt::Display for BorrowedDOMString<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.str())
+    }
 }
 
 #[cfg(test)]

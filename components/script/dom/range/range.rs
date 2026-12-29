@@ -28,9 +28,12 @@ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::codegen::Bindings::RangeBinding::{RangeConstants, RangeMethods};
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLUnsafeOptions;
 use crate::dom::bindings::codegen::Bindings::TextBinding::TextMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
-use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
+use crate::dom::bindings::codegen::UnionTypes::{
+    SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions, TrustedHTMLOrString,
+};
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{Castable, CharacterDataTypeId, NodeTypeId};
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -43,12 +46,11 @@ use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
 use crate::dom::element::Element;
-use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::{Selection, SelectionLiveRangeNotification};
 use crate::dom::text::Text;
-use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -159,15 +161,15 @@ impl Range {
     /// <https://dom.spec.whatwg.org/#concept-range-root>
     ///
     /// > The root of a live range is the root of its start node.
-    pub(crate) fn root(&self) -> DomRoot<Node> {
-        self.start_container().GetRootNode(&Default::default())
+    fn root<'a>(&self, no_gc: &'a NoGC) -> UnrootedDom<'a, Node> {
+        self.start_container().root_node_unrooted(no_gc)
     }
 
     /// <https://dom.spec.whatwg.org/#contained>
     pub(crate) fn contains(&self, no_gc: &NoGC, node: &Node) -> bool {
         // > A node node is contained in a live range range if node’s root is range’s root,
         // > and (node, 0) is after range’s start, and (node, node’s length) is before range’s end.
-        node.GetRootNode(&Default::default()) == self.root() &&
+        node.root_node_unrooted(no_gc) == self.root(no_gc) &&
             matches!(
                 (
                     bp_position(no_gc, node, 0, &self.start_container(), self.start_offset()),
@@ -202,25 +204,27 @@ impl Range {
         // Steps 5-6.
         let common_ancestor = self.CommonAncestorContainer();
 
-        let first_partially_contained_child = if start_node.is_inclusive_ancestor_of(&end_node) {
-            // Step 7.
-            None
-        } else {
-            // Step 8.
-            common_ancestor
-                .children()
-                .find(|node| Range::partially_contains(self, node))
-        };
+        let first_partially_contained_child =
+            if start_node.is_inclusive_ancestor_of(no_gc, &end_node) {
+                // Step 7.
+                None
+            } else {
+                // Step 8.
+                common_ancestor
+                    .children()
+                    .find(|node| Range::partially_contains(self, node))
+            };
 
-        let last_partially_contained_child = if end_node.is_inclusive_ancestor_of(&start_node) {
-            // Step 9.
-            None
-        } else {
-            // Step 10.
-            common_ancestor
-                .rev_children()
-                .find(|node| Range::partially_contains(self, node))
-        };
+        let last_partially_contained_child =
+            if end_node.is_inclusive_ancestor_of(no_gc, &start_node) {
+                // Step 9.
+                None
+            } else {
+                // Step 10.
+                common_ancestor
+                    .rev_children()
+                    .find(|node| Range::partially_contains(self, node))
+            };
 
         // Step 11.
         let contained_children: Vec<DomRoot<Node>> = common_ancestor
@@ -276,7 +280,7 @@ impl Range {
     fn compare_point(&self, no_gc: &NoGC, node: &Node, offset: u32) -> Fallible<Ordering> {
         // Step 1. If node’s root is not this’s root, then throw a "WrongDocumentError"
         // DOMException.
-        if node.GetRootNode(&Default::default()) != self.root() {
+        if node.root_node_unrooted(no_gc) != self.root(no_gc) {
             return Err(Error::WrongDocument(Some(
                 "Node is not in the same tree as the range".into(),
             )));
@@ -512,7 +516,7 @@ impl Range {
             StartOrEnd::Start => {
                 // Step 4.1. If range’s root is not equal to node’s root, or if bp is after
                 // the range’s end, set range’s end to bp.
-                if self.root() != node.GetRootNode(&Default::default()) ||
+                if self.root(no_gc) != node.root_node_unrooted(no_gc) ||
                     bp_position(
                         no_gc,
                         node,
@@ -534,7 +538,7 @@ impl Range {
             StartOrEnd::End => {
                 // Step 4.1. If range’s root is not equal to node’s root, or if bp is
                 // before the range’s start, set range’s start to bp.
-                if self.root() != node.GetRootNode(&Default::default()) ||
+                if self.root(no_gc) != node.root_node_unrooted(no_gc) ||
                     bp_position(
                         no_gc,
                         node,
@@ -723,7 +727,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         }
         // Step 2. If this’s root is not sourceRange’s root, then throw a
         // "WrongDocumentError" DOMException.
-        if self.root() != source_range.root() {
+        if self.root(no_gc) != source_range.root(no_gc) {
             return Err(Error::WrongDocument(Some(
                 "Ranges are not in the same tree".into(),
             )));
@@ -801,7 +805,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
     /// <https://dom.spec.whatwg.org/#dom-range-intersectsnode>
     fn IntersectsNode(&self, no_gc: &NoGC, node: &Node) -> bool {
         // Step 1. If node’s root is not this’s root, then return false.
-        if self.root() != node.GetRootNode(&Default::default()) {
+        if self.root(no_gc) != node.root_node_unrooted(no_gc) {
             return false;
         }
         // Step 2. Let parent be node’s parent.
@@ -980,14 +984,14 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
             contained_children,
         } = self.contained_children(cx.no_gc())?;
 
-        let (new_node, new_offset) = if start_node.is_inclusive_ancestor_of(&end_node) {
+        let (new_node, new_offset) = if start_node.is_inclusive_ancestor_of(cx.no_gc(), &end_node) {
             // Step 13.
             (DomRoot::from_ref(&*start_node), start_offset)
         } else {
             // Step 14.1-2.
             let reference_node = start_node
                 .ancestors()
-                .take_while(|n| !n.is_inclusive_ancestor_of(&end_node))
+                .take_while(|n| !n.is_inclusive_ancestor_of(cx.no_gc(), &end_node))
                 .last()
                 .unwrap_or(DomRoot::from_ref(&start_node));
             // Step 14.3.
@@ -1237,17 +1241,21 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 5. Let newNode and newOffset be null.
         // Step 6. If originalStartNode is an inclusive ancestor of originalEndNode,
         // then set newNode to originalStartNode and newOffset to originalStartOffset.
-        let (new_node, new_offset) = if start_node.is_inclusive_ancestor_of(&end_node) {
+        let (new_node, new_offset) = if start_node.is_inclusive_ancestor_of(cx.no_gc(), &end_node) {
             (DomRoot::from_ref(&*start_node), start_offset)
         } else {
             // Step 7. Otherwise:
-            fn compute_reference(start_node: &Node, end_node: &Node) -> (DomRoot<Node>, u32) {
+            fn compute_reference(
+                no_gc: &NoGC,
+                start_node: &Node,
+                end_node: &Node,
+            ) -> (DomRoot<Node>, u32) {
                 // Step 7.1. Let referenceNode be originalStartNode.
                 let mut reference_node = DomRoot::from_ref(start_node);
                 // Step 7.2. While referenceNode’s parent is non-null and
                 // is not an inclusive ancestor of originalEndNode: set referenceNode to its parent.
                 while let Some(parent) = reference_node.GetParentNode() {
-                    if parent.is_inclusive_ancestor_of(end_node) {
+                    if parent.is_inclusive_ancestor_of(no_gc, end_node) {
                         // Step 7.3. Set newNode to referenceNode’s parent and newOffset to referenceNode’s index + 1.
                         return (parent, reference_node.index() + 1);
                     }
@@ -1256,7 +1264,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
                 unreachable!()
             }
 
-            compute_reference(&start_node, &end_node)
+            compute_reference(cx.no_gc(), &start_node, &end_node)
         };
 
         // Step 8. Set this’s start and end to (newNode, newOffset).
@@ -1299,9 +1307,9 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
         if start
             .inclusive_ancestors(ShadowIncluding::No)
-            .any(|n| !n.is_inclusive_ancestor_of(&end) && !n.is::<Text>()) ||
+            .any(|n| !n.is_inclusive_ancestor_of(cx.no_gc(), &end) && !n.is::<Text>()) ||
             end.inclusive_ancestors(ShadowIncluding::No)
-                .any(|n| !n.is_inclusive_ancestor_of(&start) && !n.is::<Text>())
+                .any(|n| !n.is_inclusive_ancestor_of(cx.no_gc(), &start) && !n.is::<Text>())
         {
             return Err(Error::InvalidState(Some(
                 "Range partially contains a non-Text node".into(),
@@ -1399,21 +1407,29 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         cx: &mut JSContext,
         fragment: TrustedHTMLOrString,
     ) -> Fallible<DomRoot<DocumentFragment>> {
-        // Step 2. Let node be this's start node.
-        //
-        // Required to obtain the global, so we do this first. Shouldn't be an
-        // observable difference.
+        // Step 1. Let node be this's start node.
         let node = self.start_container();
 
-        // Step 1. Let compliantString be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, string, "Range createContextualFragment", and "script".
-        let fragment = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            node.owner_window().upcast(),
-            fragment,
-            "Range createContextualFragment",
-        )?;
+        // Step 2. Let (compliantString, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, string, a new
+        // SetHTMLUnsafeOptions dictionary whose runScripts member is set to true and whose other
+        // members are set to their default values, "Range createContextualFragment", node's node
+        // document's type, and false.
+        let (compliant_html, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                node.owner_window().upcast(),
+                fragment,
+                SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                    SetHTMLUnsafeOptions {
+                        runScripts: true,
+                        ..SetHTMLUnsafeOptions::empty()
+                    },
+                ),
+                "Range createContextualFragment",
+                Some(node.owner_doc().document_type()),
+                Some(false),
+            )?;
 
         let owner_doc = node.owner_doc();
 
@@ -1431,23 +1447,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         let element = Element::fragment_parsing_context(cx, &owner_doc, element.as_deref());
 
         // Step 7. Let fragment node be the result of invoking the fragment parsing algorithm steps with element and compliantString.
-        let fragment_node = element.parse_fragment(fragment, cx)?;
-
-        // Step 8. For each script of fragment node's script element descendants:
-        for node in fragment_node
-            .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::No)
-        {
-            if let Some(script) = node.downcast::<HTMLScriptElement>() {
-                // Step 8.1. Set script's already started to false.
-                script.set_already_started(false);
-                // Step 8.2. Set script's parser document to null.
-                script.set_parser_inserted(false);
-            }
-        }
-
-        // Step 9. Return fragment node.
-        Ok(fragment_node)
+        element.parse_fragment(compliant_html, &compliant_options, cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
@@ -1610,12 +1610,12 @@ impl Document {
             // Step 4: For each live range whose start node is an inclusive descendant of
             // node, set its start to (parent, index).
             let start_container = range.start_container();
-            if removed_node.is_inclusive_ancestor_of(&start_container) {
+            if removed_node.is_inclusive_ancestor_of(no_gc, &start_container) {
                 range.set_start_without_reporting(parent_of_removed_node, index_of_removed_node());
             }
             // Step 5: For each live range whose end node is an inclusive descendant of node,
             // set its end to (parent, index).
-            if removed_node.is_inclusive_ancestor_of(&range.end_container()) {
+            if removed_node.is_inclusive_ancestor_of(no_gc, &range.end_container()) {
                 range.set_end_without_reporting(parent_of_removed_node, index_of_removed_node());
             }
 

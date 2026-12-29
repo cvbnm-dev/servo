@@ -22,12 +22,4 @@ interface CSSStyleDeclaration {
   [CEReactions, Throws]
   DOMString removeProperty(DOMString property);
   readonly attribute CSSRule? parentRule;
-  [CEReactions, SetterThrows]
-           attribute DOMString cssFloat;
-
-  // Stylo 0.25 omits zoom from its generated CSS property list.
-  [Pref="stylo:layout.css.zoom.enabled", CEReactions, SetterThrows]
-           attribute [LegacyNullToEmptyString] DOMString zoom;
 };
-
-// Auto-generated in GlobalGen.py: accessors for each CSS property

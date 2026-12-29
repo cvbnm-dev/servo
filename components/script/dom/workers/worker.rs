@@ -42,10 +42,8 @@ use crate::dom::dedicatedworkerglobalscope::{
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageevent::MessageEvent;
-use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
-use crate::dom::window::Window;
-use crate::dom::workerglobalscope::prepare_workerscope_init;
+use crate::dom::workerglobalscope::{WorkerGlobalScope, prepare_workerscope_init};
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::ThreadSafeJSContext;
 use crate::tasks::task::TaskOnce;
@@ -211,50 +209,42 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         let webview_id = global
             .webview_id()
             .expect("Global object must have a WebViewId");
-        let browsing_context = global
-            .downcast::<Window>()
-            .map(|w| w.window_proxy().browsing_context_id())
-            .or_else(|| {
-                global
-                    .downcast::<DedicatedWorkerGlobalScope>()
-                    .and_then(|w| w.browsing_context())
-                    .or_else(|| {
-                        global
-                            .downcast::<SharedWorkerGlobalScope>()
-                            .and_then(|w| w.browsing_context())
-                    })
-            });
+        let browsing_context = global.browsing_context_id();
 
         #[cfg(feature = "devtools")]
         let (devtools_sender, devtools_receiver) = generic_channel::channel().unwrap();
+
         let worker_id = WorkerId(Uuid::new_v4());
+        // Set the devtools sender to None to disable DebuggerGlobal if not needed.
+        // This allows us to not change the type of devtools_receiver.
         #[cfg(feature = "devtools")]
-        if let Some(chan) = global.devtools_chan() {
+        let devtools_sender = if let Some(chan) = global.devtools_chan() {
             let pipeline_id = global.pipeline_id();
             let title = format!("Worker for {}", worker_url.url());
-            if let Some(browsing_context) = browsing_context {
-                let page_info = DevtoolsPageInfo {
-                    title,
-                    url: worker_url.url(),
-                    is_top_level_global: false,
-                    is_service_worker: false,
-                };
-                let _ = chan.send(ScriptToDevtoolsControlMsg::NewGlobal(
-                    (browsing_context, pipeline_id, Some(worker_id), webview_id),
-                    devtools_sender.clone(),
-                    page_info,
-                ));
-            }
-        }
+            let page_info = DevtoolsPageInfo {
+                title,
+                url: worker_url.url(),
+                is_top_level_global: false,
+                is_service_worker: false,
+            };
+            let _ = chan.send(ScriptToDevtoolsControlMsg::NewGlobal(
+                (browsing_context, pipeline_id, Some(worker_id), webview_id),
+                devtools_sender.clone(),
+                page_info,
+            ));
+            Some(devtools_sender)
+        } else {
+            None
+        };
 
         #[cfg(feature = "webgl")]
-        let webgl_chan = global
-            .downcast::<Window>()
-            .and_then(|window| window.webgl_chan());
+        let webgl_chan = global.webgl_chan();
         let init = prepare_workerscope_init(
             global,
+            global.is_secure_context(),
+            global.origin().immutable().clone(),
             #[cfg(feature = "devtools")]
-            Some(devtools_sender),
+            devtools_sender,
             Some(worker_id),
             #[cfg(feature = "webgl")]
             webgl_chan,
@@ -293,6 +283,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             global.insecure_requests_policy(),
             global.policy_container(),
             Arc::new(global.font_context().new_for_worker()),
+            global.image_cache().codec(),
         );
 
         let context = context_receiver
@@ -342,6 +333,13 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         // Step 1
         if self.closing.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(control) = self
+            .global()
+            .downcast::<WorkerGlobalScope>()
+            .and_then(WorkerGlobalScope::shared_worker_control)
+        {
+            control.wake_waiters();
         }
 
         // Step 2

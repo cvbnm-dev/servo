@@ -11,6 +11,7 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use script_bindings::cell::DomRefCell;
+use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
@@ -70,6 +71,12 @@ impl SVGAElement {
 }
 
 impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
+    // https://html.spec.whatwg.org/multipage/#attr-hyperlink-target
+    make_getter!(Target, "target");
+
+    // https://html.spec.whatwg.org/multipage/#attr-hyperlink-target
+    make_setter!(SetTarget, "target");
+
     // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__rel
     make_getter!(Rel, "rel");
 
@@ -272,5 +279,9 @@ impl HyperlinkElement for SVGAElement {
 
     fn relations(&self) -> LinkRelations {
         self.relations.get()
+    }
+
+    fn full_href_url_for_user_interface(&self) -> Option<ServoUrl> {
+        self.upcast::<Element>().full_href_url_for_user_interface()
     }
 }

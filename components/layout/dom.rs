@@ -83,14 +83,15 @@ impl InnerDOMLayoutData {
 
     fn fragments(&self) -> Vec<Fragment> {
         self.with_fragments(<[Fragment]>::to_vec)
-            .unwrap_or_default()
     }
 
-    /// Run `callback` on the fragments without cloning them. Returns `None` if the node has no box.
-    fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T> {
+    /// Run `callback` on the fragments without cloning them. Calls the callback on the empty array if the node has no box.
+    fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T {
         let self_box = self.self_box.borrow();
-        let layout_box = self_box.as_ref()?;
-        layout_box.with_base(|base| callback(&base.fragments()))
+        self_box
+            .as_ref()
+            .and_then(|layout_box| layout_box.with_base(|base| callback(&base.fragments())))
+            .unwrap_or_else(|| callback(&[]))
     }
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
@@ -556,8 +557,8 @@ pub(crate) trait NodeExt<'dom> {
 
     fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment>;
 
-    /// Run `callback` on the fragments without cloning them. Returns `None` if the node has no box.
-    fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T>;
+    /// Run `callback` on the fragments without cloning them. Calls the callback on the empty array if the node has no box.
+    fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T;
     /// Run `callback` on the `LayoutBoxBase` of this node's box or the box of its pseudo-element.
     /// Returns `None` if there is no such box.
     fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T>;
@@ -641,6 +642,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             VideoInfo {
                 image_key: data.current_frame.map(|frame| frame.image_key),
                 poster_or_src_url: data.poster_or_src_url,
+                frame_load_time: data.current_frame.and_then(|frame| frame.load_time),
             },
             natural_size,
         ))
@@ -825,8 +827,11 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T> {
-        self.inner_layout_data()?.with_fragments(callback)
+    fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T {
+        self.inner_layout_data().map_or_else(
+            || callback(&[]),
+            |layout_data| layout_data.with_fragments(&callback),
+        )
     }
 
     fn repair_style(&self, context: &SharedStyleContext) {
@@ -945,14 +950,23 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                         else {
                             return false;
                         };
-                        if !matches!(
+                        let Some(parent_box) = independent_formatting_context.base.parent_box()
+                        else {
+                            // Above we already returned false for the root element.
+                            return false;
+                        };
+                        let block_level_creator = parent_box.with_base(|parent_box_base| {
                             BlockLevelCreator::new_for_inflow_block_level_element(
                                 &info,
                                 display_inside,
                                 contents.into_inner().unwrap_or_else(compute_contents),
                                 independent_formatting_context.propagated_data,
-                            ),
-                            BlockLevelCreator::Independent { .. }
+                                &parent_box_base.style,
+                            )
+                        });
+                        if !matches!(
+                            block_level_creator,
+                            Some(BlockLevelCreator::Independent { .. })
                         ) {
                             return false;
                         }

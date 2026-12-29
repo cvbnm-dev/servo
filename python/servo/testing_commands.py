@@ -35,6 +35,7 @@ from mach.decorators import (
     CommandProvider,
 )
 
+import servo.command_base_tests
 import servo.devtools_tests
 import servo.try_parser
 from servo.command_base import BuildType, CommandBase, call, check_call
@@ -223,6 +224,8 @@ class MachCommands(CommandBase):
             "servo-dom-struct",
             "servo-webvtt",
             "servo-webgl",
+            "vedro-sql",
+            "vedro-sqlite",
         ]
         if not packages:
             packages = set(os.listdir(path.join(self.context.topdir, "tests", "unit"))) - set([".DS_Store"])
@@ -379,6 +382,9 @@ class MachCommands(CommandBase):
         print("Running try_parser tests...")
         passed = try_parser.run_tests() and passed
 
+        print("Running command_base tests...")
+        passed = servo.command_base_tests.run_tests() and passed
+
         print("Running WPT tests...")
         passed = wpt.run_tests() and passed
 
@@ -526,17 +532,24 @@ class MachCommands(CommandBase):
         return wpt.manifestupdate.update(**kwargs)
 
     @Command("fmt", description="Format Rust, Python, and TOML files", category="testing")
-    def format_code(self) -> int:
+    @CommandArgument(
+        "--check",
+        dest="check_only",
+        default=False,
+        action="store_true",
+        help="Check formatting without changing any files",
+    )
+    def format_code(self, check_only: bool) -> int:
         with chdir(self.context.topdir):
-            result = format_python_files_with_ruff(check_only=False)
+            result = format_python_files_with_ruff(check_only=check_only)
             if result != 0:
                 return result
 
-            result = format_toml_files_with_taplo(check_only=False)
+            result = format_toml_files_with_taplo(check_only=check_only)
             if result != 0:
                 return result
 
-            return format_with_rustfmt(check_only=False)
+            return format_with_rustfmt(check_only=check_only)
 
     @Command(
         "update-wpt", description="Update the web platform tests", category="testing", parser=wpt.update.create_parser
@@ -1028,7 +1041,6 @@ class MachCommands(CommandBase):
           Special presets:
             webgpu              WebGPU CTS (linux, production)
             webdriver/wd        WebDriver classic tests (linux)
-            vello               Vello canvas WPT subsuite (linux)
 
           Meta keywords:
             full                Run all jobs (default)

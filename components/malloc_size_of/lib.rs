@@ -992,7 +992,6 @@ impl MallocSizeOf for usvg::Tree {
         let clip_paths = self.clip_paths();
         let masks = self.masks();
         let filters = self.filters();
-        let fontdb = self.fontdb();
 
         let mut sum = root.size_of(ops) +
             linear_gradients.size_of(ops) +
@@ -1001,8 +1000,6 @@ impl MallocSizeOf for usvg::Tree {
             clip_paths.size_of(ops) +
             masks.size_of(ops) +
             filters.size_of(ops);
-
-        sum += fontdb.conditional_size_of(ops);
 
         if ops.has_malloc_enclosing_size_of() {
             unsafe {
@@ -1165,12 +1162,11 @@ impl MallocSizeOf for usvg::ClipPath {
     }
 }
 
-impl<'a> MallocSizeOf for usvg::Options<'a> {
+impl MallocSizeOf for usvg::Options {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.font_family.size_of(ops) +
             self.languages.size_of(ops) +
             self.style_sheet.size_of(ops) +
-            self.fontdb.conditional_size_of(ops) +
             self.resources_dir.size_of(ops)
     }
 }
@@ -1350,6 +1346,7 @@ malloc_size_of_is_0!(content_security_policy::PolicySource);
 malloc_size_of_is_0!(content_security_policy::sandboxing_directive::SandboxingFlagSet);
 malloc_size_of_is_0!(encoding_rs::Decoder);
 malloc_size_of_is_0!(font_types::Tag);
+malloc_size_of_is_0!(harfrust::ShapePlan);
 malloc_size_of_is_0!(http::StatusCode);
 malloc_size_of_is_0!(http::Method);
 malloc_size_of_is_0!(icu_locale_core::subtags::Language);
@@ -1362,9 +1359,11 @@ malloc_size_of_is_0!(resvg::usvg::fontdb::Style);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Weight);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Stretch);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Language);
-// The Skrifa font type isn't zero-sized, but it's opaque to us, so
+malloc_size_of_is_0!(resvg::usvg::FontKey);
+// The Skrifa `Font` type isn't zero-sized, but it's opaque to us, so
 // we cannot effectively measure it.
 malloc_size_of_is_0!(skrifa::Font);
+malloc_size_of_is_0!(skrifa::GlyphId);
 malloc_size_of_is_0!(std::num::NonZeroU16);
 malloc_size_of_is_0!(std::num::NonZeroU32);
 malloc_size_of_is_0!(std::num::NonZeroU64);
@@ -1394,6 +1393,7 @@ malloc_size_of_is_0!(unicode_bidi::Level);
 malloc_size_of_is_0!(unicode_script::Script);
 malloc_size_of_is_0!(std::net::TcpStream);
 malloc_size_of_is_0!(memmap2::Mmap);
+malloc_size_of_is_0!(webrender_api::FontInstanceOptions);
 
 malloc_size_of_is_0!(taffy::Layout);
 malloc_size_of_is_0!(taffy::Baselines);
@@ -1604,6 +1604,7 @@ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::font::SingleFon
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::align::AlignFlags);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::box_::Overflow);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::FontSynthesis);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::FontSynthesisStyle);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::XLang);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::TextDecorationLine);
 malloc_size_of_is_stylo_malloc_size_of!(stylo_dom::ElementState);

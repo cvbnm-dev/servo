@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use bytes::Bytes;
 use dom_struct::dom_struct;
 use euclid::default::Size2D;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -299,13 +300,13 @@ impl HTMLCanvasElement {
                 _ => None,
             };
         }
-        let window = self.owner_window();
+        let global = self.global();
         let canvas =
             RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(DomRoot::from_ref(self));
         let size = self.get_size();
         let attrs = Self::get_gl_attributes(cx, options)?;
         let context =
-            WebGLRenderingContext::new(cx, &window, &canvas, WebGLVersion::WebGL1, size, attrs)?;
+            WebGLRenderingContext::new(cx, &global, &canvas, WebGLVersion::WebGL1, size, attrs)?;
         self.set_rendering_context(cx.no_gc(), || {
             RenderingContext::WebGL(Dom::from_ref(&*context))
         });
@@ -328,12 +329,12 @@ impl HTMLCanvasElement {
                 _ => None,
             };
         }
-        let window = self.owner_window();
+        let global = self.global();
         let canvas =
             RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(DomRoot::from_ref(self));
         let size = self.get_size();
         let attrs = Self::get_gl_attributes(cx, options)?;
-        let context = WebGL2RenderingContext::new(cx, &window, &canvas, size, attrs)?;
+        let context = WebGL2RenderingContext::new(cx, &global, &canvas, size, attrs)?;
         self.set_rendering_context(cx.no_gc(), || {
             RenderingContext::WebGL2(Dom::from_ref(&*context))
         });
@@ -639,7 +640,7 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
                        // Step 4.2.1: If result is non-null, then set result to a new Blob
                        // object, created in the relevant realm of this canvas element,
                        // representing result. [FILEAPI]
-                       blob_impl = BlobImpl::new_from_bytes(encoded, image_type.as_mime_type().to_owned());
+                       blob_impl = BlobImpl::new_from_bytes(Bytes::from_owner(encoded), image_type.as_mime_type().to_owned());
                        blob = Blob::new(cx, &this.global(), blob_impl);
                        Some(&*blob)
                    }

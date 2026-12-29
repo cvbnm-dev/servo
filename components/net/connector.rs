@@ -7,6 +7,7 @@ use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -24,12 +25,14 @@ use hyper_util::client::legacy::connect::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use log::warn;
+use net_traits::ConnectionTimingInfo;
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus};
 use rustls::crypto::CryptoProvider;
 use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_config::pref;
 use tokio::net::TcpStream;
 use tower::Service;
@@ -122,6 +125,7 @@ impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
 pub struct InstrumentedStream<T> {
     inner: MaybeHttpsStream<T>,
     tls_info: RefCell<Option<TlsHandshakeInfo>>,
+    connection_timing_info: ConnectionTimingInfo,
 }
 
 impl<T: Unpin> Unpin for InstrumentedStream<T> {}
@@ -177,11 +181,15 @@ impl<T> InstrumentedStream<T>
 where
     T: Connection + hyper::rt::Read + hyper::rt::Write + Unpin,
 {
-    fn from_maybe_https_stream(stream: MaybeHttpsStream<T>) -> Self {
+    fn from_maybe_https_stream(
+        stream: MaybeHttpsStream<T>,
+        connection_timing_info: ConnectionTimingInfo,
+    ) -> Self {
         match stream {
             MaybeHttpsStream::Http(inner) => Self {
                 inner: MaybeHttpsStream::Http(inner),
                 tls_info: RefCell::new(None),
+                connection_timing_info,
             },
             MaybeHttpsStream::Https(tls_stream) => {
                 let (_tcp, tls) = tls_stream.inner().get_ref();
@@ -190,6 +198,7 @@ where
                 Self {
                     inner: MaybeHttpsStream::Https(tls_stream),
                     tls_info: RefCell::new(Some(tls_info)),
+                    connection_timing_info,
                 }
             },
         }
@@ -212,6 +221,7 @@ where
                 }
             },
         };
+        let connected = connected.extra(self.connection_timing_info.clone());
         if let Some(info) = self.tls_info.borrow_mut().take() {
             connected.extra(info)
         } else {
@@ -290,10 +300,29 @@ where
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
+        // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
+        // Step 3. Let timingInfo be a new connection timing info.
+
+        // From: <https://fetch.spec.whatwg.org/#create-a-connection>
+        // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
+        //
+        // TODO: Revisit when domain lookup start and end are implemented. Fetch
+        // performs domain lookup before setting the connection start time, but the
+        // inner connector performs DNS here, so this timestamp currently includes it.
+        let connection_timing_info = ConnectionTimingInfo {
+            // Fetch defaults these to 0 until their steps run.
+            domain_lookup_start_time: None,
+            connection_start_time: Some(CrossProcessInstant::now()),
+            connection_end_time: None,
+            secure_connection_start_time: None,
+        };
         let future = self.inner.call(dst);
         Box::pin(async move {
             let stream = future.await.map_err(|error| -> BoxError { error })?;
-            Ok(InstrumentedStream::from_maybe_https_stream(stream))
+            Ok(InstrumentedStream::from_maybe_https_stream(
+                stream,
+                connection_timing_info,
+            ))
         })
     }
 }
@@ -430,8 +459,10 @@ static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Ve
 /// which on my system takes around 30-50ms according to samply, spent in
 /// `tree_jitter_initialize_once`. If we don't call this function, then
 /// the initialization will happen much later, on a tokio runtime thread.
+/// The returned handle must be joined when servo exits, since aws-lc will abort
+/// if the seed happens after it's destructors ran, which can happen in fast runs.
 #[inline]
-pub fn prewarm_tls() {
+pub fn prewarm_tls() -> Option<JoinHandle<()>> {
     #[servo_tracing::instrument]
     fn prewarm_tls_impl() {
         let mut sink = [0u8; 32];
@@ -441,11 +472,15 @@ pub fn prewarm_tls() {
         // since the resource manager thread will do that during startup.
     }
 
-    if let Err(error) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("Net-TLS-prewarm".into())
         .spawn(prewarm_tls_impl)
     {
-        warn!("Failed to spawn thread to prewarm TLS: {error:?}");
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            warn!("Failed to spawn thread to prewarm TLS: {error:?}");
+            None
+        },
     }
 }
 

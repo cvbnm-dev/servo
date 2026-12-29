@@ -73,14 +73,15 @@ fn root_transform_for_fragments(
 }
 
 pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<PhysicalSides<Au>> {
-    let fragments = node.fragments_for_pseudo(None);
-    let fragment = fragments.first()?;
-    Some(
-        fragment
-            .retrieve_box_fragment()
-            .map(|box_fragment| box_fragment.padding())
-            .unwrap_or_default(),
-    )
+    node.with_fragments(|fragments| {
+        let fragment = fragments.first()?;
+        Some(
+            fragment
+                .retrieve_box_fragment()
+                .map(|box_fragment| box_fragment.padding())
+                .unwrap_or_default(),
+        )
+    })
 }
 
 bitflags! {
@@ -126,7 +127,7 @@ pub(crate) fn process_box_area_request(
         };
 
         transform_au_rectangle(rect_union, transform)
-    })?
+    })
 }
 
 pub(crate) fn process_box_areas_request(
@@ -135,30 +136,33 @@ pub(crate) fn process_box_areas_request(
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
-    let fragments = node.fragments_for_pseudo(None);
-    let transform =
-        root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, &fragments);
+    node.with_fragments(|fragments| {
+        let transform =
+            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments);
 
-    let rects = fragments
-        .into_iter()
-        .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
+        let rects = fragments.iter().filter_map(move |fragment| {
+            fragment.cumulative_box_area_rect(area, layout_thread.into())
+        });
 
-    let Some(transform) = transform else {
-        return rects
-            .map(|rect| Rect::new(rect.origin, Size2D::zero()))
-            .collect();
-    };
+        let Some(transform) = transform else {
+            return rects
+                .map(|rect| Rect::new(rect.origin, Size2D::zero()))
+                .collect();
+        };
 
-    rects
-        .filter_map(move |rect| transform_au_rectangle(rect, transform))
-        .collect()
+        rects
+            .filter_map(move |rect| transform_au_rectangle(rect, transform))
+            .collect()
+    })
 }
 
 pub fn process_client_rect_request(node: ServoLayoutNode<'_>, unzoom: bool) -> Rect<i32, CSSPixel> {
-    node.fragments_for_pseudo(None)
-        .first()
-        .map(|fragment| fragment.client_rect(unzoom))
-        .unwrap_or_default()
+    node.with_fragments(|fragments| {
+        fragments
+            .first()
+            .map(|fragment| fragment.client_rect(unzoom))
+            .unwrap_or_default()
+    })
 }
 
 /// Process a query for the current CSS zoom of an element.
@@ -193,21 +197,22 @@ pub fn process_node_scroll_area_request(
 
     // Scroll clamping uses layout pixels. CSSOM only removes the scroller's
     // effective zoom, preserving any additional zoom on its descendants.
-    let mut zoom = Zoom::ONE;
-    let rect = match requested_node {
-        Some(node) => {
-            let fragments = node.fragments_for_pseudo(None);
+    let (rect, zoom) = match requested_node {
+        Some(node) => node.with_fragments(|fragments| {
             let Some(fragment) = fragments.first() else {
-                return Rect::zero();
+                return (Rect::zero(), Zoom::ONE);
             };
-            if unzoom && let Some(box_fragment) = fragment.retrieve_box_fragment() {
-                zoom = box_fragment.style().effective_zoom;
-            }
-            fragment.scrolling_area(layout_thread)
-        },
-        None => tree
-            .scrollable_overflow()
-            .union(&tree.initial_containing_block),
+            let zoom = if unzoom && let Some(box_fragment) = fragment.retrieve_box_fragment() {
+                box_fragment.style().effective_zoom
+            } else {
+                Zoom::ONE
+            };
+            (fragment.scrolling_area(layout_thread), zoom)
+        }),
+        None => (
+            tree.scrollable_overflow().union(&tree.initial_containing_block),
+            Zoom::ONE,
+        ),
     };
 
     // Note that with `Rect::round()`, the resulting size would depend on
@@ -664,10 +669,9 @@ fn offset_parent_fragments(
     while let Some(parent_node) = maybe_parent_node {
         maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
 
-        if let Some(parent_fragment) = parent_node.fragments_for_pseudo(None).first() {
-            let Some(parent_fragment) = parent_fragment.retrieve_box_fragment() else {
-                continue;
-            };
+        if let Some(offset_parent_fragments) = parent_node.with_fragments(|fragments| {
+            let parent_fragment = fragments.first()?;
+            let parent_fragment = parent_fragment.retrieve_box_fragment()?;
 
             let flags = parent_fragment.base.flags;
             let style = parent_fragment.style();
@@ -685,9 +689,13 @@ fn offset_parent_fragments(
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
                     grandparent: maybe_parent_node
-                        .and_then(|node| node.fragments_for_pseudo(None).first().cloned()),
+                        .and_then(|node| node.with_fragments(|fragments| fragments.first().cloned())),
                 });
             }
+
+            None
+        }) {
+            return Some(offset_parent_fragments);
         }
     }
 
@@ -703,7 +711,7 @@ pub fn process_offset_parent_query(
     // Borrow the fragment slice once, including for long wrapped inlines.
     node.with_fragments(|fragments| {
         offset_parent_response_for_fragments(layout_thread, scroll_tree, node, fragments)
-    })?
+    })
 }
 
 fn offset_parent_response_for_fragments(
@@ -1634,14 +1642,15 @@ pub(crate) fn transform_f32_rectangle(
 }
 
 pub(crate) fn process_effective_overflow_query(node: ServoLayoutNode<'_>) -> Option<AxesOverflow> {
-    let fragments = node.fragments_for_pseudo(None);
-    let box_fragment = fragments.first()?.retrieve_box_fragment()?;
+    node.with_fragments(|fragments| {
+        let box_fragment = fragments.first()?.retrieve_box_fragment()?;
 
-    Some(
-        box_fragment
-            .style()
-            .effective_overflow(box_fragment.base.flags),
-    )
+        Some(
+            box_fragment
+                .style()
+                .effective_overflow(box_fragment.base.flags),
+        )
+    })
 }
 
 impl BoxFragment {
