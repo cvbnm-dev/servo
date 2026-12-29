@@ -2051,6 +2051,27 @@ where
             ScriptToConstellationMessage::LogEntry(event_loop_id, thread_name, entry) => {
                 self.handle_log_entry(event_loop_id, thread_name, entry);
             },
+            ScriptToConstellationMessage::AncestorHasDocumentUrl(url, response_sender) => {
+                let mut ancestor = source_pipeline_id;
+                let mut matched = false;
+                while let Some(parent) = self
+                    .pipelines
+                    .get(&ancestor)
+                    .and_then(|pipeline| self.browsing_contexts.get(&pipeline.browsing_context_id))
+                    .filter(|context| context.pipeline_id == ancestor)
+                    .and_then(|context| context.parent_pipeline_id)
+                    .and_then(|parent| self.pipelines.get(&parent))
+                {
+                    if parent.url.is_equal_excluding_fragments(&url) {
+                        matched = true;
+                        break;
+                    }
+                    ancestor = parent.id;
+                }
+                if let Err(error) = response_sender.send(matched) {
+                    warn!("Sending reply to ancestor URL check failed ({error:?}).");
+                }
+            },
             ScriptToConstellationMessage::GetBrowsingContextInfo(pipeline_id, response_sender) => {
                 let result = self
                     .pipelines

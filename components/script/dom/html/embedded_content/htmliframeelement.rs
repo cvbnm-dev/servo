@@ -187,9 +187,25 @@ impl HTMLIFrameElement {
             })
             // Step 1. Let url be the URL record about:blank.
             .unwrap_or_else(|| ServoUrl::parse("about:blank").unwrap());
-        // Step 3. If the inclusive ancestor navigables of element's node navigable contains
-        // a navigable whose active document's URL equals url with exclude fragments set to true, then return null.
-        // TODO
+        // Step 3. Check the owner document before processing the initial blank URL.
+        let owner = self.owner_document();
+        if owner.url().is_equal_excluding_fragments(&url) {
+            return None;
+        }
+        let window = owner.window();
+        if window.window_proxy().parent().is_some() {
+            // The constellation can see ancestors whose documents are on another script thread.
+            // Only the match is returned to the renderer.
+            let (sender, receiver) =
+                channel(window.as_global_scope().time_profiler_chan().clone()).unwrap();
+            window.send_to_constellation(ScriptToConstellationMessage::AncestorHasDocumentUrl(
+                url.clone(),
+                sender,
+            ));
+            if receiver.recv().unwrap_or(false) {
+                return None;
+            }
+        }
 
         // Step 4. If url matches about:blank and initialInsertion is true, then perform the URL and history update steps
         // given element's content navigable's active document and url.
@@ -506,8 +522,6 @@ impl HTMLIFrameElement {
             return;
         }
 
-        let window = self.owner_window();
-
         // Step 2.1. Let url be the result of running the shared attribute processing steps
         // for iframe and frame elements given element and initialInsertion.
         let Some(url) = self.shared_attribute_processing_steps_for_iframe_and_frame_elements(mode)
@@ -537,30 +551,6 @@ impl HTMLIFrameElement {
             ReferrerPolicy::EmptyString => document.get_referrer_policy(),
             policy => policy,
         };
-
-        // TODO(#25748):
-        // By spec, we return early if there's an ancestor browsing context
-        // "whose active document's url, ignoring fragments, is equal".
-        // However, asking about ancestor browsing contexts is more nuanced than
-        // it sounds and not implemented here.
-        // Within a single origin, we can do it by walking window proxies,
-        // and this check covers only that single-origin case, protecting
-        // against simple typo self-includes but nothing more elaborate.
-        let mut ancestor = window.GetParent();
-        while let Some(a) = ancestor {
-            if let Some(ancestor_url) = a.document().map(|d| d.url()) &&
-                ancestor_url.scheme() == url.scheme() &&
-                ancestor_url.username() == url.username() &&
-                ancestor_url.password() == url.password() &&
-                ancestor_url.host() == url.host() &&
-                ancestor_url.port() == url.port() &&
-                ancestor_url.path() == url.path() &&
-                ancestor_url.query() == url.query()
-            {
-                return;
-            }
-            ancestor = a.parent().map(DomRoot::from_ref);
-        }
 
         // Step 2.5. Set element's current navigation was lazy loaded boolean to false.
         self.current_navigation_was_lazy_loaded.set(false);

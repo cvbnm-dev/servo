@@ -813,6 +813,8 @@ pub enum ScriptToConstellationMessage {
         usize,
         GenericSender<Option<BrowsingContextId>>,
     ),
+    /// Whether an ancestor of the source pipeline has this active document URL, ignoring fragments.
+    AncestorHasDocumentUrl(ServoUrl, GenericSender<bool>),
     /// Get the origin of the document corresponding to the given pipeline
     GetDocumentOrigin(PipelineId, GenericSender<Option<OriginSnapshot>>),
     /// If the document corresponding to the given pipeline is fully active
