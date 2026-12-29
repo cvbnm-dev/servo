@@ -1670,11 +1670,24 @@ pub mod navigation_observation {
 /// still enforce its current-document ownership and transport policy.
 pub mod debug_request_session {
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use servo_url::ImmutableOrigin;
 
     pub const BODY_LIMIT: usize = 64 * 1024;
     static ORIGINS: OnceLock<(ImmutableOrigin, ImmutableOrigin)> = OnceLock::new();
+    static ORIGIN_KEYED: AtomicBool = AtomicBool::new(false);
+
+    /// Mark the renderer's sole group origin-keyed before parsing the protected
+    /// top document. The debug embedder retires the entire process if a
+    /// navigation leaves that group, and never creates an auxiliary WebView.
+    pub fn mark_origin_keyed() {
+        ORIGIN_KEYED.store(true, Ordering::Release);
+    }
+
+    pub fn origin_keyed() -> bool {
+        ORIGIN_KEYED.load(Ordering::Acquire)
+    }
 
     pub fn enable(page: ImmutableOrigin, script: ImmutableOrigin) -> bool {
         page != script && ORIGINS.set((page, script)).is_ok()
