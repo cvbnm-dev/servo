@@ -1166,8 +1166,12 @@ impl HTMLImageElement {
             self.current_request.borrow().state,
             State::CompletelyAvailable
         ) {
-            // this doesn't follow the spec, but it's been discussed in <https://github.com/whatwg/html/issues/4217>
-            promise.resolve_native(cx, &());
+            // Step 2.3. Queue the resolution even when decoding is already complete.
+            promise
+                .global()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .queue(TrustedPromise::from(promise).resolve_task(()));
         } else if matches!(self.current_request.borrow().state, State::Unavailable) &&
             self.current_request.borrow().source_url.is_none()
         {
