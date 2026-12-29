@@ -9,6 +9,7 @@
   [LegacyUnforgeable, CrossOriginReadable] readonly attribute WindowProxy window;
   [BinaryName="Self_", Replaceable, CrossOriginReadable] readonly attribute WindowProxy self;
   [LegacyUnforgeable] readonly attribute Document document;
+  [Pref="dom_debug_cross_origin_isolation_enabled"] readonly attribute boolean crossOriginIsolated;
 
   attribute DOMString name;
 

@@ -45,6 +45,9 @@ pub struct PolicyContainer {
     pub embedder_policy: EmbedderPolicy,
     /// <https://html.spec.whatwg.org/multipage/#policy-container-referrer-policy>
     pub referrer_policy: ReferrerPolicy,
+    /// Capability of the dedicated debug group after applying Permissions Policy.
+    /// Ordinary renderer processes never set this.
+    pub debug_cross_origin_isolated: bool,
 }
 
 impl PolicyContainer {

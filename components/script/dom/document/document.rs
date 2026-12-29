@@ -6135,8 +6135,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 Some(host) => host,
             };
 
-        // Step 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
-        // TODO
+        // Step 6. The isolated debug renderer has one origin-keyed group. Its
+        // initial blank children can alias this document's mutable origin too.
+        if embedder_traits::debug_request_session::origin_keyed() {
+            return Ok(());
+        }
 
         // Step 7. Set this's origin's domain to the result of parsing the given value.
         self.origin().set_domain(host);

@@ -1050,14 +1050,16 @@ impl ParserContext {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#creating-a-policy-container-from-a-fetch-response>
-    fn create_policy_container_from_fetch_response(metadata: &Metadata) -> PolicyContainer {
+    fn create_policy_container_from_fetch_response(&self, metadata: &Metadata) -> PolicyContainer {
         // TODO Step 1. If response's URL's scheme is "blob", then return a clone of response's
         // URL's blob URL entry's environment's policy container.
 
         // Step 2. Let result be a new policy container.
         // TODO Step 6. Parse Integrity-Policy headers with response and result.
         // Step 7. Return result.
+        let debug_cross_origin_isolated = self.debug_isolation_from_headers(metadata);
         PolicyContainer {
+            debug_cross_origin_isolated,
             // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
             csp_list: parse_csp_list_from_metadata(&metadata.headers),
             // TODO Step 4. If environment is non-null, then set result's embedder policy to the
@@ -1067,6 +1069,43 @@ impl ParserContext {
             // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy` header given response. [REFERRERPOLICY]
             referrer_policy: ReferrerPolicy::parse_header_for_response(&metadata.headers),
         }
+    }
+
+    fn debug_isolation_from_headers(&self, metadata: &Metadata) -> bool {
+        use embedder_traits::debug_request_session;
+
+        // The opt-in renderer has one top-level group, its own process and a
+        // credential-scoped broker. No unrelated origin is allowed to supply a
+        // document, and only the broker can supply the protected response.
+        if !servo_config::pref!(dom_debug_cross_origin_isolation_enabled)
+            || self.parent_info.is_some()
+            || metadata.final_url.scheme() != "https"
+            || !debug_request_session::post_origin(&metadata.final_url.origin())
+        {
+            return false;
+        }
+
+        let Some(headers) = &metadata.headers else {
+            return false;
+        };
+        let token = |name: &'static str| {
+            let mut values = headers.get_all(name).iter();
+            let value = values.next()?.to_str().ok()?;
+            values.next().is_none().then_some(value)
+        };
+        if token("cross-origin-opener-policy") != Some("same-origin")
+            || !matches!(
+                token("cross-origin-embedder-policy"),
+                Some("require-corp" | "credentialless")
+            )
+        {
+            return false;
+        }
+
+        debug_request_session::mark_origin_keyed();
+        // The broker sends this header only for an explicit isolation
+        // restriction. Conservatively deny if it reaches this path at all.
+        !headers.contains_key("permissions-policy")
     }
 
     /// <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
@@ -1429,7 +1468,7 @@ impl ParserContext {
                 .as_ref()
                 .map(|metadata| {
                     (
-                        Self::create_policy_container_from_fetch_response(metadata),
+                        self.create_policy_container_from_fetch_response(metadata),
                         ReportingEndpoint::parse_reporting_endpoints_header(
                             &self.url,
                             &metadata.headers,

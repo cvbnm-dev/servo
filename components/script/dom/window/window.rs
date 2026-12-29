@@ -1375,6 +1375,14 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
 }
 
 impl WindowMethods<crate::DomTypeHolder> for Window {
+    /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
+    fn CrossOriginIsolated(&self) -> bool {
+        let document = self.Document();
+        document.policy_container().debug_cross_origin_isolated
+            && document.active_sandboxing_flag_set().is_empty()
+            && embedder_traits::debug_request_session::post_origin(document.origin().immutable())
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-alert>
     fn Alert_(&self) {
         // Step 2: If the method was invoked with no arguments, then let message be the
