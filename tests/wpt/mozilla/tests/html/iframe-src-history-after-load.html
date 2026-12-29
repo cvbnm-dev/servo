@@ -36,4 +36,30 @@ promise_test(async t => {
   assert_not_equals(frame.contentDocument, secondDocument, "Navigating to the same URL creates a document");
   assert_equals(history.length, initialLength + 1, "The same URL and origin replace after load");
 }, "History handling for a loaded same-origin iframe");
+
+for (const event of ["load", "pageshow"]) {
+  promise_test(async t => {
+    const frame = document.createElement("iframe");
+    t.add_cleanup(() => frame.remove());
+    const initialLength = history.length;
+    const replacement = "/common/blank.html?replacement";
+    const injector = "/html/browsers/browsing-the-web/navigating-across-documents/" +
+      "replace-before-load/resources/code-injector.html";
+    const script = `window.addEventListener("${event}", () => {
+      parent.document.getElementById("replace-during-${event}").src = "${replacement}";
+    }, { once: true });`;
+    frame.id = `replace-during-${event}`;
+    frame.src = injector + "?pipe=sub(none)&code=" + encodeURIComponent(script);
+    const replaced = new Promise(resolve => {
+      frame.addEventListener("load", () => {
+        if (frame.contentWindow.location.search === "?replacement") {
+          resolve();
+        }
+      });
+    });
+    document.body.append(frame);
+    await replaced;
+    assert_equals(history.length, initialLength, "Replacing before loading finishes preserves history length");
+  }, `Changing iframe src during the child window's ${event} replaces the current entry`);
+}
 </script>
