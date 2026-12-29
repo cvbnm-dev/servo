@@ -4912,20 +4912,13 @@ where
         new_url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
     ) {
-        let (webview_id, old_url, old_history_state_id) = match self.pipelines.get_mut(&pipeline_id)
-        {
-            Some(pipeline) => {
-                let old_url = replace(&mut pipeline.url, new_url.clone());
-                (
-                    pipeline.webview_id,
-                    old_url,
-                    pipeline.history_state_id.take(),
-                )
-            },
-            None => {
-                return warn!("{}: Navigated to fragment after closure", pipeline_id);
-            },
+        let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
+            return warn!("{}: Navigated to fragment after closure", pipeline_id);
         };
+        let webview_id = pipeline.webview_id;
+        let browsing_context_id = pipeline.browsing_context_id;
+        let old_url = replace(&mut pipeline.url, new_url.clone());
+        let old_history_state_id = pipeline.history_state_id.take();
         self.observe_frame(webview_id, FrameChange::Fragment(pipeline_id));
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
@@ -4950,6 +4943,7 @@ where
             },
             _ => {
                 let diff = SessionHistoryDiff::Hash {
+                    browsing_context_id,
                     pipeline_reloader: NeedsToReload::No(pipeline_id),
                     old_history_state_id,
                     new_history_state_id: None,
@@ -5471,26 +5465,23 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
-        let (webview_id, old_state_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
-            Some(pipeline) => {
-                let old_history_state_id = pipeline.history_state_id;
-                let old_url = replace(&mut pipeline.url, url.clone());
-                pipeline.history_state_id = Some(history_state_id);
-                (pipeline.webview_id, old_history_state_id, old_url)
-            },
-            None => {
-                return warn!(
-                    "{}: Push history state {} for closed pipeline",
-                    pipeline_id, history_state_id,
-                );
-            },
+        let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
+            return warn!(
+                "{}: Push history state {} for closed pipeline",
+                pipeline_id, history_state_id,
+            );
         };
+        let webview_id = pipeline.webview_id;
+        let browsing_context_id = pipeline.browsing_context_id;
+        let old_state_id = pipeline.history_state_id.replace(history_state_id);
+        let old_url = replace(&mut pipeline.url, url.clone());
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
         };
 
         let diff = SessionHistoryDiff::Pipeline {
+            browsing_context_id,
             pipeline_reloader: NeedsToReload::No(pipeline_id),
             new_history_state_id: Some(history_state_id),
             new_url: url,
