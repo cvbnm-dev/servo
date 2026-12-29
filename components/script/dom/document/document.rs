@@ -611,6 +611,8 @@ pub(crate) struct Document {
     fired_unload: Cell<bool>,
     /// List of responsive images
     responsive_images: DomRefCell<Vec<Dom<HTMLImageElement>>>,
+    /// Images with decode promises still waiting for their current request.
+    images_awaiting_decode: DomRefCell<FxHashSet<Dom<HTMLImageElement>>>,
 
     /// [`NavigationTiming`] information for this [`Document`].
     /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
@@ -1232,6 +1234,7 @@ impl Document {
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
 
         if activity != DocumentActivity::FullyActive {
+            self.invalidate_waiting_image_decodes(cx);
             if !self.window_detached() {
                 self.window().suspend(cx);
             }
@@ -3124,6 +3127,7 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-document>
     pub(crate) fn destroy(&self, cx: &mut JSContext) {
         let exited_window = self.window();
+        self.invalidate_waiting_image_decodes(cx);
         // Step 2. Abort document.
         self.abort(cx, AbortReason::Destroy);
         // Step 3. Set document's salvageable state to false.
@@ -3449,6 +3453,30 @@ impl Document {
     pub(crate) fn react_to_environment_changes(&self, cx: &JSContext) {
         for image in self.responsive_images.borrow().iter() {
             image.react_to_environment_changes(cx);
+        }
+    }
+
+    pub(crate) fn register_waiting_image_decode(&self, image: &HTMLImageElement) {
+        self.images_awaiting_decode
+            .borrow_mut()
+            .insert(Dom::from_ref(image));
+    }
+
+    pub(crate) fn unregister_waiting_image_decode(&self, image: &HTMLImageElement) {
+        self.images_awaiting_decode
+            .borrow_mut()
+            .remove(&Dom::from_ref(image));
+    }
+
+    fn invalidate_waiting_image_decodes(&self, cx: &mut JSContext) {
+        let images: Vec<_> = self
+            .images_awaiting_decode
+            .borrow_mut()
+            .drain()
+            .map(|image| DomRoot::from_ref(&*image))
+            .collect();
+        for image in images {
+            image.reject_image_decodes_for_document_change(cx);
         }
     }
 
@@ -4600,6 +4628,7 @@ impl Document {
             active_parser_was_aborted: Cell::new(false),
             fired_unload: Cell::new(false),
             responsive_images: Default::default(),
+            images_awaiting_decode: Default::default(),
             navigation_timing: Default::default(),
             navigation_type: Cell::new(NavigationTimingType::Navigate),
             resource_fetch_timing: RefCell::new(None),
