@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A delayed intersection observation does not block other targets</title>
+<link rel="help" href="https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="first">First</div>
+<div id="second">Second</div>
+<script>
+async function observeNextPass(t, target) {
+  let observer;
+  await new Promise(resolve => {
+    observer = new IntersectionObserver(resolve);
+    t.add_cleanup(() => observer.disconnect());
+    observer.observe(target);
+  });
+  observer.disconnect();
+}
+
+for (const delayedFirst of [true, false]) {
+  promise_test(async t => {
+    const first = document.getElementById("first");
+    const second = document.getElementById("second");
+    const notifications = [];
+    let ready;
+    const initial = new Promise(resolve => { ready = resolve; });
+    const observer = new IntersectionObserver(entries => {
+      notifications.push(...entries);
+      ready();
+    }, { delay: 60000 });
+    t.add_cleanup(() => observer.disconnect());
+    observer.observe(first);
+    await initial;
+    assert_array_equals(notifications.splice(0).map(entry => entry.target), [first]);
+
+    if (!delayedFirst) {
+      observer.unobserve(first);
+    }
+    observer.observe(second);
+    if (!delayedFirst) {
+      observer.observe(first);
+    } else {
+      first.style.display = "none";
+      t.add_cleanup(() => { first.style.display = ""; });
+    }
+
+    await observeNextPass(t, second);
+    notifications.push(...observer.takeRecords());
+    assert_array_equals(notifications.splice(0).map(entry => entry.target),
+      delayedFirst ? [second] : [second, first]);
+
+    observer.disconnect();
+    await observeNextPass(t, second);
+    assert_array_equals(notifications, []);
+    observer.observe(second);
+    await observeNextPass(t, second);
+    notifications.push(...observer.takeRecords());
+    assert_array_equals(notifications.map(entry => entry.target), [second]);
+  }, delayedFirst ? "A delayed first target does not hide a due second target"
+                  : "Two due targets are delivered in registration order");
+}
+</script>
