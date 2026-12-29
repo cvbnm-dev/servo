@@ -17,14 +17,14 @@ use memmap2::Mmap;
 use parking_lot::ReentrantMutex;
 use read_fonts::TableProvider;
 use read_fonts::types::Tag;
-use skrifa::font::Blob;
+use skrifa::GlyphId;
+use skrifa::font::{Blob, Variation};
 use style::Zero;
-use webrender_api::{FontInstanceFlags, FontInstancePlatformOptions, FontVariation};
+use webrender_api::{FontInstanceFlags, FontInstancePlatformOptions};
 
 use super::library_handle::FreeTypeLibraryHandle;
 use crate::FontData;
 use crate::font::{FontMetrics, FontTableMethods, FractionalPixel, PlatformFontMethods};
-use crate::glyph::GlyphId;
 use crate::platform::freetype::freetype_face::{
     FALLBACK_HINTING_STYLE, FontBackingStore, FreeTypeFace,
 };
@@ -55,7 +55,6 @@ pub struct PlatformFont {
     face: ReentrantMutex<FreeTypeFace>,
     requested_face_size: Au,
     actual_face_size: Au,
-    variations: Vec<FontVariation>,
     synthetic_bold: bool,
     /// A member that allows using `skrifa` to read values from this font.
     /// Eventually, this should be eliminated in favor of reading the shared
@@ -82,7 +81,6 @@ impl PlatformFontMethods for PlatformFont {
             face: ReentrantMutex::new(face),
             requested_face_size,
             actual_face_size,
-            variations: vec![],
             synthetic_bold: false,
             data_and_index: FontDataAndIndex {
                 data: font_data.clone(),
@@ -120,7 +118,6 @@ impl PlatformFontMethods for PlatformFont {
             face: ReentrantMutex::new(face),
             requested_face_size,
             actual_face_size,
-            variations: vec![],
             synthetic_bold: false,
             data_and_index: FontDataAndIndex {
                 data: FontData::MemoryMapped(memory_mapped_font_data),
@@ -136,10 +133,9 @@ impl PlatformFontMethods for PlatformFont {
         )
     }
 
-    fn copy_with_variations(mut self, variations: &[FontVariation]) -> Result<Self, &'static str> {
+    fn copy_with_variations(self, variations: &[Variation]) -> Result<Self, &'static str> {
         let library = FreeTypeLibraryHandle::get().lock();
-        self.variations = self
-            .face
+        self.face
             .lock()
             .set_variations_for_font(variations, &library)?;
         Ok(self)
@@ -154,13 +150,13 @@ impl PlatformFontMethods for PlatformFont {
         let face = self.face.lock();
 
         unsafe {
-            let idx = FT_Get_Char_Index(face.as_ptr(), codepoint as FT_ULong);
-            if idx != 0 as FT_UInt {
-                Some(idx as GlyphId)
+            let index = FT_Get_Char_Index(face.as_ptr(), codepoint as FT_ULong);
+            if index != 0 as FT_UInt {
+                Some(GlyphId::from(index))
             } else {
                 debug!(
-                    "Invalid codepoint: U+{:04X} ('{}')",
-                    codepoint as u32, codepoint
+                    "Invalid codepoint: U+{:04X} ('{codepoint}')",
+                    codepoint as u32,
                 );
                 None
             }
@@ -171,7 +167,7 @@ impl PlatformFontMethods for PlatformFont {
         let face = self.face.lock();
 
         let load_flags = face.glyph_load_flags();
-        let result = unsafe { FT_Load_Glyph(face.as_ptr(), glyph as FT_UInt, load_flags) };
+        let result = unsafe { FT_Load_Glyph(face.as_ptr(), glyph.to_u32() as FT_UInt, load_flags) };
         if 0 != result {
             debug!("Unable to load glyph {}. reason: {:?}", glyph, result);
             return None;
@@ -295,11 +291,11 @@ impl PlatformFontMethods for PlatformFont {
                 .unwrap_or(max_advance);
         }
 
-        let zero_horizontal_advance = self
+        let zero_advance = self
             .glyph_index('0')
             .and_then(|idx| self.glyph_h_advance(idx))
             .map(Au::from_f64_px);
-        let ic_horizontal_advance = self
+        let ic_advance = self
             .glyph_index('\u{6C34}')
             .and_then(|idx| self.glyph_h_advance(idx))
             .map(Au::from_f64_px);
@@ -320,9 +316,9 @@ impl PlatformFontMethods for PlatformFont {
             descent: Au::from_f64_px(max_descent),
             max_advance: Au::from_f64_px(max_advance),
             average_advance: Au::from_f64_px(average_advance),
-            line_gap: Au::from_f64_px(line_height),
-            zero_horizontal_advance,
-            ic_horizontal_advance,
+            line_height: Au::from_f64_px(line_height),
+            zero_advance,
+            ic_advance,
             space_advance: Au::from_f64_px(space_advance),
         }
     }
@@ -340,7 +336,8 @@ impl PlatformFontMethods for PlatformFont {
         let face = self.face.lock();
 
         let load_flags = FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING;
-        let result = unsafe { FT_Load_Glyph(face.as_ptr(), glyph_id as FT_UInt, load_flags) };
+        let result =
+            unsafe { FT_Load_Glyph(face.as_ptr(), glyph_id.to_u32() as FT_UInt, load_flags) };
         if 0 != result {
             debug!("Unable to load glyph {}. reason: {:?}", glyph_id, result);
             return Rect::default();
@@ -379,10 +376,6 @@ impl PlatformFontMethods for PlatformFont {
             hinting: FALLBACK_HINTING_STYLE,
             ..Default::default()
         }
-    }
-
-    fn variations(&self) -> &[FontVariation] {
-        &self.variations
     }
 }
 

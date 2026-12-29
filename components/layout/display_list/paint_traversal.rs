@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use app_units::Au;
@@ -11,11 +10,11 @@ use rustc_hash::FxHashMap;
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::text::{RangeAny, Utf32CodeUnits};
 use style::dom::OpaqueNode;
-use style::values::computed::TextDecorationLine;
+use paint_api::display_list::TouchAction;
 
 use crate::display_list::{
-    ClipId, ContainerTimingRootChain, ContainerTimingRoots, FragmentTextDecoration,
-    StackingContext, StackingContextFragments, StackingContextTree, resolve_underline_offset,
+    ClipId, ContainerTimingRootChain, ContainerTimingRoots, FragmentTextDecorations,
+    StackingContext, StackingContextFragments, StackingContextTree,
 };
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, IFrameFragment, ImageFragment,
@@ -704,7 +703,7 @@ pub(crate) struct TraversalState {
     pub spatial_id: ScrollTreeNodeId,
     pub clip_id: ClipId,
     pub origin: PhysicalPoint<Au>,
-    pub text_decorations: Rc<Vec<FragmentTextDecoration>>,
+    pub text_decorations: FragmentTextDecorations,
     /// The product of the used opacity of the fragments visited.
     pub accumulated_opacity: f32,
     /// <https://www.w3.org/TR/paint-timing/#sec-modifications-dom>:
@@ -716,6 +715,10 @@ pub(crate) struct TraversalState {
     /// Note that this does not include the box currently being visited, see
     /// [`Self::container_timing_roots_including`].
     pub container_timing_roots: ContainerTimingRoots,
+    /// The `touch-action` restriction that applies to this fragment's children:
+    /// the intersection of the values of the boxes above it, restarting at the
+    /// nearest box that can be panned by touch.
+    pub touch_action: TouchAction,
 }
 
 impl Default for TraversalState {
@@ -728,6 +731,7 @@ impl Default for TraversalState {
             accumulated_opacity: 1.0,
             containing_element_tag: Default::default(),
             container_timing_roots: Default::default(),
+            touch_action: TouchAction::Auto,
         }
     }
 }
@@ -735,48 +739,16 @@ impl Default for TraversalState {
 impl TraversalState {
     pub(crate) fn push_box_fragment(&self, box_fragment: &BoxFragmentWithStyle<'_>) -> Self {
         let style = box_fragment.style();
-
-        // Text decorations are not propagated to atomic inline-level descendants.
-        // From https://drafts.csswg.org/css2/#lining-striking-props:
-        //
-        // > Note that text decorations are not propagated to floating and absolutely
-        // > positioned descendants, nor to the contents of atomic inline-level descendants
-        // > such as inline blocks and inline tables.
-        //
-        // Also do not propagate text decorations to floats or replaced content.
-        let mut propagated_text_decorations = self.text_decorations.clone();
-        if box_fragment.is_atomic_inline_level() ||
-            box_fragment.base.flags.contains(
-                FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED,
-            )
-        {
-            propagated_text_decorations = Default::default();
-        }
-
-        let text_decorations = match style.get_text_decoration_line() {
-            &TextDecorationLine::NONE => propagated_text_decorations,
-            line => {
-                let mut new_vector = (*propagated_text_decorations).clone();
-                new_vector.push(FragmentTextDecoration {
-                    line: *line,
-                    color: style.resolve_color(style.get_text_decoration_color()),
-                    style: style.slow_clone_text_decoration_style(),
-                    thickness: style.slow_clone_text_decoration_thickness(),
-                    underline_offset: resolve_underline_offset(style),
-                });
-                Rc::new(new_vector)
-            },
-        };
-
         Self {
             origin: self.origin + box_fragment.content_rect().origin.to_vector(),
             spatial_id: box_fragment
                 .generated_scroll_tree_node_id()
                 .unwrap_or(self.spatial_id),
             clip_id: box_fragment.generated_clip_id().unwrap_or(self.clip_id),
-            text_decorations,
+            text_decorations: self.text_decorations.for_child(box_fragment),
             accumulated_opacity: self.accumulated_opacity * style.slow_clone_opacity(),
             container_timing_roots: self.container_timing_roots_including(box_fragment),
+            touch_action: style.effective_touch_action(box_fragment.base.flags, self.touch_action),
             // From <https://www.w3.org/TR/paint-timing/#sec-modifications-dom>:
             // > Let element be the Element which determines the containing block of text.
             // > Append text to element’s set of owned text nodes.
@@ -826,6 +798,7 @@ impl TraversalState {
                 positioning_fragment.style.borrow().slow_clone_opacity(),
             containing_element_tag: self.containing_element_tag,
             container_timing_roots: self.container_timing_roots.clone(),
+            touch_action: self.touch_action,
         }
     }
 
@@ -841,6 +814,9 @@ impl TraversalState {
                     .map_or(1.0, |fragment| fragment.style().slow_clone_opacity()),
             containing_element_tag: self.containing_element_tag,
             container_timing_roots: stacking_context.container_timing_roots.clone(),
+            // Paint order differs from tree order, so this value was captured while
+            // building the stacking context tree, which walks the box tree.
+            touch_action: stacking_context.touch_action,
         }
     }
 }

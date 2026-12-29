@@ -17,12 +17,12 @@
     readonly attribute Location location;
   readonly attribute History history;
   readonly attribute CustomElementRegistry customElements;
-  //[Replaceable] readonly attribute BarProp locationbar;
-  //[Replaceable] readonly attribute BarProp menubar;
-  //[Replaceable] readonly attribute BarProp personalbar;
-  //[Replaceable] readonly attribute BarProp scrollbars;
-  //[Replaceable] readonly attribute BarProp statusbar;
-  //[Replaceable] readonly attribute BarProp toolbar;
+  [Replaceable] readonly attribute BarProp locationbar;
+  [Replaceable] readonly attribute BarProp menubar;
+  [Replaceable] readonly attribute BarProp personalbar;
+  [Replaceable] readonly attribute BarProp scrollbars;
+  [Replaceable] readonly attribute BarProp statusbar;
+  [Replaceable] readonly attribute BarProp toolbar;
   attribute DOMString status;
   [CrossOriginCallable] undefined close();
   [CrossOriginReadable] readonly attribute boolean closed;
@@ -80,7 +80,7 @@ partial interface Window {
 // https://drafts.csswg.org/cssom/#extensions-to-the-window-interface
 partial interface Window {
    [NewObject]
-   CSSStyleDeclaration getComputedStyle(Element elt, optional DOMString pseudoElt);
+   CSSStyleProperties getComputedStyle(Element elt, optional DOMString pseudoElt);
 };
 
 // http://dev.w3.org/csswg/cssom-view/#extensions-to-the-window-interface

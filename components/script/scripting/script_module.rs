@@ -18,7 +18,7 @@ use embedder_traits::script_observation::{ModuleEvent, modules_enabled, record_m
 use encoding_rs::UTF_8;
 use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use hyper_serde::Serde;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::{HandleObject, MutableHandleValue};
 use js::jsapi::{
@@ -150,8 +150,8 @@ pub(crate) struct ModuleTree {
 }
 
 impl ModuleTree {
-    fn set_record(&self, record: HandleObject) {
-        *self.record.borrow_mut() = Some(Heap::default());
+    fn set_record(&self, no_gc: &NoGC, record: HandleObject) {
+        *self.record.safe_borrow_mut(no_gc) = Some(Heap::default());
         self.record.borrow().as_ref().unwrap().set(record.get());
     }
 
@@ -161,8 +161,8 @@ impl ModuleTree {
             .map(|record| RootedTraceableBox::from_box(Heap::boxed(record.get())))
     }
 
-    fn set_parse_error(&self, error: HandleValue) {
-        *self.parse_error.borrow_mut() = Some(Heap::default());
+    fn set_parse_error(&self, no_gc: &NoGC, error: HandleValue) {
+        *self.parse_error.safe_borrow_mut(no_gc) = Some(Heap::default());
         self.parse_error.borrow().as_ref().unwrap().set(error.get());
     }
 
@@ -172,8 +172,8 @@ impl ModuleTree {
             .map(|error| RethrowError::new(Heap::boxed(error.get())))
     }
 
-    pub(crate) fn set_rethrow_error(&self, error: HandleValue) {
-        *self.rethrow_error.borrow_mut() = Some(Heap::default());
+    pub(crate) fn set_rethrow_error(&self, no_gc: &NoGC, error: HandleValue) {
+        *self.rethrow_error.safe_borrow_mut(no_gc) = Some(Heap::default());
         self.rethrow_error
             .borrow()
             .as_ref()
@@ -221,8 +221,8 @@ impl ModuleTree {
             external,
             url,
         };
-        if let Some(unminified_js_dir) = global.unminified_js_dir() {
-            unminify_js(&mut module_source, unminified_js_dir);
+        if global.unminify_javascript() {
+            unminify_js(&mut module_source);
         }
         let mut source = transform_str_to_source_text(&module_source.source);
 
@@ -244,7 +244,7 @@ impl ModuleTree {
 
                 // Step 8.1. Set script's parse error to result[0].
                 let exception = RethrowError::from_pending_exception(cx);
-                module.set_parse_error(exception.handle());
+                module.set_parse_error(cx.no_gc(), exception.handle());
 
                 // Step 8.2. Return script.
                 return module;
@@ -263,7 +263,7 @@ impl ModuleTree {
             );
 
             // Step 9. Set script's record to result.
-            module.set_record(module_script.handle());
+            module.set_record(cx.no_gc(), module_script.handle());
         }
 
         // Step 10. Return script.
@@ -304,12 +304,12 @@ impl ModuleTree {
             warn!("fail to compile module script of {}", url);
 
             let exception = RethrowError::from_pending_exception(cx);
-            module.set_parse_error(exception.handle());
+            module.set_parse_error(cx.no_gc(), exception.handle());
             return module;
         }
 
         // Step 6. Set script's record to result.
-        module.set_record(module_script.handle());
+        module.set_record(cx.no_gc(), module_script.handle());
 
         // Step 7. Return script.
         module
@@ -348,14 +348,14 @@ impl ModuleTree {
             rooted!(&in(cx) let mut exception = UndefinedValue());
             error.to_jsval(cx, global, exception.handle_mut());
 
-            script.set_parse_error(exception.handle());
+            script.set_parse_error(cx.no_gc(), exception.handle());
             return script;
         }
 
         // Step 7. Set script's record to the result of CreateDefaultExportSyntheticModule(sheet).
         rooted!(&in(cx) let sheet = ObjectValue(sheet.reflector().get_jsobject().get()));
         rooted!(&in(cx) let module_script = unsafe { CreateDefaultExportSyntheticModule(cx, sheet.handle()) });
-        script.set_record(module_script.handle());
+        script.set_record(cx.no_gc(), module_script.handle());
 
         // Step 8. Return script.
         script
@@ -378,7 +378,7 @@ impl ModuleTree {
         rooted!(&in(cx) let result = unsafe { CreateDefaultExportSyntheticModule(cx, text.handle()) });
 
         // Step 6. Set script's record to result.
-        script.set_record(result.handle());
+        script.set_record(cx.no_gc(), result.handle());
 
         // Step 7. Return script.
         script
@@ -401,7 +401,7 @@ impl ModuleHandler {
 
 impl Callback for ModuleHandler {
     fn callback(&self, cx: &mut CurrentRealm, _v: HandleValue) {
-        let task = self.task.borrow_mut().take().unwrap();
+        let task = self.task.safe_borrow_mut(cx.no_gc()).take().unwrap();
         task.run_box(cx);
     }
 }
@@ -475,7 +475,9 @@ impl FetchResponseListener for ModuleContext {
             // Step 1.1. Let callbacks be moduleMap[(url, moduleType)].
             // Step 1.2. Remove moduleMap[(url, moduleType)].
             let Some(ModuleStatus::Fetching(callbacks)) = global.with_module_map(|module_map| {
-                module_map.safe_borrow_mut(cx).remove(&self.module_request)
+                module_map
+                    .safe_borrow_mut(cx.no_gc())
+                    .remove(&self.module_request)
             }) else {
                 return error!("Processing response for a non pending module request");
             };
@@ -581,7 +583,7 @@ impl FetchResponseListener for ModuleContext {
 
         let callbacks = global.with_module_map(|module_map| {
             match module_map
-                .safe_borrow_mut(cx)
+                .safe_borrow_mut(cx.no_gc())
                 .entry(self.module_request.clone())
             {
                 Entry::Occupied(mut entry) => {
@@ -1067,7 +1069,7 @@ fn fetch_the_descendants_and_link_module_script(
         let parse_error = module_script.parse_error().unwrap();
 
         // Step 2.1. Set moduleScript's error to rethrow to moduleScript's parse error.
-        module_script.set_rethrow_error(parse_error.handle());
+        module_script.set_rethrow_error(cx.no_gc(), parse_error.handle());
 
         // Step 2.2. Run onComplete given moduleScript.
         on_complete(cx, Some(module_script));
@@ -1122,7 +1124,7 @@ pub(crate) fn fetch_a_single_module_script(
 
     // Step 4. Let moduleMap be settingsObject's module map.
     let occupied = global.with_module_map(|module_map| {
-        let mut module_map_borrow = module_map.safe_borrow_mut(cx);
+        let mut module_map_borrow = module_map.safe_borrow_mut(cx.no_gc());
 
         let entry = module_map_borrow.entry(module_request.clone());
 

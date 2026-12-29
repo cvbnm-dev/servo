@@ -7,8 +7,7 @@
 
 #![expect(dead_code)]
 
-use core::ffi::c_char;
-use std::cell::{Cell, LazyCell, RefCell};
+use std::cell::{Cell, LazyCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{Write, stdout};
@@ -56,6 +55,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
 use profile_traits::time::ProfilerCategory;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::DomObject;
 use script_bindings::script_runtime::{mark_runtime_dead, runtime_is_alive, temp_cx};
 use script_bindings::settings_stack::run_a_script;
@@ -115,6 +115,7 @@ pub(crate) enum ScriptThreadEventCategory {
     FileRead,
     FontLoading,
     FormPlannedNavigation,
+    Functional,
     GeolocationEvent,
     ImageCacheMsg,
     InputEvent,
@@ -154,6 +155,7 @@ impl From<ScriptThreadEventCategory> for ProfilerCategory {
             ScriptThreadEventCategory::ExitFullscreen => ProfilerCategory::ScriptExitFullscreen,
             ScriptThreadEventCategory::FileRead => ProfilerCategory::ScriptFileRead,
             ScriptThreadEventCategory::FontLoading => ProfilerCategory::ScriptFontLoading,
+            ScriptThreadEventCategory::Functional => ProfilerCategory::ScriptFunctional,
             ScriptThreadEventCategory::FormPlannedNavigation => {
                 ProfilerCategory::ScriptPlannedNavigation
             },
@@ -203,6 +205,7 @@ impl From<ScriptThreadEventCategory> for ScriptHangAnnotation {
             ScriptThreadEventCategory::InputEvent => ScriptHangAnnotation::InputEvent,
             ScriptThreadEventCategory::FileRead => ScriptHangAnnotation::FileRead,
             ScriptThreadEventCategory::FontLoading => ScriptHangAnnotation::FontLoading,
+            ScriptThreadEventCategory::Functional => ScriptHangAnnotation::Functional,
             ScriptThreadEventCategory::FormPlannedNavigation => {
                 ScriptHangAnnotation::FormPlannedNavigation
             },
@@ -937,7 +940,7 @@ struct GlobalSizeData {
 pub(crate) struct PerGlobalInterfaceSizes(HashMap<usize, GlobalSizeData>);
 
 thread_local!(
-    static DOM_OBJECT_SIZES: LazyCell<RefCell<PerGlobalInterfaceSizes>> = const {
+    static DOM_OBJECT_SIZES: LazyCell<DomRefCell<PerGlobalInterfaceSizes>> = const {
         LazyCell::new(Default::default)
     }
 );
@@ -1040,8 +1043,8 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
-    let servo_id = b"Servo\0";
-    unsafe { SetBuildId(build_id, servo_id[0] as *const c_char, servo_id.len()) }
+    let servo_id = c"Servo";
+    unsafe { SetBuildId(build_id, servo_id.as_ptr(), servo_id.count_bytes()) }
 }
 
 #[expect(unsafe_code)]
@@ -1067,7 +1070,7 @@ unsafe fn set_gc_zeal_options(cx: *mut RawJSContext) {
 #[cfg(not(feature = "debugmozjs"))]
 unsafe fn set_gc_zeal_options(_: *mut RawJSContext) {}
 
-thread_local!(static ALREADY_COMPUTED_OBJECTS: LazyCell<RefCell<HashSet<*const JSObject>>> = const {
+thread_local!(static ALREADY_COMPUTED_OBJECTS: LazyCell<DomRefCell<HashSet<*const JSObject>>> = const {
     LazyCell::new(Default::default)
 });
 
@@ -1132,7 +1135,7 @@ pub(crate) fn get_reports(
 ) -> Vec<Report> {
     MALLOC_SIZE_OF_OPS.with(|ops_tls| ops_tls.set(ops));
     ALREADY_COMPUTED_OBJECTS.with(|objects| {
-        *objects.borrow_mut() = already_computed_objects;
+        *objects.safe_borrow_mut(cx) = already_computed_objects;
     });
 
     let stats = unsafe {
@@ -1144,7 +1147,7 @@ pub(crate) fn get_reports(
     };
     MALLOC_SIZE_OF_OPS.with(|ops| ops.set(ptr::null_mut()));
     ALREADY_COMPUTED_OBJECTS.with(|objects| {
-        let mut objects = objects.borrow_mut();
+        let mut objects = objects.safe_borrow_mut(cx);
         objects.clear();
         objects.shrink_to_fit();
     });
@@ -1157,7 +1160,7 @@ pub(crate) fn get_reports(
     };
 
     DOM_OBJECT_SIZES.with(|sizes| {
-        let mut sizes = sizes.borrow_mut();
+        let mut sizes = sizes.safe_borrow_mut(cx);
         let mut known_globals = HashMap::new();
         for global_size_data in sizes.0.values() {
             let url = global_size_data.url.as_str();

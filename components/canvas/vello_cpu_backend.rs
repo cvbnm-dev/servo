@@ -116,7 +116,7 @@ impl VelloCPUDrawTarget {
             self.ignore_clips(|self_| {
                 self_.ctx.flush();
                 self_.ctx.render(&mut self_.pixmap, &mut self_.resources);
-                self_.ctx.reset();
+                self_.ctx.reset_and_shrink();
                 self_.state = State::Rendered;
             });
         }
@@ -191,21 +191,20 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
     }
 
     fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
-        // vello_cpu RenderingContext only ever grows,
+        // vello_cpu RenderContext only ever grows,
         // so we need to use every opportunity to shrink it
         if self.is_viewport_cleared(rect, transform) {
-            self.ctx.reset();
+            self.ctx.reset_and_shrink();
             self.clips.clear(); // no clips are affecting rendering
             self.state = State::Drawing;
             return;
         }
         self.ensure_drawing();
         let rect: kurbo::Rect = rect.cast().into();
-        let mut clip_path = rect.to_path(0.1);
-        clip_path.apply_affine(transform.cast().into());
         let blend_mode = peniko::Compose::Clear;
+        self.ctx.set_transform(transform.cast().into());
         self.ctx.push_layer(
-            Some(&clip_path.to_path(0.1)),
+            Some(&rect.to_path(0.1)),
             Some(blend_mode.into()),
             None,
             None,
@@ -242,7 +241,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
 
     fn draw_surface(
         &mut self,
-        mut surface: Self::SourceSurface,
+        surface: Self::SourceSurface,
         dest: Rect<f64>,
         source: Rect<f64>,
         filter: Filter,
@@ -250,12 +249,6 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        let scale_up = dest.size.width > source.size.width || dest.size.height > source.size.height;
-        if composition_options.alpha != 1.0 {
-            Arc::get_mut(&mut surface)
-                .expect("surface should be owned")
-                .multiply_alpha((composition_options.alpha * 255.0) as u8);
-        }
         self.with_composition(composition_options.composition_operation, move |self_| {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_paint(vello_cpu::Image {
@@ -263,13 +256,8 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                 sampler: peniko::ImageSampler {
                     x_extend: peniko::Extend::Pad,
                     y_extend: peniko::Extend::Pad,
-                    // we should only do bicubic when scaling up
-                    quality: if scale_up {
-                        filter.convert()
-                    } else {
-                        peniko::ImageQuality::Low
-                    },
-                    alpha: 1.0,
+                    quality: filter.convert(),
+                    alpha: composition_options.alpha as f32,
                 },
             });
             self_.ctx.set_paint_transform(
@@ -343,7 +331,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                     let Some(font) = font_cache.get(identifier) else {
                         return;
                     };
-                    self_
+                    if let Err(error) = self_
                         .ctx
                         .glyph_run(&mut self_.resources, font)
                         .font_size(text_run.pt_size)
@@ -353,7 +341,10 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                                 x: glyph_and_position.point.x,
                                 y: glyph_and_position.point.y,
                             },
-                        ));
+                        ))
+                    {
+                        log::warn!("Failed to render glyph on fillText: {error:?}");
+                    };
                 });
             }
         })
@@ -450,7 +441,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                     let Some(font) = font_cache.get(identifier) else {
                         return;
                     };
-                    self_
+                    if let Err(error) = self_
                         .ctx
                         .glyph_run(&mut self_.resources, font)
                         .font_size(text_run.pt_size)
@@ -460,7 +451,10 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                                 x: glyph_and_position.point.x,
                                 y: glyph_and_position.point.y,
                             },
-                        ));
+                        ))
+                    {
+                        log::warn!("Failed to render glyph on strokeText: {error:?}");
+                    };
                 });
             }
         })
@@ -511,9 +505,12 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
     fn surface(&mut self) -> Self::SourceSurface {
         self.pixmap(); // sync pixmap
         Arc::new(vello_cpu::Pixmap::from_parts(
-            self.pixmap.clone().take(),
+            self.pixmap
+                .clone()
+                .take_rgba8(peniko::ImageAlphaType::AlphaPremultiplied),
             self.pixmap.width(),
             self.pixmap.height(),
+            vello_cpu::PixelMetadata::new(peniko::ImageAlphaType::AlphaPremultiplied, true),
         ))
     }
 
@@ -524,6 +521,8 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
 
 fn snapshot_as_pixmap(mut snapshot: Snapshot) -> Arc<vello_cpu::Pixmap> {
     let size = snapshot.size().cast();
+    let may_have_transparency = snapshot.alpha_mode() != SnapshotAlphaMode::Opaque;
+
     snapshot.transform(
         SnapshotAlphaMode::Transparent {
             premultiplied: true,
@@ -532,9 +531,13 @@ fn snapshot_as_pixmap(mut snapshot: Snapshot) -> Arc<vello_cpu::Pixmap> {
     );
 
     Arc::new(vello_cpu::Pixmap::from_parts(
-        bytemuck::cast_vec(snapshot.into()),
+        snapshot.into(),
         size.width,
         size.height,
+        vello_cpu::PixelMetadata::new(
+            peniko::ImageAlphaType::AlphaPremultiplied,
+            may_have_transparency,
+        ),
     ))
 }
 
@@ -604,7 +607,8 @@ fn paint(style: FillOrStrokeStyle, alpha: f64) -> vello_cpu::PaintType {
                     vello_cpu::ImageSource::Pixmap(pixmap) => Arc::get_mut(pixmap)
                         .expect("pixmap should not be shared with anyone at this point")
                         .multiply_alpha((alpha * 255.0) as u8),
-                    vello_cpu::ImageSource::OpaqueId { .. } => unimplemented!(),
+                    vello_cpu::ImageSource::Atlas(_) => unimplemented!(),
+                    vello_cpu::ImageSource::ExternalTexture { .. } => unimplemented!(),
                 };
                 vello_cpu::PaintType::Image(image)
             },

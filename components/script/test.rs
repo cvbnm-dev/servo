@@ -102,9 +102,52 @@ pub mod encoding_detection {
 
 pub mod unminify {
     pub use crate::dom::html::htmlscriptelement::substitute_with_local_script;
-    pub use crate::unminify::create_output_file;
+    pub use crate::unminify::create_output_file_in_directory;
 }
 
 pub mod console {
     pub use crate::dom::console::{ConsoleTable, TableRow};
+}
+
+#[cfg(feature = "webgl")]
+pub mod webgl {
+    pub use glow::{HALF_FLOAT, HALF_FLOAT_OES};
+    use servo_canvas_traits::webgl::WebGLSLVersion;
+    pub use servo_canvas_traits::webgl::{GlType, TexFormat, WebGLVersion};
+
+    use crate::dom::webgl::extensions::oestexturehalffloat::OESTextureHalfFloat;
+    use crate::dom::webgl::extensions::{WebGLExtension, WebGLExtensions};
+
+    /// Returns the data type an upload of `type_` sends to a GL context listing `gl_extensions`.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub fn effective_type(
+        webgl_version: WebGLVersion,
+        api_type: GlType,
+        gl_extensions: &str,
+        type_: u32,
+    ) -> u32 {
+        // Upload types do not depend on the GLSL version.
+        let glsl_version = WebGLSLVersion { major: 0, minor: 0 };
+        let extensions = WebGLExtensions::new(webgl_version, api_type, glsl_version);
+        extensions.init_once(|| gl_extensions.to_owned());
+        extensions.effective_type(type_)
+    }
+
+    /// Returns the internal format used when uploading `internal_format` with `type_` to a GL
+    /// context with the extensions listed in `gl_extensions` and OES_texture_half_float enabled.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub fn effective_half_float_internal_format(
+        webgl_version: WebGLVersion,
+        api_type: GlType,
+        gl_extensions: &str,
+        internal_format: TexFormat,
+        type_: u32,
+    ) -> TexFormat {
+        // Upload formats do not depend on the GLSL version.
+        let glsl_version = WebGLSLVersion { major: 0, minor: 0 };
+        let extensions = WebGLExtensions::new(webgl_version, api_type, glsl_version);
+        extensions.init_once(|| gl_extensions.to_owned());
+        OESTextureHalfFloat::enable(&extensions);
+        extensions.get_effective_tex_internal_format(internal_format, type_)
+    }
 }

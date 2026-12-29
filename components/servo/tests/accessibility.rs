@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use accesskit::Role::{self, GenericContainer};
-use accesskit::{Action, ActionRequest, Affine, NodeId, Rect, TreeId, TreeUpdate};
+use accesskit::{Action, ActionRequest, Affine, NodeId, Rect, Role, TreeId, TreeUpdate};
 use accesskit_consumer::TreeChangeHandler;
+use dpi::PhysicalSize;
 use euclid::Scale;
 use servo::{
     DiagnosticsLoggingOption, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, NamedKey, Opts,
@@ -26,15 +26,15 @@ use crate::common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
 struct NoOpChangeHandler;
 
 impl TreeChangeHandler for NoOpChangeHandler {
-    fn node_added(&mut self, _: &accesskit_consumer::Node) {}
-    fn node_updated(&mut self, _: &accesskit_consumer::Node, _: &accesskit_consumer::Node) {}
+    fn node_added(&mut self, _: &accesskit_consumer::NodeRef) {}
+    fn node_updated(&mut self, _: &accesskit_consumer::NodeRef, _: &accesskit_consumer::NodeRef) {}
     fn focus_moved(
         &mut self,
-        _: Option<&accesskit_consumer::Node>,
-        _: Option<&accesskit_consumer::Node>,
+        _: Option<&accesskit_consumer::NodeRef>,
+        _: Option<&accesskit_consumer::NodeRef>,
     ) {
     }
-    fn node_removed(&mut self, _: &accesskit_consumer::Node) {}
+    fn node_removed(&mut self, _: &accesskit_consumer::NodeRef) {}
 }
 
 #[test]
@@ -191,19 +191,19 @@ fn test_accessibility_basic_mapping() {
     }
 
     let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url.as_str());
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let body = assert_tree_structure_and_get_body_node(&tree);
 
-    assert_eq!(root.children().len(), element_role_pairs.len());
-    for child in root.children() {
+    assert_eq!(body.children().len(), element_role_pairs.len());
+    for child in body.children() {
         let Some((tag, role)) = element_role_pairs.pop_front() else {
-            panic!("Number of children of root node should match number of tag/role pairs");
+            panic!("Number of children of body node should match number of tag/role pairs");
         };
         assert_eq!(child.data().html_tag(), Some(tag));
         assert_eq!(child.role(), role);
     }
     assert!(
         element_role_pairs.is_empty(),
-        "Number of children of root node should match number of tag/role pairs"
+        "Number of children of body node should match number of tag/role pairs"
     );
 }
 
@@ -211,23 +211,88 @@ fn test_accessibility_basic_mapping() {
 fn test_accessibility_basic_role_from_attribute() {
     let url = "data:text/html,<!DOCTYPE html><div role='blockquote'></div>";
     let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let first_child = root
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let first_child = body
         .children()
         .next()
-        .expect("Root web area should have at least one child.");
+        .expect("Body node should have at least one child.");
     assert_eq!(first_child.role(), Role::Blockquote);
+}
+
+#[test]
+fn test_accessibility_html_id_from_attribute() {
+    let url = "data:text/html,<!DOCTYPE html>\
+               <div id='div-id'></div>\
+               <h1 id='heading-id'>Servo</h1>\
+               <p>No id</p>\
+               <div id=''>Empty id</div>";
+    let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
+    assert_eq!(children.len(), 4);
+    assert_eq!(children[0].data().html_id(), Some("div-id"));
+    assert_eq!(children[1].data().html_id(), Some("heading-id"));
+    assert_eq!(children[2].data().html_id(), None);
+    // An empty id must be treated the same as no ID.
+    assert_eq!(children[3].data().html_id(), None);
+}
+
+#[test]
+fn test_accessibility_html_id_mutations() {
+    let url = "data:text/html,<!DOCTYPE html>\
+               <div id='div1'></div>\
+               <h1 id='h1'>This is an h1</h1>\
+               <p id='p1'></p>\
+               <span></span>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
+    assert_eq!(children.len(), 4);
+    assert_eq!(children[0].data().html_id(), Some("div1"));
+    assert_eq!(children[1].data().html_id(), Some("h1"));
+    assert_eq!(children[2].data().html_id(), Some("p1"));
+    assert_eq!(children[3].data().html_id(), None);
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "div1.id = 'div-new-id';\
+        h1.removeAttribute('id');\
+        p1.id = '';\
+        document.querySelector('span').id = 'span-id';",
+    );
+
+    let update = expect_single_update(&servo_test, delegate);
+    assert_eq!(update.nodes.len(), 4);
+    let div = find_node_matching(&update, |_id, node| node.html_tag() == Some("div"));
+    assert_eq!(div.html_id(), Some("div-new-id"));
+    let heading = find_node_matching(&update, |_id, node| node.html_tag() == Some("h1"));
+    assert_eq!(heading.html_id(), None);
+    let paragraph = find_node_matching(&update, |_id, node| node.html_tag() == Some("p"));
+    assert_eq!(paragraph.html_id(), None);
+    let span = find_node_matching(&update, |_id, node| node.html_tag() == Some("span"));
+    assert_eq!(span.html_id(), Some("span-id"));
+    tree.update_and_process_changes(update, &mut NoOpChangeHandler);
+
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
+    assert_eq!(children.len(), 4);
+    assert_eq!(children[0].data().html_id(), Some("div-new-id"));
+    assert_eq!(children[1].data().html_id(), None);
+    assert_eq!(children[2].data().html_id(), None);
+    assert_eq!(children[3].data().html_id(), Some("span-id"));
 }
 
 #[test]
 fn test_accessibility_basic_name_from_contents() {
     let url = "data:text/html,<!DOCTYPE html><h1>Servo</h1>";
     let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let first_child = root
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let first_child = body
         .children()
         .next()
-        .expect("Root web area should have at least one child.");
+        .expect("Body node should have at least one child.");
     assert_eq!(first_child.role(), Role::Heading);
     assert_eq!(first_child.label(), Some("Servo".to_owned()));
 }
@@ -240,13 +305,13 @@ fn test_accessibility_name_from_contents_subtree() {
                <span>web technologies</span> in <span>applications</span></span>.</h1>";
     let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let heading = root
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let heading = body
         .children()
         .next()
-        .expect("Root web area should have at least one child.");
+        .expect("Body node should have at least one child.");
     assert_eq!(heading.role(), Role::Heading);
-    let heading_children: Vec<accesskit_consumer::Node> = heading.children().collect();
+    let heading_children: Vec<_> = heading.children().collect();
     assert_eq!(heading_children.len(), 9);
     assert_eq!(
         heading.label(),
@@ -266,8 +331,8 @@ fn test_accessibility_basic_mutation() {
                <h2 id='h2'>This is an h2</h2>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<_> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 2);
     let h1 = children[0];
     assert_eq!(h1.label(), Some("This is an h1".to_owned()));
@@ -284,15 +349,71 @@ fn test_accessibility_basic_mutation() {
     // The `<html>` element is also re-sent, because removing the `<h2>` made the document shorter
     // and therefore changed its bounds.
     assert_eq!(update.nodes.len(), 2);
-    let root_web_area = find_node_with_role(&update, Role::RootWebArea);
-    assert_eq!(root_web_area.children().len(), 1);
+    let body = find_body_node_in_update(&update);
+    assert_eq!(body.children().len(), 1);
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<_> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 1);
     let h1 = children[0];
     assert_eq!(h1.label(), Some("This is an h1".to_owned()));
+}
+
+#[test]
+fn test_accessibility_after_document_element_replaced() {
+    let url = "data:text/html,<!DOCTYPE html><h1>before</h1>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].role(), Role::Heading);
+    assert_eq!(children[0].label(), Some("before".to_owned()));
+
+    // Replace the `documentElement` with a new one. The nodes from the old subtree
+    // must be removed from the accessibility tree, which is checked by assertions
+    // in `AccessibilityTree::drop_removed_nodes`, and the tree should reflect the
+    // new contents.
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "let html = document.createElement('html');\
+         html.innerHTML = '<body><h2>after</h2></body>';\
+         document.replaceChild(html, document.documentElement);",
+    );
+    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 1);
+
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].role(), Role::Heading);
+    assert_eq!(children[0].label(), Some("after".to_owned()));
+}
+
+#[test]
+fn test_accessibility_after_document_element_removed() {
+    let url = "data:text/html,<!DOCTYPE html><h1>before remove</h1>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].label(), Some("before remove".to_owned()));
+
+    // Remove the `documentElement` without replacing it. The nodes from the old subtree
+    // must be removed from the accessibility tree, which is checked by assertions
+    // in `AccessibilityTree::drop_removed_nodes`, and the tree should contain only
+    // an empty RootWebArea node.
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.documentElement.remove();",
+    );
+    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 1);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    assert_eq!(root.children().count(), 0);
 }
 
 #[test]
@@ -304,8 +425,8 @@ fn test_accessibility_with_mutation_move_nodes() {
                <div id='div2'></div>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 4);
     let div1 = children[0];
     let h1 = children[1];
@@ -327,18 +448,23 @@ fn test_accessibility_with_mutation_move_nodes() {
 
     let update = expect_single_update(&servo_test, delegate);
     assert_eq!(update.nodes.len(), 3);
-    assert_eq!(update.nodes[0].1.role(), Role::GenericContainer);
-    assert_eq!(update.nodes[0].1.children().len(), 1);
-    assert_eq!(update.nodes[1].1.role(), Role::GenericContainer);
-    assert_eq!(update.nodes[1].1.children().len(), 1);
-    assert_eq!(update.nodes[2].1.role(), Role::RootWebArea);
-    assert_eq!(update.nodes[2].1.children().len(), 2);
+    let divs: Vec<_> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.html_tag() == Some("div"))
+        .collect();
+    assert_eq!(divs.len(), 2);
+    for (_, div) in divs {
+        assert_eq!(div.children().len(), 1);
+    }
+    let body = find_body_node_in_update(&update);
+    assert_eq!(body.children().len(), 2);
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    assert_eq!(root.children().count(), 2);
-    let div1 = root.children().nth(0).unwrap();
-    let div2 = root.children().nth(1).unwrap();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    assert_eq!(body.children().count(), 2);
+    let div1 = body.children().nth(0).unwrap();
+    let div2 = body.children().nth(1).unwrap();
     assert_eq!(div1.children().count(), 1);
     assert_eq!(div2.children().count(), 1);
     let h1 = div1.children().nth(0).unwrap();
@@ -355,8 +481,8 @@ fn test_accessibility_text_change() {
                <h1 id='h1'>This is an h1</h1>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 1);
     let h1 = children[0];
     assert_eq!(h1.role(), Role::Heading);
@@ -373,8 +499,9 @@ fn test_accessibility_text_change() {
     let heading = find_node_with_role(&update, Role::Heading);
     assert_eq!(heading.children().len(), 1);
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 1);
     let h1 = children[0];
     assert_eq!(h1.role(), Role::Heading);
@@ -392,8 +519,8 @@ fn test_accessibility_role_mutations() {
         <main id='main' role='status'>Main</main>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 3);
     let div = children[0];
     assert_eq!(
@@ -442,8 +569,8 @@ fn test_accessibility_role_mutations() {
         "<aside> should use the explicit role instead of the implicit role"
     );
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 3);
     assert_eq!(children[0].role(), Role::Blockquote);
     assert_eq!(children[1].role(), Role::GenericContainer);
@@ -462,8 +589,8 @@ fn test_accessibility_partial_subtree_move_and_delete() {
                <article id='article'><h2 id='h2'>This is an h2</h2></article>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 2);
     let header = children[0];
     assert_eq!(header.role(), Role::Banner);
@@ -487,12 +614,12 @@ fn test_accessibility_partial_subtree_move_and_delete() {
          header.remove();",
     );
 
-    let root = apply_single_update(&servo_test, delegate, &mut tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = apply_single_update_and_get_body_node(&servo_test, delegate, &mut tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 1);
     let article = children[0];
     assert_eq!(article.role(), Role::Article);
-    let children: Vec<accesskit_consumer::Node> = article.children().collect();
+    let children: Vec<_> = article.children().collect();
     assert_eq!(children.len(), 3);
     let h1 = children[0];
     assert_eq!(h1.role(), Role::Heading);
@@ -510,8 +637,8 @@ fn test_accessibility_children_of_heading_change() {
                <h2>Activating accessibility for a <code>WebView</code></h2>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 1);
     let heading = children[0];
     assert_eq!(heading.role(), Role::Heading);
@@ -522,7 +649,7 @@ fn test_accessibility_children_of_heading_change() {
     let heading_children: Vec<_> = heading.children().collect();
     assert_eq!(heading_children.len(), 2);
     assert_eq!(heading_children[0].role(), Role::TextRun);
-    assert_eq!(heading_children[1].role(), Role::GenericContainer);
+    assert_eq!(heading_children[1].role(), Role::Code);
 
     let _ = evaluate_javascript(
         &servo_test,
@@ -530,8 +657,8 @@ fn test_accessibility_children_of_heading_change() {
         "document.querySelector('code').remove();",
     );
 
-    let root = apply_single_update(&servo_test, delegate, &mut tree);
-    let heading = find_first_matching_node(root, |node| node.role() == Role::Heading)
+    let body = apply_single_update_and_get_body_node(&servo_test, delegate, &mut tree);
+    let heading = find_first_matching_node(body, |node| node.role() == Role::Heading)
         .expect("Heading should still be in the tree");
     assert_eq!(
         heading.label(),
@@ -545,8 +672,8 @@ fn test_accessibility_descendants_of_heading_change() {
                <h1>We really <em>really <strong>really</strong></em> like owls</h1>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 1);
     let heading = children[0];
     assert_eq!(heading.role(), Role::Heading);
@@ -557,7 +684,7 @@ fn test_accessibility_descendants_of_heading_change() {
     let heading_children: Vec<_> = heading.children().collect();
     assert_eq!(heading_children.len(), 3);
     assert_eq!(heading_children[0].role(), Role::TextRun);
-    assert_eq!(heading_children[1].role(), Role::GenericContainer);
+    assert_eq!(heading_children[1].role(), Role::Emphasis);
     assert_eq!(heading_children[2].role(), Role::TextRun);
 
     let em = heading_children[1];
@@ -569,8 +696,8 @@ fn test_accessibility_descendants_of_heading_change() {
         "document.querySelector('strong').remove();",
     );
 
-    let root = apply_single_update(&servo_test, delegate, &mut tree);
-    let heading = find_first_matching_node(root, |node| node.role() == Role::Heading)
+    let body = apply_single_update_and_get_body_node(&servo_test, delegate, &mut tree);
+    let heading = find_first_matching_node(body, |node| node.role() == Role::Heading)
         .expect("Heading should still be in the tree");
     assert_eq!(
         heading.label(),
@@ -599,10 +726,16 @@ fn test_accessibility_bounds() {
     );
 
     let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let div = root
+    assert_rect_eq(
+        root.raw_bounds().expect("RootWebArea should have bounds"),
+        Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE, TEST_VIEWPORT_SIZE),
+    );
+
+    let body = find_body_node_for_root_web_area(root);
+    let div = body
         .children()
         .next()
-        .expect("Root web area should have at least one child.");
+        .expect("Body node should have at least one child.");
     assert_eq!(div.data().html_tag(), Some("div"));
 
     // No transforms between div and container; bounds are viewport-relative CSS pixels
@@ -621,7 +754,9 @@ fn test_accessibility_webview_bounds_updated_after_hidpi_change() {
 
     webview.set_hidpi_scale_factor(Scale::new(2.0));
 
-    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 1);
+    // There are two tree updates - one for the change in the WebView's scale & bounds
+    // and another for the grafted tree after the layout viewport size changes.
+    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 2);
 
     let scroll_view =
         find_first_matching_node(tree.state().root(), |node| node.role() == Role::ScrollView)
@@ -632,6 +767,42 @@ fn test_accessibility_webview_bounds_updated_after_hidpi_change() {
             .expect("WebView node should have bounds"),
         Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE / 2.0, TEST_VIEWPORT_SIZE / 2.0),
     );
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    assert_rect_eq(
+        root.raw_bounds().expect("RootWebArea should have bounds"),
+        Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE / 2.0, TEST_VIEWPORT_SIZE / 2.0),
+    );
+    assert_rect_eq(
+        root.bounding_box()
+            .expect("RootWebArea should have a bounding box"),
+        Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE, TEST_VIEWPORT_SIZE),
+    );
+}
+
+#[test]
+fn test_accessibility_root_web_area_bounds_updated_after_resize() {
+    let url = "data:text/html,<!DOCTYPE html><div style='width:100px;height:100px'></div>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    assert_rect_eq(
+        root.raw_bounds().expect("RootWebArea should have bounds"),
+        Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE, TEST_VIEWPORT_SIZE),
+    );
+
+    webview.resize(PhysicalSize::new(600, 400));
+
+    // There are two tree updates - one for the change in the WebView's bounds
+    // and another for the grafted tree after the layout viewport size changes.
+    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 2);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    assert_rect_eq(
+        root.raw_bounds()
+            .expect("RootWebArea should have bounds after resize"),
+        Rect::new(0.0, 0.0, 600.0, 400.0),
+    );
 }
 
 #[test]
@@ -641,11 +812,11 @@ fn test_accessibility_text_run_bounds() {
                width:300px;height:40px'>Servo</h1>";
     let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let heading = root
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let heading = body
         .children()
         .next()
-        .expect("Root web area should have at least one child.");
+        .expect("Body node should have at least one child.");
     assert_eq!(heading.role(), Role::Heading);
     assert_rect_eq(
         heading.raw_bounds().expect("heading should have bounds"),
@@ -672,11 +843,11 @@ fn test_accessibility_bounds_omitted_for_display_contents() {
                <span style='display:contents'>hello</span></div>";
     let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let div = root
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let div = body
         .children()
         .next()
-        .expect("Root web area should have at least one child.");
+        .expect("Body node should have at least one child.");
     assert_rect_eq(
         div.raw_bounds().expect("div should have bounds"),
         Rect::new(0.0, 0.0, 200.0, 30.0),
@@ -686,7 +857,7 @@ fn test_accessibility_bounds_omitted_for_display_contents() {
     // computed for it yet. Other engines (Blink, WebKit, Gecko) compute its bounds as the union of
     // the bounding boxes of its rendered descendants. This test demonstrates the current
     // behaviour; flip these assertions once that is implemented. See #47163.
-    let span = find_first_matching_node(root, |node| node.data().html_tag() == Some("span"))
+    let span = find_first_matching_node(body, |node| node.data().html_tag() == Some("span"))
         .expect("Document should contain the `display: contents` span");
     assert!(
         span.raw_bounds().is_none(),
@@ -730,8 +901,8 @@ fn test_accessibility_bounds_updated_after_relayout() {
                width:100px;height:50px'></div>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let div = root.children().next().expect("Should have a div child");
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let div = body.children().next().expect("Should have a div child");
     let div_id = div.locate().0; // Maps to layout's NodeId
     assert_rect_eq(
         div.raw_bounds().expect("div should have bounds"),
@@ -754,8 +925,8 @@ fn test_accessibility_bounds_updated_after_relayout() {
     assert_rect_eq(updated_node.bounds().expect("div have bounds"), expected);
 
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let div = root.children().next().expect("Should have a div child");
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let div = body.children().next().expect("Should have a div child");
     assert_rect_eq(div.raw_bounds().expect("div should have bounds"), expected);
 }
 
@@ -870,8 +1041,8 @@ fn test_accessibility_unchanged_bounds_are_not_resent() {
                width:10px;height:10px'></footer>";
     let (servo_test, delegate, webview, tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 2);
     let (node_a, node_b) = (children[0], children[1]);
     assert_rect_eq(
@@ -914,12 +1085,12 @@ fn test_accessibility_bounds_are_computed_for_inline_elements() {
     );
     assert!(heading.has_bounds());
 
-    let em = find_first_matching_node(heading, |node| node.role() == GenericContainer)
-        .expect("Heading should have one GenericContainer child");
+    let em = find_first_matching_node(heading, |node| node.role() == Role::Emphasis)
+        .expect("Heading should have one Emphasis child");
     assert!(em.has_bounds());
 
-    let strong = find_first_matching_node(em, |node| node.role() == GenericContainer)
-        .expect("<em> should have one GenericContainer child");
+    let strong = find_first_matching_node(em, |node| node.role() == Role::Strong)
+        .expect("<em> should have one Strong child");
     assert!(strong.has_bounds());
 }
 
@@ -935,8 +1106,8 @@ fn test_accessibility_update_failed_layout_from_layout_root() {
                                      width:10px;height:10px'></footer>";
     let (servo_test, delegate, webview, tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 2);
     let (node_a, node_c) = (children[0], children[1]);
     assert_rect_eq(
@@ -995,7 +1166,18 @@ fn test_accessibility_bounds_changed_by_sibling() {
 
     let (servo_test, delegate, webview, tree) = build_webview_and_tree(url);
     let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    // The RootWebArea's bounds must match the viewport.
+    assert_rect_eq(
+        root.raw_bounds().expect("RootWebArea should have bounds"),
+        Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE, TEST_VIEWPORT_SIZE),
+    );
+
+    let body = find_body_node_for_root_web_area(root);
+    assert_rect_eq(
+        body.raw_bounds().expect("body should have bounds"),
+        Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE, 200.0),
+    );
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 2);
     let (main, footer) = (children[0], children[1]);
     assert_rect_eq(
@@ -1012,6 +1194,20 @@ fn test_accessibility_bounds_changed_by_sibling() {
     let _ = evaluate_javascript(&servo_test, webview.clone(), "main.style.height = '200px';");
 
     let update = expect_single_update(&servo_test, delegate.clone());
+
+    assert!(
+        !update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::RootWebArea),
+        "RootWebArea bounds should not change when only page content height changes"
+    );
+
+    let body = find_body_node_in_update(&update);
+    assert_rect_eq(
+        body.bounds().expect("body should have bounds after update"),
+        Rect::new(0.0, 0.0, TEST_VIEWPORT_SIZE, 300.0),
+    );
 
     let main = find_node_matching(&update, |&id, _node| id == main_id);
     let main_bounds = main.bounds().expect("main should have bounds after update");
@@ -1036,8 +1232,8 @@ fn test_accessibility_layout_root_node_also_changed() {
                                      width:10px;height:10px'></footer>";
 
     let (servo_test, delegate, webview, tree) = build_webview_and_tree(url);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 2);
     let (node_a, node_b) = (children[0], children[1]);
     assert_rect_eq(
@@ -1051,7 +1247,7 @@ fn test_accessibility_layout_root_node_also_changed() {
         Rect::new(100.0, 100.0, 110.0, 110.0),
     );
 
-    let node_a_children: Vec<accesskit_consumer::Node> = node_a.children().collect();
+    let node_a_children: Vec<_> = node_a.children().collect();
     assert_eq!(node_a_children.len(), 1);
     let node_c = node_a_children[0];
     assert_rect_eq(
@@ -1198,7 +1394,7 @@ fn test_accessibility_display_none_change_scroll() {
         Rect::new(0.0, 0.0, 1000.0, 50.0),
     );
 
-    let div = find_first_matching_node(root, |node| node.role() == Role::GenericContainer)
+    let div = find_first_matching_node(root, |node| node.data().html_tag() == Some("div"))
         .expect("Document should contain a div");
     let div_id = div.locate().0;
 
@@ -1433,8 +1629,8 @@ fn test_accessibility_click_link() {
                <a id='link' href='data:text/html,just%20a%20text%20node'>this is a link</a>";
     let (servo_test, delegate, _webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     assert_eq!(children.len(), 1);
     let link = children[0];
     assert_eq!(link.role(), Role::Link);
@@ -1454,8 +1650,8 @@ fn test_accessibility_click_link() {
 
     // Graft node, new pipeline, focus graft node.
     update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 3);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let children: Vec<_> = body.children().collect();
     let text = children[0];
     assert_eq!(text.role(), Role::TextRun);
     assert_eq!(text.value(), Some("just a text node".to_owned()));
@@ -1478,9 +1674,9 @@ fn test_accessibility_focus_moves() {
 
     let focused_node = tree.state().focus().expect("Should be a focused node");
     assert_eq!(
-        focused_node.data().html_tag(),
-        Some("html"),
-        "Focus is on document root node on initial page load"
+        focused_node.role(),
+        Role::RootWebArea,
+        "Focus is on the document node on initial page load"
     );
 
     press_tab_key(&webview);
@@ -1517,9 +1713,9 @@ fn test_accessibility_focus_moves() {
 
     let focused_node = tree.state().focus().expect("Should be a focused node");
     assert_eq!(
-        focused_node.data().html_tag(),
-        Some("html"),
-        "Focus is back on document root node after clicking skip link"
+        focused_node.role(),
+        Role::RootWebArea,
+        "Focus is back on the document node after clicking skip link"
     );
 
     press_tab_key(&webview);
@@ -1569,8 +1765,8 @@ fn test_accessibility_only_irrelevant_whitespace_hidden_static() {
                ";
     let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let root_children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let root_children: Vec<_> = body.children().collect();
     // <a>, space, <nav>, space, <footer>
     assert_eq!(root_children.len(), 5);
     let whitespace = root_children[1];
@@ -1656,8 +1852,8 @@ fn test_accessibility_only_irrelevant_whitespace_hidden_mutation() {
                </main>";
     let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
 
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
-    let root_children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let root_children: Vec<_> = body.children().collect();
     // <nav>, space, <main>
     assert_eq!(root_children.len(), 3);
     let root_whitespace = root_children[1];
@@ -1670,7 +1866,7 @@ fn test_accessibility_only_irrelevant_whitespace_hidden_mutation() {
 
     let nav = root_children[0];
     assert_eq!(nav.role(), Role::Navigation);
-    let nav_children: Vec<accesskit_consumer::Node> = nav.children().collect();
+    let nav_children: Vec<_> = nav.children().collect();
     // space, <a>, space, <a>, space
     assert_eq!(nav_children.len(), 5);
 
@@ -1704,7 +1900,7 @@ fn test_accessibility_only_irrelevant_whitespace_hidden_mutation() {
 
     let news = nav_children[1];
     assert_eq!(news.label(), Some("News and updates".to_owned()));
-    let news_children: Vec<accesskit_consumer::Node> = news.children().collect();
+    let news_children: Vec<_> = news.children().collect();
     // <span>, space, <span>
     assert_eq!(news_children.len(), 3);
     let news_span = news_children[0];
@@ -1732,15 +1928,15 @@ fn test_accessibility_only_irrelevant_whitespace_hidden_mutation() {
 
     let update = expect_single_update(&servo_test, delegate.clone());
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let body = assert_tree_structure_and_get_body_node(&tree);
 
-    let root_children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let root_children: Vec<_> = body.children().collect();
     let nav = root_children[0];
-    let nav_children: Vec<accesskit_consumer::Node> = nav.children().collect();
+    let nav_children: Vec<_> = nav.children().collect();
     let news = nav_children[1];
     assert_eq!(news.label(), Some("News and updates".to_owned()));
 
-    let news_children: Vec<accesskit_consumer::Node> = news.children().collect();
+    let news_children: Vec<_> = news.children().collect();
     assert_eq!(news_children.len(), 3);
     let news_span = news_children[0];
     let news_text = news_span
@@ -1766,15 +1962,15 @@ fn test_accessibility_only_irrelevant_whitespace_hidden_mutation() {
     );
     let update = expect_single_update(&servo_test, delegate);
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
-    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let body = assert_tree_structure_and_get_body_node(&tree);
 
-    let root_children: Vec<accesskit_consumer::Node> = root.children().collect();
+    let root_children: Vec<_> = body.children().collect();
     let nav = root_children[0];
-    let nav_children: Vec<accesskit_consumer::Node> = nav.children().collect();
+    let nav_children: Vec<_> = nav.children().collect();
     let news = nav_children[1];
     assert_eq!(news.label(), Some("News  and updates".to_owned()));
 
-    let news_children: Vec<accesskit_consumer::Node> = news.children().collect();
+    let news_children: Vec<_> = news.children().collect();
     assert_eq!(news_children.len(), 3);
     let news_span = news_children[0];
     let news_text = news_span
@@ -1791,6 +1987,300 @@ fn test_accessibility_only_irrelevant_whitespace_hidden_mutation() {
         news_whitespace.is_hidden(),
         false,
         "Whitespace betwen \"News \" and \"and updates\" is not hidden."
+    );
+}
+
+#[test]
+fn test_accessibility_heading_levels() {
+    // TODO: This would be better as a WPT test, but that's blocked on either the "Accessibility
+    // Properties" WebDriver API (being experimentally prototyped in Chrome/Firefox at time of
+    // writing), or being able to run AAMTests (#43993).
+    let url = "data:text/html,<!DOCTYPE html>\
+               <h1>Heading 1</h1>\
+               <h2>Heading 2</h2>\
+               <h3>Heading 3</h3>\
+               <h4>Heading 4</h4>\
+               <h5>Heading 5</h5>\
+               <h6>Heading 6</h6>";
+
+    let (_servo_test, _delegate, _webview, tree) = build_webview_and_tree(url);
+    let body = assert_tree_structure_and_get_body_node(&tree);
+
+    let headings: Vec<_> = body.children().collect();
+    for (heading, level) in headings.iter().zip(1usize..6usize) {
+        assert_eq!(heading.role(), Role::Heading);
+        assert_eq!(heading.level(), Some(level));
+    }
+}
+#[test]
+fn test_accessibility_focus_action() {
+    let url = "data:text/html,<!DOCTYPE html>\
+               <section>\
+                 <h2>Today's featured picture</h2>\
+                 <p>\
+                   The <a href='/Pacific_flying_fox'>Pacific flying fox</a> \
+                   (<i>Pteropus tonganus</i>) is a species of bat in the family Pteropodidae.\
+                 </p>\
+               </section>";
+
+    let (servo_test, delegate, _webview, mut tree) = build_webview_and_tree(url);
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+
+    let link = find_first_matching_node(root, |node| node.role() == Role::Link)
+        .expect("Should be exactly one Link");
+    assert_eq!(link.is_focused(), false);
+    assert_eq!(link.is_focusable(&accesskit_consumer::common_filter), true);
+
+    let (target_node, target_tree) = link.locate();
+    let request = ActionRequest {
+        action: Action::Focus,
+        target_tree,
+        target_node,
+        data: None,
+    };
+    servo_test.servo.forward_accessibility_action(request);
+
+    // The first update is a no-op; the second sets the new focused node.
+    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 2);
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let link = find_first_matching_node(root, |node| node.role() == Role::Link)
+        .expect("Should be at least one Link");
+    assert_eq!(link.is_focused(), true);
+
+    let heading = find_first_matching_node(root, |node| node.role() == Role::Heading)
+        .expect("Should be one Heading");
+    assert_eq!(heading.is_focused(), false);
+    assert_eq!(
+        heading.is_focusable(&accesskit_consumer::common_filter),
+        false
+    );
+
+    let (target_node, target_tree) = heading.locate();
+    let action = Action::Focus;
+    let request = ActionRequest {
+        action,
+        target_tree,
+        target_node,
+        data: None,
+    };
+    servo_test.servo.forward_accessibility_action(request);
+
+    // Just a no-op update ensuring the tree is up to date before attempting a focus action.
+    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 1);
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let heading = find_first_matching_node(root, |node| node.role() == Role::Heading)
+        .expect("Should be one Heading");
+
+    assert_eq!(heading.is_focused(), false);
+    assert_eq!(
+        heading.is_focusable(&accesskit_consumer::common_filter),
+        false
+    );
+
+    // Link should still be focused after attempting to focus the heading.
+    let link = find_first_matching_node(root, |node| node.role() == Role::Link)
+        .expect("Should be exactly one Link");
+    assert_eq!(link.is_focused(), true);
+}
+
+#[test]
+fn test_accessibility_scroll_into_view_action() {
+    let url = "data:text/html,<!DOCTYPE html>\
+               <body style='margin: 0'>\
+                 <main style='height: 2000px;'>\
+                   <h1 style='margin: 0;'>Servo</h1>\
+                 </main>\
+                 <div style='height: 2000px; width: 5000px;'>\
+                   <span style='display: inline-block; width: 2000px;'></span>\
+                   <a href='/coc'>Code of Conduct</a>\
+                   <span style='display: inline-block; width: 2000px;'></span>\
+                 </div>\
+               </body>";
+
+    let (servo_test, delegate, _webview, mut tree) = build_webview_and_tree(url);
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+
+    let link = find_first_matching_node(root, |node| node.role() == Role::Link)
+        .expect("Should be exactly one Link");
+
+    // Before scrolling, <main> is at the top of the viewport. The link is immediately below, pushed
+    // 2000px to the right by the preceding <span>.
+    let link_bounds = link.bounding_box().expect("Link should have bounds");
+    assert_approx_eq(link_bounds.min_y(), 2000.0, 0.5);
+    assert_approx_eq(link_bounds.min_x(), 2000.0, 0.5);
+
+    let (target_node, target_tree) = link.locate();
+    let action = Action::ScrollIntoView;
+    let request = ActionRequest {
+        action,
+        target_tree,
+        target_node,
+        data: None,
+    };
+    servo_test.servo.forward_accessibility_action(request);
+
+    // The first update is a no-op; the second updates the scroll offsets.
+    update_tree_after_min_updates(&servo_test, &delegate, &mut tree, 2);
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+
+    let link = find_first_matching_node(root, |node| node.role() == Role::Link)
+        .expect("Should be exactly one Link");
+
+    // After the link is scrolled into view, it's at the top right of the viewport.
+    let link_bounds = link.bounding_box().expect("Link should have bounds");
+    assert_approx_eq(link_bounds.min_y(), 0.0, 0.5);
+    assert_approx_eq(
+        link_bounds.max_x(),
+        servo_test.rendering_context.size().width as f64,
+        0.5,
+    );
+}
+
+#[test]
+fn test_aria_label_dynamic() {
+    let url = "data:text/html,<!DOCTYPE html>\
+               <h1>Heading 1</h1>\
+               <h2>Heading 2</h2>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let body = assert_tree_structure_and_get_body_node(&tree);
+    let headings: Vec<_> = body.children().collect();
+    let heading_1 = headings[0];
+    assert_eq!(heading_1.label(), Some("Heading 1".to_owned()));
+
+    let heading_2 = headings[1];
+    assert_eq!(heading_2.label(), Some("Heading 2".to_owned()));
+
+    // Override the name of Heading 2 using aria-label. (Leave Heading 1 alone to test tree
+    // integrity when label is unchanged during a tree update).
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.querySelector('h2').ariaLabel = 'Chapter 1'",
+    );
+    let update = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update, &mut NoOpChangeHandler);
+    let body = assert_tree_structure_and_get_body_node(&tree);
+
+    let headings: Vec<_> = body.children().collect();
+    let heading_1 = headings[0];
+    assert_eq!(heading_1.label(), Some("Heading 1".to_owned()));
+
+    let heading_2 = headings[1];
+    assert_eq!(heading_2.label(), Some("Chapter 1".to_owned()));
+
+    // Now set aria-label on Heading 1 to empty string.
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.querySelector('h1').ariaLabel = ''",
+    );
+    let update = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update, &mut NoOpChangeHandler);
+    let body = assert_tree_structure_and_get_body_node(&tree);
+
+    let headings: Vec<_> = body.children().collect();
+    let heading_1 = headings[0];
+    assert_eq!(heading_1.label(), Some("Heading 1".to_owned()));
+
+    let heading_2 = headings[1];
+    assert_eq!(heading_2.label(), Some("Chapter 1".to_owned()));
+
+    // Finally, remove `aria-label` on Heading 2
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.querySelector('h2').removeAttribute('aria-label')",
+    );
+    let update = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update, &mut NoOpChangeHandler);
+    let body = assert_tree_structure_and_get_body_node(&tree);
+
+    let headings: Vec<_> = body.children().collect();
+    let heading_1 = headings[0];
+    assert_eq!(heading_1.label(), Some("Heading 1".to_owned()));
+
+    let heading_2 = headings[1];
+    assert_eq!(heading_2.label(), Some("Heading 2".to_owned()));
+}
+
+#[test]
+fn test_selection_from_dom() {
+    let url = "data:text/html,<!DOCTYPE html>\
+               <h1 id=h1>\
+                 When the Times Darken (Bertolt Brecht)\
+               </h1>\
+               <p id=p>\
+                 When the times darken<br>\
+                 will there be singing even then?<br>\
+                 There will be singing even then.<br>\
+                 Of how the times darken.\
+               </p>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getSelection().setBaseAndExtent(h1, 0, p, 0);",
+    );
+
+    let update_after_initial_selection = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update_after_initial_selection, &mut NoOpChangeHandler);
+    let root_web_area = assert_tree_structure_and_get_root_web_area(&tree);
+
+    let selection = root_web_area
+        .text_selection()
+        .expect("Should have a text selection on the document root");
+    assert_eq!(selection.text(), "When the Times Darken (Bertolt Brecht)");
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getSelection().setBaseAndExtent(p.childNodes[2], 22, p.childNodes[4], 10);",
+    );
+
+    let update_after_text_selection = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update_after_text_selection, &mut NoOpChangeHandler);
+    let root_web_area = assert_tree_structure_and_get_root_web_area(&tree);
+
+    let selection = root_web_area
+        .text_selection()
+        .expect("Should have a text selection on the document root");
+    assert_eq!(selection.text(), "even then?\nThere will");
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getSelection().empty();",
+    );
+
+    let update_after_empty = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update_after_empty, &mut NoOpChangeHandler);
+    let root_web_area = assert_tree_structure_and_get_root_web_area(&tree);
+
+    let selection = root_web_area.text_selection();
+    assert!(selection.is_none());
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getSelection().setBaseAndExtent(document, 0, document, document.childNodes.length);",
+    );
+
+    let update_after_document_selection = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update_after_document_selection, &mut NoOpChangeHandler);
+    let root_web_area = assert_tree_structure_and_get_root_web_area(&tree);
+
+    let selection = root_web_area
+        .text_selection()
+        .expect("Should have a text selection on the document root");
+    assert_eq!(
+        selection.text(),
+        "When the Times Darken (Bertolt Brecht)\
+         When the times darken\n\
+         will there be singing even then?\n\
+         There will be singing even then.\n\
+         Of how the times darken."
     );
 }
 
@@ -1839,18 +2329,28 @@ fn assert_rect_eq(actual: Rect, expected: Rect) {
     );
 }
 
+#[track_caller]
+fn assert_approx_eq(actual: f64, expected: f64, epsilon: f64) {
+    let delta = (actual - expected).abs();
+    assert!(
+        delta <= epsilon,
+        "Δ {actual} vs {expected} ({delta}) > {epsilon}",
+    );
+}
+
 fn build_test() -> ServoTest {
-    let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.accessibility_enabled = true;
-        preferences.dom_servo_helpers_enabled = true;
-        preferences.expensive_accessibility_test_assertions_enabled = true;
+    ServoTest::new_with_builder(|builder| {
+        let preferences = Preferences {
+            accessibility_enabled: true,
+            dom_servo_helpers_enabled: true,
+            expensive_accessibility_test_assertions_enabled: true,
+            ..Preferences::default()
+        };
         let mut opts = Opts::default();
         opts.debug
             .toggle_option(DiagnosticsLoggingOption::AccessibilityTree, true);
         builder.preferences(preferences).opts(opts)
-    });
-    servo_test
+    })
 }
 
 fn build_webview_and_tree(
@@ -1901,14 +2401,14 @@ fn expect_single_update(servo_test: &ServoTest, delegate: Rc<WebViewDelegateImpl
     updates.pop().expect("Guaranteed by assert above")
 }
 
-fn apply_single_update<'tree>(
+fn apply_single_update_and_get_body_node<'tree>(
     servo_test: &ServoTest,
     delegate: Rc<WebViewDelegateImpl>,
     tree: &'tree mut accesskit_consumer::Tree,
-) -> accesskit_consumer::Node<'tree> {
+) -> accesskit_consumer::NodeRef<'tree> {
     let update = expect_single_update(servo_test, delegate);
     tree.update_and_process_changes(update, &mut NoOpChangeHandler);
-    assert_tree_structure_and_get_root_web_area(tree)
+    assert_tree_structure_and_get_body_node(tree)
 }
 
 fn build_tree(tree_updates: Vec<TreeUpdate>) -> accesskit_consumer::Tree {
@@ -1934,7 +2434,7 @@ fn build_tree(tree_updates: Vec<TreeUpdate>) -> accesskit_consumer::Tree {
 
     root_node.set_children(vec![graft_node_id]);
 
-    let root_tree = accesskit::Tree {
+    let root_tree = accesskit::TreeInfo {
         root: root_node_id,
         toolkit_name: None,
         toolkit_version: None,
@@ -1967,11 +2467,11 @@ fn build_tree(tree_updates: Vec<TreeUpdate>) -> accesskit_consumer::Tree {
 
 fn assert_tree_structure_and_get_root_web_area<'tree>(
     tree: &'tree accesskit_consumer::Tree,
-) -> accesskit_consumer::Node<'tree> {
+) -> accesskit_consumer::NodeRef<'tree> {
     let root_node = tree.state().root();
     let scroll_view = find_first_matching_node(root_node, |node| node.role() == Role::ScrollView)
         .expect("Tree should include a scroll view corresponding to the WebView.");
-    let scroll_view_children: Vec<accesskit_consumer::Node<'_>> = scroll_view.children().collect();
+    let scroll_view_children: Vec<_> = scroll_view.children().collect();
     assert_eq!(scroll_view_children.len(), 1);
     let graft_node = scroll_view_children[0];
     assert!(graft_node.is_graft());
@@ -1980,22 +2480,45 @@ fn assert_tree_structure_and_get_root_web_area<'tree>(
         .expect("Should have a RootWebArea")
 }
 
+fn assert_tree_structure_and_get_body_node(
+    tree: &accesskit_consumer::Tree,
+) -> accesskit_consumer::NodeRef<'_> {
+    let root_web_area = assert_tree_structure_and_get_root_web_area(tree);
+    find_body_node_for_root_web_area(root_web_area)
+}
+
+fn find_body_node_for_root_web_area(
+    root_web_area: accesskit_consumer::NodeRef,
+) -> accesskit_consumer::NodeRef {
+    find_first_matching_node(root_web_area, |node| node.data().html_tag() == Some("body"))
+        .expect("RootWebArea should have a node for the <body> element")
+}
+
+fn find_body_node_in_update(update: &TreeUpdate) -> &accesskit::Node {
+    update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.html_tag() == Some("body"))
+        .map(|(_, node)| node)
+        .expect("Update should have a node for the <body> element")
+}
+
 fn update_tree_after_min_updates(
     servo_test: &ServoTest,
     delegate: &Rc<WebViewDelegateImpl>,
     tree: &mut accesskit_consumer::Tree,
     min_updates: usize,
 ) {
-    let new_updates = wait_for_min_updates(&servo_test, delegate.clone(), min_updates);
+    let new_updates = wait_for_min_updates(servo_test, delegate.clone(), min_updates);
     for tree_update in new_updates {
         tree.update_and_process_changes(tree_update, &mut NoOpChangeHandler);
     }
 }
 
 fn find_first_matching_node(
-    root_node: accesskit_consumer::Node<'_>,
-    mut predicate: impl FnMut(&accesskit_consumer::Node) -> bool,
-) -> Option<accesskit_consumer::Node<'_>> {
+    root_node: accesskit_consumer::NodeRef,
+    mut predicate: impl FnMut(&accesskit_consumer::NodeRef) -> bool,
+) -> Option<accesskit_consumer::NodeRef> {
     let mut children = root_node.children().collect::<VecDeque<_>>();
     while let Some(candidate) = children.pop_front() {
         if predicate(&candidate) {
@@ -2009,9 +2532,9 @@ fn find_first_matching_node(
 }
 
 fn find_all_matching_nodes_in_tree_order(
-    root_node: accesskit_consumer::Node<'_>,
-    mut predicate: impl FnMut(&accesskit_consumer::Node) -> bool,
-) -> Vec<accesskit_consumer::Node<'_>> {
+    root_node: accesskit_consumer::NodeRef,
+    mut predicate: impl FnMut(&accesskit_consumer::NodeRef) -> bool,
+) -> Vec<accesskit_consumer::NodeRef> {
     let mut children = root_node.children().collect::<VecDeque<_>>();
     let mut result = vec![];
     while let Some(candidate) = children.pop_front() {

@@ -9,6 +9,7 @@ use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
+use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 
 use crate::dom::bindings::codegen::Bindings::HTMLOutputElementBinding::HTMLOutputElementMethods;
@@ -20,11 +21,11 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
+use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
 use crate::dom::nodelist::NodeList;
 use crate::dom::validation::Validatable;
-use crate::dom::validitystate::ValidityState;
+use crate::dom::validitystate::{ValidityState, ValidityStateData};
 
 #[dom_struct]
 pub(crate) struct HTMLOutputElement {
@@ -32,7 +33,7 @@ pub(crate) struct HTMLOutputElement {
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     default_value_override: DomRefCell<Option<TracedDOMString>>,
-    validity_state: MutNullableDom<ValidityState>,
+    validity_state: ValidityStateData,
 }
 
 impl HTMLOutputElement {
@@ -153,7 +154,7 @@ impl HTMLOutputElementMethods<crate::DomTypeHolder> for HTMLOutputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
-        self.validity_state(cx).set_custom_error_message(cx, error);
+        self.set_custom_error_message(cx, error);
     }
 }
 
@@ -182,6 +183,10 @@ impl FormControl for HTMLOutputElement {
         self.form_owner.get()
     }
 
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
+    }
+
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
@@ -196,16 +201,8 @@ impl Validatable for HTMLOutputElement {
         self.upcast()
     }
 
-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
-        self.validity_state
-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
-    }
-
-    fn satisfies_constraints(&self) -> bool {
-        let Some(validity_state) = self.validity_state.get() else {
-            return true;
-        };
-        validity_state.invalid_flags().is_empty()
+    fn validity_data(&self) -> &ValidityStateData {
+        &self.validity_state
     }
 
     fn is_instance_validatable(&self, _no_gc: &NoGC) -> bool {

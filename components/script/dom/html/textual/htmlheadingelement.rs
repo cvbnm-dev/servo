@@ -64,7 +64,9 @@ impl HTMLHeadingElement {
 }
 
 impl HTMLHeadingElementMethods<crate::DomTypeHolder> for HTMLHeadingElement {
-    // https://html.spec.whatwg.org/multipage/#htmlheadingelement
+    // https://html.spec.whatwg.org/multipage/#dom-hx-align
     make_getter!(Align, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-hx-align
     make_setter!(SetAlign, "align");
 }

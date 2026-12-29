@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use js::context::NoGC;
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
@@ -41,12 +42,14 @@ impl ScriptWindowProxies {
             .collect()
     }
 
-    pub(crate) fn insert(&self, id: BrowsingContextId, proxy: &WindowProxy) {
-        self.map.borrow_mut().insert(id, Dom::from_ref(proxy));
+    pub(crate) fn insert(&self, no_gc: &NoGC, id: BrowsingContextId, proxy: &WindowProxy) {
+        self.map
+            .safe_borrow_mut(no_gc)
+            .insert(id, Dom::from_ref(proxy));
     }
 
-    pub(crate) fn remove(&self, id: BrowsingContextId) {
-        self.map.borrow_mut().remove(&id);
+    pub(crate) fn remove(&self, no_gc: &NoGC, id: BrowsingContextId) {
+        self.map.safe_borrow_mut(no_gc).remove(&id);
     }
 
     // Get the browsing context for a pipeline that may exist in another
@@ -90,7 +93,7 @@ impl ScriptWindowProxies {
             opener,
             creator,
         );
-        self.insert(browsing_context_id, &window_proxy);
+        self.insert(cx, browsing_context_id, &window_proxy);
         Some(window_proxy)
     }
 
@@ -109,8 +112,9 @@ impl ScriptWindowProxies {
         browsing_context_id: BrowsingContextId,
         webview_id: WebViewId,
         parent_info: Option<PipelineId>,
-        iframe: Option<DomRoot<HTMLIFrameElement>>,
+        iframe: Option<&HTMLIFrameElement>,
         opener: Option<BrowsingContextId>,
+        pipeline_id: PipelineId,
     ) -> DomRoot<WindowProxy> {
         if let Some(window_proxy) = self.find_window_proxy(browsing_context_id) {
             // Note: we do not set the window to be the currently-active one,
@@ -142,12 +146,13 @@ impl ScriptWindowProxies {
             window,
             browsing_context_id,
             webview_id,
-            iframe.as_deref().map(Castable::upcast),
+            iframe.map(Castable::upcast),
             parent_browsing_context.as_deref(),
             opener,
             creator,
+            pipeline_id,
         );
-        self.insert(browsing_context_id, &window_proxy);
+        self.insert(cx, browsing_context_id, &window_proxy);
         window_proxy
     }
 

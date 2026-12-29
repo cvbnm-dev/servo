@@ -17,7 +17,7 @@ const TMP_FILE_SUFFIX: &str = "tmp";
 
 /// If there is any change in the fields of `FontList`, this value should be updated.
 /// Currently, the convention is to set it to current date in DDMMYYYY format.
-const CACHE_REVISION: &str = "_15102026";
+const CACHE_REVISION: &str = "_28112026";
 
 /// Checks if the font file has been cached on the disk. If no such file is found,
 /// or for whatever reason Servo fails to parse the file path, return false.
@@ -121,7 +121,7 @@ fn parse_file_path() -> Result<PathBuf, Box<dyn Error>> {
 /// Helper function to obtain the path to the directory where we'll eventually store our cache file in.
 fn get_directory() -> Result<PathBuf, Box<dyn Error>> {
     let base_dir = opts::get()
-        .config_dir
+        .cache_directory
         .clone()
         .ok_or("Failed to get config dir")?;
 

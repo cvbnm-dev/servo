@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bitflags::bitflags;
-use keyboard_types::{Code, CompositionEvent, Key, KeyState, Location, Modifiers};
+use keyboard_types::{Code, Key, KeyState, Location, Modifiers};
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,12 @@ static INPUT_EVENT_ID: AtomicUsize = AtomicUsize::new(0);
 impl InputEventId {
     fn new() -> Self {
         Self(INPUT_EVENT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl From<InputEventId> for u64 {
+    fn from(id: InputEventId) -> Self {
+        id.0 as u64
     }
 }
 
@@ -120,13 +126,16 @@ pub enum EditingAction {
     Backspace(EditingMotion),
     Clipboard(ClipboardAction),
     Delete,
-    EndComposition(String),
+    DeleteSurroundingBefore(usize),
+    DeleteSurroundingAfter(usize),
+    EndComposition,
     InsertCompositionText(String),
     InsertNewline,
     InsertParagraph,
     InsertText(String),
     MoveCursor(EditingDirection, EditingMotion, ModifySelection),
     SelectAll,
+    SetCompositionCursor(Option<(usize, usize)>),
     StartComposition,
 }
 
@@ -344,8 +353,15 @@ pub struct TouchEvent {
     pub pointer_type: TouchPointerType,
     /// cancelable default value is true, once the first move has been processed by script disable it.
     cancelable: bool,
-    /// Whether this `touchend` should generate the compatibility mouse events.
+    #[doc(hidden)]
+    // Whether this `touchend` should generate the compatibility mouse events.
     pub can_synthesize_mouse_events: bool,
+    #[doc(hidden)]
+    // Touch slop mechanism:
+    // Whether the `touchmove` must be withheld while
+    // the `pointermove` is still dispatched, unless touchstart was cancelled,
+    // which is tracked in `DocumentEventHandler.touchstart_canceled`.
+    pub suppress_touchmove: bool,
 }
 
 impl TouchEvent {
@@ -362,6 +378,7 @@ impl TouchEvent {
             pointer_type,
             cancelable: true,
             can_synthesize_mouse_events: false,
+            suppress_touchmove: false,
         }
     }
 
@@ -426,13 +443,31 @@ impl WheelEvent {
 /// The types of an input method event.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum ImeEvent {
-    /// See [CompositionEvent].
-    Composition(CompositionEvent),
-    /// The input method committed text. Note that this can be sent without
-    /// an active composition.
+    /// Update the composing text of the IME. The second parameter contains the UTF-8 byte offsets
+    /// of the start and end of the selection that should be highlighted, relative to the composing
+    /// text (the same value indicates a caret).
+    Update(String, Option<(usize, usize)>),
+    /// Commit the current state of the IME, ending the composition.
+    ///
+    /// Note that this can be sent without an active text composition, which treats it as a text
+    /// insertion.
     Commit(String),
-    /// The input method was dismissed.
+    /// Delete the given number of UTF-8 bytes before the start of the selection and after the end
+    /// of the selection, while leaving the selection itself untouched.
+    DeleteSurrounding { before: usize, after: usize },
+    /// The user dismissed the IME unilaterally.
     Dismissed,
+}
+
+impl ImeEvent {
+    /// Returns true if and only if the `ImeEvent` corresponds to the end of a composition session.
+    pub fn is_terminating(&self) -> bool {
+        match self {
+            ImeEvent::Update(string, _) if string.is_empty() => true,
+            ImeEvent::Commit(..) => true,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(feature = "gamepad")]

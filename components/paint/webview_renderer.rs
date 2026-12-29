@@ -9,8 +9,8 @@ use std::rc::Rc;
 use crossbeam_channel::Sender;
 use embedder_traits::{
     AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult,
-    PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
-    WheelEvent,
+    PaintHitTestResult, Scroll, TouchAction, TouchEvent, TouchEventType, ViewportDetails,
+    WebViewPoint, WheelEvent,
 };
 use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
 use log::{debug, warn};
@@ -40,8 +40,8 @@ use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
 use crate::refresh_driver::BaseRefreshDriver;
 use crate::touch::{
-    PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
-    TouchSequenceState,
+    MoveDispatch, PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking,
+    TouchMoveAllowed, TouchSequenceState,
 };
 
 #[derive(Clone, Copy)]
@@ -443,9 +443,9 @@ impl WebViewRenderer {
             None => None,
         };
 
-        // For touch-down, capture the hit node's `touch-action` and scrollable
-        // axes from the scroll tree so the pan axis-lock policy can be decided
-        // at pan-start.
+        // For touch-down, capture the hit node's `touch-action` and scrollable axes
+        // from the scroll tree, intersected with the hit test item's restriction, so
+        // the pan axis-lock policy can be decided at pan-start.
         if is_touch_down && let Some(hit) = &hit_test_result {
             let policy_input = self
                 .pipelines
@@ -457,7 +457,7 @@ impl WebViewRenderer {
                 })
                 .map(
                     |(touch_action, scrollable_x, scrollable_y)| PanPolicyInput {
-                        touch_action,
+                        touch_action: touch_action.intersect(hit.touch_action),
                         scrollable_x,
                         scrollable_y,
                     },
@@ -503,6 +503,7 @@ impl WebViewRenderer {
     ) -> bool {
         let cancelable = event.is_cancelable();
         let event_type = event.event_type;
+        let suppressed = event.suppress_touchmove;
 
         let input_event_and_id = InputEventAndId {
             event: InputEvent::Touch(event),
@@ -513,8 +514,8 @@ impl WebViewRenderer {
 
         // We only post-process events that are actually cancelable. Uncancelable ones
         // are processed immediately and can be ignored once they have been sent to the
-        // Constellation.
-        if cancelable && result {
+        // Constellation. Moves within the slop are not post-processed either.
+        if cancelable && !suppressed && result {
             self.touch_handler
                 .add_pending_touch_input_event(id, event.touch_id, event_type);
         }
@@ -588,12 +589,20 @@ impl WebViewRenderer {
         // When the event is touchmove, if the script thread is processing the touch
         // move event, we skip sending the event to the script thread.
         // This prevents the script thread from stacking up for a large amount of time.
+        match self
+            .touch_handler
+            .move_dispatch(self.touch_handler.current_sequence_id, event.pointer_type)
+        {
+            MoveDispatch::Drop => return false,
+            MoveDispatch::WithinSlop => event.suppress_touchmove = true,
+            MoveDispatch::Dispatch => {},
+        }
         if !self.touch_handler.is_handling_touch_move_for_touch_id(
             self.touch_handler.current_sequence_id,
             event.touch_id,
         ) {
             reached_constellation = self.send_touch_event(render_api, event, id);
-            if reached_constellation && event.is_cancelable() {
+            if reached_constellation && event.is_cancelable() && !event.suppress_touchmove {
                 self.touch_handler.set_handling_touch_move_for_touch_id(
                     self.touch_handler.current_sequence_id,
                     event.touch_id,
@@ -644,8 +653,8 @@ impl WebViewRenderer {
             touch_id,
         } = pending_touch_input_event;
 
-        // A touch is left to the compositor only if neither script nor a user agent widget
-        // process it.
+        // A touch is left to the paint side only if neither script nor a
+        // user agent widget processed it.
         if result.intersects(InputEventResult::DefaultPrevented | InputEventResult::Consumed) {
             debug!(
                 "Touch event {:?} in sequence {:?} prevented or consumed",
@@ -1009,6 +1018,8 @@ impl WebViewRenderer {
             // all the way through script and back here.
             point_in_viewport: Default::default(),
             external_scroll_id,
+            // No display list hit test item. No restriction.
+            touch_action: TouchAction::Auto,
         };
 
         self.send_scroll_positions_to_layout_for_pipeline(root_pipeline_id, external_scroll_id);
@@ -1209,8 +1220,11 @@ impl WebViewRenderer {
         }
     }
 
-    /// Get the transform from page to device pixels of this [`WebViewRenderer`]
-    /// incorporating the device pixel ratio, page zoom, and pinch zoom.
+    /// Get the transform applied for pinch zooming of this [`WebViewRenderer`].
+    pub(crate) fn pinch_zoom_transform(&self) -> LayoutTransform {
+        LayoutTransform::from_untyped(&self.pinch_zoom.transform().to_untyped().to_3d())
+    }
+
     pub(crate) fn root_transform(&self) -> LayoutTransform {
         let pinch_zoom_transform = self.pinch_zoom.transform().to_untyped();
         let device_pixels_per_page_pixel_not_including_pinch_zoom = self

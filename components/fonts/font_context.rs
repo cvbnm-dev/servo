@@ -38,7 +38,6 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 use skrifa::font::Blob;
 use style::Atom;
-use style::computed_values::font_variant_caps::T as FontVariantCaps;
 use style::font_face::{
     FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source, SourceList, UrlSource,
 };
@@ -53,7 +52,8 @@ use style::values::specified::font::VariantAlternates;
 use url::Url;
 use uuid::Uuid;
 use webrender_api::{
-    FontInstanceFlags, FontInstanceKey, FontInstancePlatformOptions, FontKey, FontVariation,
+    FontInstanceFlags, FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey,
+    FontVariation,
 };
 
 use crate::font::{Font, FontFamilyDescriptor, FontGroup, FontRef, FontSearchScope};
@@ -65,14 +65,12 @@ use crate::font_store::{CrossThreadFontStore, FontStore};
 use crate::system_font_service_proxy::SystemFontServiceProxy;
 use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
 
-static SMALL_CAPS_SCALE_FACTOR: f32 = 0.8; // Matches FireFox (see gfxFont.h)
-
 #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
 pub(crate) struct FontParameters {
     pub(crate) font_key: FontKey,
     pub(crate) pt_size: Au,
     pub(crate) variations: Vec<FontVariation>,
-    pub(crate) flags: FontInstanceFlags,
+    pub(crate) font_instance_options: FontInstanceOptions,
     pub(crate) platform_options: FontInstancePlatformOptions,
 }
 
@@ -140,7 +138,7 @@ pub struct FontContext {
     /// resolved [`FontGroup`] which contains information about all fonts that
     /// can be selected with that style.
     #[conditional_malloc_size_of]
-    resolved_font_groups: RwLock<HashMap<FontGroupCacheKey, FontGroupRef>>,
+    resolved_font_groups: RwLock<FxHashMap<FontGroupCacheKey, FontGroupRef>>,
 
     web_fonts: CrossThreadFontStore,
 
@@ -150,7 +148,7 @@ pub struct FontContext {
 
     /// A collection of WebRender [`FontInstanceKey`]s generated for the web fonts that
     /// this [`FontContext`] controls.
-    webrender_font_instance_keys: RwLock<HashMap<FontParameters, FontInstanceKey>>,
+    webrender_font_instance_keys: RwLock<FxHashMap<FontParameters, FontInstanceKey>>,
 
     /// The data for each web font [`FontIdentifier`]. This data might be used by more than one
     /// [`FontTemplate`] as each identifier refers to a URL.
@@ -175,6 +173,9 @@ pub struct FontContext {
 
     /// The number of fonts that are currently loading.
     number_of_loading_web_fonts: AtomicUsize,
+
+    /// `@font-face` rules whose fonts finished loading since script last checked.
+    finished_web_font_loads: Mutex<Vec<FinishedWebFontLoad>>,
 }
 
 /// A callback that will be invoked on the Fetch thread if a web font download
@@ -262,11 +263,17 @@ impl FontContext {
             known_font_face_rules: Default::default(),
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
+            finished_web_font_loads: Default::default(),
         }
     }
 
     pub fn web_fonts_still_loading(&self) -> usize {
         self.number_of_loading_web_fonts.load(Ordering::SeqCst)
+    }
+
+    /// Takes all finished `@font-face` loads, leaving the list empty.
+    pub fn take_finished_web_font_loads(&self) -> Vec<FinishedWebFontLoad> {
+        std::mem::take(&mut *self.finished_web_font_loads.lock())
     }
 
     fn get_font_data(&self, identifier: &FontIdentifier) -> Option<FontData> {
@@ -315,36 +322,6 @@ impl FontContext {
         font_template: FontTemplateRef,
         font_descriptor: &FontDescriptor,
     ) -> Option<FontRef> {
-        self.get_font_maybe_synthesizing_small_caps(
-            font_template,
-            font_descriptor,
-            true, /* synthesize_small_caps */
-        )
-    }
-
-    fn get_font_maybe_synthesizing_small_caps(
-        &self,
-        font_template: FontTemplateRef,
-        font_descriptor: &FontDescriptor,
-        synthesize_small_caps: bool,
-    ) -> Option<FontRef> {
-        // TODO: (Bug #3463): Currently we only support fake small-caps
-        // painting. We should also support true small-caps (where the
-        // font supports it) in the future.
-        let synthesized_small_caps_font =
-            if font_descriptor.variant == FontVariantCaps::SmallCaps && synthesize_small_caps {
-                let mut small_caps_descriptor = font_descriptor.clone();
-                small_caps_descriptor.pt_size =
-                    font_descriptor.pt_size.scale_by(SMALL_CAPS_SCALE_FACTOR);
-                self.get_font_maybe_synthesizing_small_caps(
-                    font_template.clone(),
-                    &small_caps_descriptor,
-                    false, /* synthesize_small_caps */
-                )
-            } else {
-                None
-            };
-
         let cache_key = FontCacheKey {
             font_identifier: font_template.identifier().to_owned(),
             font_descriptor: font_descriptor.clone(),
@@ -382,11 +359,7 @@ impl FontContext {
         // TODO: Inserting `None` into the cache here is a bit bogus. Instead we should somehow
         // mark this template as invalid so it isn't tried again.
         let font = self
-            .create_font(
-                font_template,
-                font_descriptor.to_owned(),
-                synthesized_small_caps_font,
-            )
+            .create_font(font_template, font_descriptor.to_owned())
             .ok();
 
         let font = if is_shareable_system_font {
@@ -457,13 +430,11 @@ impl FontContext {
         &self,
         font_template: FontTemplateRef,
         font_descriptor: FontDescriptor,
-        synthesized_small_caps: Option<FontRef>,
     ) -> Result<FontRef, &'static str> {
         Ok(FontRef(Arc::new(Font::new(
             font_template.clone(),
             font_descriptor,
             self.get_font_data(&font_template.identifier()),
-            synthesized_small_caps,
             &self.skrifa_font_cache,
         )?)))
     }
@@ -472,24 +443,25 @@ impl FontContext {
         &self,
         font: &Font,
         painter_id: PainterId,
+        extra_font_instance_flags: FontInstanceFlags,
     ) -> FontInstanceKey {
         let font_template_identifier = font.template.identifier();
         match &*font_template_identifier {
             FontIdentifier::Local(_) => self.system_font_service_proxy.get_system_font_instance(
                 font.template.identifier().to_owned(),
                 font.descriptor.pt_size,
-                font.webrender_font_instance_flags(),
+                font.webrender_font_instance_options(extra_font_instance_flags),
                 font.webrender_font_instance_platform_options(),
-                font.variations().to_owned(),
+                font.webrender_variations(),
                 painter_id,
             ),
             FontIdentifier::Web(_) | FontIdentifier::ArrayBuffer(_) => self
                 .create_web_font_instance(
                     font.template.clone(),
                     font.descriptor.pt_size,
-                    font.webrender_font_instance_flags(),
+                    font.webrender_font_instance_options(extra_font_instance_flags),
                     font.webrender_font_instance_platform_options(),
-                    font.variations().to_owned(),
+                    font.webrender_variations(),
                     painter_id,
                 ),
         }
@@ -499,7 +471,7 @@ impl FontContext {
         &self,
         font_template: FontTemplateRef,
         pt_size: Au,
-        flags: FontInstanceFlags,
+        font_instance_options: FontInstanceOptions,
         platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
         painter_id: PainterId,
@@ -526,7 +498,7 @@ impl FontContext {
             font_key,
             pt_size,
             variations: variations.clone(),
-            flags,
+            font_instance_options,
             platform_options,
         };
         *self
@@ -541,7 +513,7 @@ impl FontContext {
                     font_instance_key,
                     font_key,
                     pt_size.to_f32_px(),
-                    flags,
+                    font_instance_options,
                     platform_options,
                     variations,
                 );
@@ -589,35 +561,6 @@ impl FontContext {
         }
 
         false
-    }
-
-    fn is_local_or_unknown_url_font(
-        &self,
-        family_name: &LowercaseFontFamilyName,
-        source: &Source,
-    ) -> bool {
-        match source {
-            Source::Url(url) => !url
-                .url
-                .url()
-                .cloned()
-                .map(ServoUrl::from)
-                .map(FontIdentifier::Web)
-                .filter(|font_identifier| self.font_data.read().contains_key(font_identifier))
-                .is_some_and(|font_identifier| {
-                    self.web_fonts
-                        .read()
-                        .families
-                        .get(family_name)
-                        .is_some_and(|templates| {
-                            templates
-                                .templates
-                                .iter()
-                                .any(|template| template.borrow().identifier == font_identifier)
-                        })
-                }),
-            Source::Local(_) => true,
-        }
     }
 
     /// Adds the provided new web font request to the list of pending downloads.
@@ -770,6 +713,16 @@ impl WebFontDownloadState {
                 self.font_context
                     .invalidate_font_groups_after_web_font_load();
 
+                // Record which rule finished so that script can update its `FontFace`. This must
+                // happen before the callback, which wakes up the script thread.
+                self.font_context
+                    .finished_web_font_loads
+                    .lock()
+                    .push(FinishedWebFontLoad {
+                        font_face_rule: initiator.font_face_rule.clone(),
+                        succeeded: true,
+                    });
+
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
                 // That is handled in the callback, which avoids document.fonts.ready being resolved
                 // prematurely.
@@ -787,16 +740,21 @@ impl WebFontDownloadState {
         let family_name = self.css_font_face_descriptors.family_name.clone();
         match self.initiator {
             WebFontLoadInitiator::Stylesheet(initiator) => {
-                if self
-                    .font_context
-                    .number_of_loading_web_fonts
-                    .fetch_sub(1, Ordering::SeqCst) ==
-                    1
-                {
-                    // This was the last loading font - we must inform the script thread that the load
-                    // has finished because this an opportunity to resolve document.fonts.ready.
-                    (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
-                }
+                // Record which rule failed so that script can update its `FontFace`.
+                self.font_context
+                    .finished_web_font_loads
+                    .lock()
+                    .push(FinishedWebFontLoad {
+                        font_face_rule: initiator.font_face_rule.clone(),
+                        succeeded: false,
+                    });
+
+                self.font_context.decrement_count_of_loading_fonts_by_one();
+
+                // Inform the script thread so that it can update the `FontFace` for this rule. This
+                // is also an opportunity to resolve document.fonts.ready, if this was the last
+                // loading font.
+                (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
             },
             WebFontLoadInitiator::Script(callback) => {
                 self.font_context.decrement_count_of_loading_fonts_by_one();
@@ -873,6 +831,10 @@ impl FontContextWebFontMethods for Arc<FontContext> {
             .lock()
             .diff_old_and_new_font_face_rules(stylist, guards);
 
+        // Remove the old rule first, then load the new rule to avoid removing the overriden rule
+        for removed_rule in &difference.removed_font_faces {
+            self.remove_single_font_face_rule(removed_rule, &mut self.web_fonts.write());
+        }
         for added_rule in &difference.added_font_faces {
             self.load_single_font_face_rule(
                 webview_id,
@@ -880,9 +842,6 @@ impl FontContextWebFontMethods for Arc<FontContext> {
                 callback.clone(),
                 document_context,
             );
-        }
-        for removed_rule in &difference.removed_font_faces {
-            self.remove_single_font_face_rule(removed_rule, &mut self.web_fonts.write());
         }
 
         if !difference.removed_font_faces.is_empty() || difference.cascade_index_of_any_rule_changed
@@ -1070,7 +1029,7 @@ impl FontContext {
         data: &[u8],
         descriptors: CSSFontFaceDescriptors,
     ) -> Option<(LowercaseFontFamilyName, FontTemplate)> {
-        let mut bytes = fontsan::process(data)
+        let font_data = FontData::sanitized(data)
             .inspect_err(|error| {
                 debug!(
                     "Sanitiser rejected FontFace font: family={} with {error:?}",
@@ -1078,8 +1037,6 @@ impl FontContext {
                 );
             })
             .ok()?;
-        bytes.shrink_to_fit();
-        let font_data = FontData::from_vec(bytes);
 
         let identifier = FontIdentifier::ArrayBuffer(Uuid::new_v4());
         let skrifa_font = self.skrifa_font_cache().get(&identifier, || {
@@ -1109,15 +1066,6 @@ impl FontContext {
             .iter()
             .rev()
             .filter(Self::is_supported_web_font_source)
-            // A script `FontFace` must load even if the same URL was already loaded for this
-            // family, otherwise the load would fail with no sources left.
-            .filter(|source| {
-                matches!(completion_handler, WebFontLoadInitiator::Script(_)) ||
-                    self.is_local_or_unknown_url_font(
-                        &css_font_face_descriptors.family_name,
-                        source,
-                    )
-            })
             .cloned()
             .collect();
 
@@ -1475,8 +1423,8 @@ impl RemoteWebFontDownloader {
             font_data.len()
         );
 
-        let font_data = match fontsan::process(&font_data) {
-            Ok(bytes) => FontData::from_vec(bytes),
+        let font_data = match FontData::sanitized(&font_data) {
+            Ok(font_data) => font_data,
             Err(error) => {
                 debug!(
                     "Sanitiser rejected web font url={:?} with {error:?}",
@@ -1572,7 +1520,8 @@ impl Hash for FontGroupCacheKey {
     where
         H: Hasher,
     {
-        self.style.hash.hash(hasher)
+        self.style.hash.hash(hasher);
+        self.size.hash(hasher);
     }
 }
 
@@ -1593,6 +1542,14 @@ struct KnownFontFaceRule {
     #[conditional_malloc_size_of]
     font_face_rule_entry: ServoArc<FontFaceRuleInfo>,
     generation: bool,
+}
+
+/// An `@font-face` rule whose font finished loading, waiting for script to read it.
+#[derive(MallocSizeOf)]
+pub struct FinishedWebFontLoad {
+    #[conditional_malloc_size_of]
+    pub font_face_rule: ServoArc<FontFaceRuleInfo>,
+    pub succeeded: bool,
 }
 
 #[derive(Clone, MallocSizeOf)]
@@ -1691,6 +1648,15 @@ impl KnownFontFaceRules {
             if let Some(index_of_existing_entry_for_this_rule) =
                 index_of_existing_entry_for_this_rule
             {
+                // The same `@font-face` rule can appear more than once in the cascade when
+                // stylesheets share their parsed contents. If this rule was already handled
+                // earlier in this update, this copy changes nothing.
+                if known_font_faces_for_family[index_of_existing_entry_for_this_rule].generation ==
+                    self.generation
+                {
+                    continue;
+                }
+
                 // This @font-face rule was already present in the cascade prior to this update.
                 // But if during this update we inserted a rule with higher priority that overrides this one
                 // then we should not update its generation so it will be dropped at the end.

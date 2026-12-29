@@ -97,6 +97,10 @@ impl WebGLPaint {
     }
 }
 
+/// Callbacks to the embedder that wait for [`Paint`] to no longer be borrowed, so that they can
+/// call back into Servo. See [`Paint::take_pending_callbacks`].
+pub(crate) type PendingCallbacks = Rc<RefCell<Vec<Box<dyn FnOnce()>>>>;
+
 /// [`Paint`] is Servo's rendering subsystem. It has a few responsibilities:
 ///
 /// 1. Maintain a WebRender instance for each [`RenderingContext`] that Servo knows about.
@@ -122,6 +126,9 @@ pub struct Paint {
     /// All of the [`Painters`] for this [`Paint`]. Each [`Painter`] handles painting to
     /// a single [`RenderingContext`].
     painters: Vec<Rc<RefCell<Painter>>>,
+
+    /// See [`PendingCallbacks`].
+    pub(crate) pending_callbacks: PendingCallbacks,
 
     /// A [`PaintProxy`] which can be used to allow other parts of Servo to communicate
     /// with this [`Paint`].
@@ -234,6 +241,7 @@ impl Paint {
         };
         Rc::new(RefCell::new(Paint {
             painters: Default::default(),
+            pending_callbacks: Default::default(),
             paint_proxy: state.paint_proxy,
             event_loop_waker: state.event_loop_waker,
             shutdown_state: state.shutdown_state,
@@ -461,14 +469,14 @@ impl Paint {
                     painter.send_initial_pipeline_transaction(webview_id, pipeline_id);
                 }
             },
-            PaintMessage::ScrollNodeByDelta(
+            PaintMessage::ScrollNodeToOffset(
                 webview_id,
                 pipeline_id,
                 offset,
                 external_scroll_id,
             ) => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
-                    painter.scroll_node_by_delta(
+                    painter.scroll_node_to_offset(
                         webview_id,
                         pipeline_id,
                         offset,
@@ -552,8 +560,8 @@ impl Paint {
                 font_instance_key,
                 font_key,
                 size,
-                flags,
-                platform_options,
+                font_instance_options,
+                font_instance_platform_options,
                 variations,
             ) => {
                 debug_assert!(painter_id == font_key.into());
@@ -564,8 +572,8 @@ impl Paint {
                         font_instance_key,
                         font_key,
                         size,
-                        flags,
-                        platform_options,
+                        font_instance_options,
+                        font_instance_platform_options,
                         variations,
                     );
                 }
@@ -613,6 +621,12 @@ impl Paint {
         }
 
         self.remove_painter(painter_id);
+    }
+
+    /// Takes the callbacks to the embedder that `Paint` has queued. They must be called once
+    /// `Paint` is no longer borrowed.
+    pub fn take_pending_callbacks(&self) -> Vec<Box<dyn FnOnce()>> {
+        std::mem::take(&mut *self.pending_callbacks.borrow_mut())
     }
 
     fn collect_memory_report(&self, sender: profile_traits::mem::ReportsChan) {

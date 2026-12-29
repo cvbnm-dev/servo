@@ -4,22 +4,30 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
+use content_security_policy::Destination;
 use crossbeam_channel::{bounded, unbounded};
+use http::Method;
+use net::async_runtime::spawn_task;
 use net::connector::CACertificates;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_core_resource_thread;
 use net::test::parse_hostsfile;
+use net::test_util::{make_frame_body};
+use net_traits::CoreResourceMsg::{self, Fetch};
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::request::{Destination, Referrer, RequestBuilder};
-use net_traits::{CoreResourceMsg, FetchChannels, FetchResponseMsg, NetworkError};
+use net_traits::request::{BackpressureMode, Referrer, RequestBuilder};
+use net_traits::{FetchChannels, FetchResponseMsg, NetworkError};
 use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan;
 use servo_base::generic_channel::{self, GenericCallback};
 use servo_base::id::TEST_PIPELINE_ID;
 use servo_url::ServoUrl;
+use tempfile::TempDir;
 
 use crate::{create_generic_embedder_proxy, make_body, make_server};
 
@@ -32,12 +40,14 @@ fn test_exit() {
     let (tx, _rx) = generic_channel::channel().unwrap();
     let (mtx, _mrx) = generic_channel::channel().unwrap();
     let (sender, receiver) = generic_channel::oneshot().unwrap();
+    let temporary_directory = TempDir::new().unwrap();
     let (resource_thread, _private_resource_thread) = new_core_resource_thread(
         None,
         ProfilerChan(Some(tx)),
         MemProfilerChan(mtx),
         create_generic_embedder_proxy(),
-        None,
+        temporary_directory.path().to_owned(),
+        temporary_directory.path().to_owned(),
         CACertificates::Default,
         false, /* ignore_certificate_errors */
         std::sync::Arc::new(ProtocolRegistry::default()),
@@ -337,4 +347,89 @@ fn test_parse_hostsfile_with_end_of_line_whitespace() {
         ip("127.0.0.2"),
         *hosts_table.get("servo.test.server").unwrap()
     );
+}
+
+#[test]
+fn test_backpressure_end_to_end() {
+    let frames: Vec<Bytes> = vec!["foo", "bar", "baz", "qux"]
+        .into_iter()
+        .map(|s| Bytes::from(s))
+        .collect();
+    let (_server, url) =
+        make_server(move |_, res| *res.body_mut() = make_frame_body(frames.clone()));
+    let initial_bytes = 3 * 3;
+
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+
+    let temporary_directory = TempDir::new().unwrap();
+    let temporary_directory_path = temporary_directory.path().to_path_buf();
+
+    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        create_generic_embedder_proxy(),
+        temporary_directory_path.clone(),
+        temporary_directory_path,
+        CACertificates::Default,
+        false, /* ignore_certificate_errors */
+        std::sync::Arc::new(ProtocolRegistry::default()),
+    );
+
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .destination(Destination::Document)
+        .origin(url.clone().origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .backpressure_mode(BackpressureMode::Controlled { initial_bytes });
+
+    let (cbtx, cbrx) = GenericCallback::new_blocking().unwrap();
+    resource_thread
+        .send(Fetch(request, FetchChannels::ResponseMsg(cbtx)))
+        .unwrap();
+
+    let mut bytes_received = 0;
+    let mut requesting_more_bytes = false;
+    let expecting_remaining_bytes = Arc::new(AtomicBool::new(false));
+    let mut resource_thread = Some(resource_thread);
+    loop {
+        let msg = cbrx.recv();
+        match msg.unwrap() {
+            FetchResponseMsg::ProcessResponseChunk(request_id, chunk) => {
+                bytes_received += chunk.len();
+                if requesting_more_bytes {
+                    assert!(
+                        expecting_remaining_bytes.load(Ordering::Acquire),
+                        "Chunk arrived too early!"
+                    );
+                    continue;
+                }
+                assert!(bytes_received <= 9);
+                if bytes_received != 9 {
+                    continue;
+                }
+                requesting_more_bytes = true;
+                let resource_thread = resource_thread.take().unwrap();
+                let expecting_remaining_bytes = expecting_remaining_bytes.clone();
+                spawn_task(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    expecting_remaining_bytes.store(true, Ordering::Release);
+                    resource_thread
+                        .send(CoreResourceMsg::SetResponseBackpressure(
+                            request_id,
+                            u64::MAX,
+                        ))
+                        .unwrap();
+                });
+            },
+            FetchResponseMsg::ProcessResponseEOF(_, result, _) => {
+                assert_eq!(bytes_received, 12);
+                assert!(result.is_ok());
+                return;
+            },
+            _ => {},
+        }
+    }
 }

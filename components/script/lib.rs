@@ -26,6 +26,7 @@ mod tasks;
 #[macro_use]
 extern crate script_bindings;
 
+pub(crate) mod browsing_context;
 pub(crate) mod conversions;
 mod css;
 mod fetch;
@@ -43,6 +44,8 @@ mod realms;
 mod routed_promise;
 mod runtime;
 mod scripting;
+mod sharedworker_host;
+mod sharedworker_manager;
 pub mod test;
 mod unminify;
 mod url;

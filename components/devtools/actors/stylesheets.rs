@@ -9,10 +9,9 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use servo_base::generic_channel;
-use servo_base::generic_channel::GenericSender;
 
 use crate::StreamId;
-use crate::actor::{Actor, ActorError, ActorRegistry, new_actor_name};
+use crate::actor::{Actor, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name};
 use crate::actors::browsing_context::BrowsingContextActor;
 use crate::actors::long_string::{LongStringActor, LongStringObj};
 use crate::protocol::ClientRequest;
@@ -71,13 +70,21 @@ struct GetTextReply {
 #[derive(MallocSizeOf)]
 pub(crate) struct StyleSheetsActor {
     name: String,
-    script_sender: GenericSender<DevtoolScriptControlMsg>,
+    scope: ActorScope,
     browsing_context_name: String,
 }
 
 impl Actor for StyleSheetsActor {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Inspector
     }
     fn handle_message(
         &self,
@@ -91,7 +98,7 @@ impl Actor for StyleSheetsActor {
             registry.find::<BrowsingContextActor>(&self.browsing_context_name);
         match msg_type {
             "getStyleSheets" => {
-                let style_sheets = self.get_stylesheets_data(&browsing_context_actor);
+                let style_sheets = self.get_stylesheets_data(&browsing_context_actor)?;
                 let msg = GetStyleSheetsReply {
                     from: self.name().into(),
                     style_sheets,
@@ -108,13 +115,13 @@ impl Actor for StyleSheetsActor {
                     .parse::<i32>()
                     .unwrap_or(0);
                 let (tx, rx) = generic_channel::channel().unwrap();
-                let _ = self
-                    .script_sender
-                    .send(DevtoolScriptControlMsg::GetStyleSheetText(
+                let _ = browsing_context_actor.script_chan().send(
+                    DevtoolScriptControlMsg::GetStyleSheetText(
                         browsing_context_actor.pipeline_id(),
                         index,
                         tx,
-                    ));
+                    ),
+                );
                 let css_text = rx
                     .recv()
                     .map_err(|_| ActorError::Internal)?
@@ -122,7 +129,11 @@ impl Actor for StyleSheetsActor {
                         warn!("Stylesheet fetched without text content");
                         "Error fetching CSS text".to_string()
                     });
-                let long_string_actor = LongStringActor::register(registry, css_text);
+                let long_string_actor = LongStringActor::register(
+                    registry,
+                    ActorScope::Pipeline(browsing_context_actor.pipeline_id()),
+                    css_text,
+                );
                 let msg = GetTextReply {
                     from: self.name().into(),
                     text: long_string_actor.long_string_obj(),
@@ -138,13 +149,13 @@ impl Actor for StyleSheetsActor {
 impl StyleSheetsActor {
     pub fn register(
         registry: &ActorRegistry,
-        script_sender: GenericSender<DevtoolScriptControlMsg>,
+        scope: ActorScope,
         browsing_context_name: String,
     ) -> Arc<Self> {
         let name = new_actor_name::<Self>();
         let actor = StyleSheetsActor {
             name,
-            script_sender,
+            scope,
             browsing_context_name,
         };
         registry.register::<Self>(actor)
@@ -153,18 +164,18 @@ impl StyleSheetsActor {
     pub(crate) fn get_stylesheets_data(
         &self,
         browsing_context_actor: &BrowsingContextActor,
-    ) -> Vec<StyleSheetData> {
+    ) -> Result<Vec<StyleSheetData>, ActorError> {
         let (tx, rx) = generic_channel::channel().unwrap();
-        let _ = self
-            .script_sender
+        let _ = browsing_context_actor
+            .script_chan()
             .send(DevtoolScriptControlMsg::GetStyleSheets(
                 browsing_context_actor.pipeline_id(),
                 tx,
             ));
-        let style_sheets = rx.recv().unwrap();
+        let style_sheets = rx.recv().map_err(|_| ActorError::Internal)?;
         let url = browsing_context_actor.url();
         let browsing_context_id = browsing_context_actor.browsing_context_id.value();
-        style_sheets
+        Ok(style_sheets
             .into_iter()
             .map(|info| StyleSheetData {
                 resource_id: format!("{}-{}", browsing_context_id, info.style_sheet_index),
@@ -183,6 +194,6 @@ impl StyleSheetsActor {
                 rule_count: info.rule_count,
                 at_rules: vec![], // TODO: Populate with media query metadata for the Style Editor sidebar.
             })
-            .collect()
+            .collect())
     }
 }

@@ -19,7 +19,9 @@ use serde_json::{Map, Value};
 use servo_base::generic_channel::{self, GenericSender, SendError};
 use servo_base::id::PipelineId;
 
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry, new_actor_name};
+use crate::actor::{
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name,
+};
 use crate::actors::inspector::InspectorActor;
 use crate::actors::inspector::accessibility::AccessibilityActor;
 use crate::actors::inspector::css_properties::CssPropertiesActor;
@@ -120,6 +122,7 @@ pub(crate) struct BrowsingContextActorMsg {
 #[derive(MallocSizeOf)]
 pub(crate) struct BrowsingContextActor {
     name: String,
+    scope: ActorScope,
     /// This corresponds to webview_id
     pub browser_id: DevtoolsBrowserId,
     // TODO: Should these ids be atomic?
@@ -155,6 +158,18 @@ impl Actor for BrowsingContextActor {
         &self.name
     }
 
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Target
+    }
+
+    fn cleanup_after_last_client_exit(&self) {
+        self.instruct_script_to_send_live_updates(false);
+    }
+
     fn handle_message(
         &self,
         request: ClientRequest,
@@ -188,6 +203,7 @@ impl BrowsingContextActor {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn register(
         registry: &ActorRegistry,
+        scope: ActorScope,
         console_name: String,
         browser_id: DevtoolsBrowserId,
         browsing_context_id: DevtoolsBrowsingContextId,
@@ -198,7 +214,7 @@ impl BrowsingContextActor {
     ) -> Arc<Self> {
         let name = new_actor_name::<BrowsingContextActor>();
 
-        let accessibility_actor = AccessibilityActor::register(registry);
+        let accessibility_actor = AccessibilityActor::register(registry, scope);
 
         let properties = (|| {
             let (properties_sender, properties_receiver) = generic_channel::channel()?;
@@ -207,22 +223,22 @@ impl BrowsingContextActor {
         })()
         .unwrap_or_default();
 
-        let css_properties_actor = CssPropertiesActor::register(registry, properties);
+        let css_properties_actor = CssPropertiesActor::register(registry, scope, properties);
 
-        let inspector_actor = InspectorActor::register(registry, name.clone());
+        let inspector_actor = InspectorActor::register(registry, scope, name.clone());
 
-        let reflow_actor = ReflowActor::register(registry);
+        let reflow_actor = ReflowActor::register(registry, scope);
 
-        let style_sheets_actor =
-            StyleSheetsActor::register(registry, script_sender.clone(), name.clone());
+        let style_sheets_actor = StyleSheetsActor::register(registry, scope, name.clone());
 
-        let _ = TabDescriptorActor::register(registry, name.clone());
+        let _ = TabDescriptorActor::register(registry, scope, name.clone());
 
         let thread_actor =
-            ThreadActor::register(registry, script_sender.clone(), Some(name.clone()));
+            ThreadActor::register(registry, scope, script_sender.clone(), Some(name.clone()));
 
         let watcher_actor = WatcherActor::register(
             registry,
+            scope,
             name.clone(),
             SessionContext::new(SessionContextType::BrowserElement),
         );
@@ -232,6 +248,7 @@ impl BrowsingContextActor {
 
         let actor = BrowsingContextActor {
             name,
+            scope,
             script_chans: script_chans.into(),
             active_pipeline_id: pipeline_id.into(),
             active_outer_window_id: outer_window_id.into(),
@@ -324,12 +341,17 @@ impl BrowsingContextActor {
     }
 
     pub(crate) fn instruct_script_to_send_live_updates(&self, should_send_updates: bool) {
-        let result = self
-            .script_chan()
-            .send(DevtoolScriptControlMsg::WantsLiveNotifications(
-                self.pipeline_id(),
-                should_send_updates,
-            ));
+        self.instruct_pipeline_to_send_live_updates(self.pipeline_id(), should_send_updates);
+    }
+
+    pub(crate) fn instruct_pipeline_to_send_live_updates(
+        &self,
+        pipeline_id: PipelineId,
+        should_send_updates: bool,
+    ) {
+        let result = self.script_chans.borrow().get(&pipeline_id).unwrap().send(
+            DevtoolScriptControlMsg::WantsLiveNotifications(pipeline_id, should_send_updates),
+        );
 
         // Notifying the script thread may fail with a "Disconnected" error if servo
         // as a whole is being shut down.

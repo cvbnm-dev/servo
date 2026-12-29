@@ -12,10 +12,10 @@ use dpi::PhysicalSize;
 use embedder_traits::EventLoopWaker;
 use paint_api::rendering_context::{RenderingContext, SoftwareRenderingContext};
 use servo::{
-    ConsoleLogLevel, DeviceIntRect, EmbedderControl, InputEvent, InputEventId, InputEventResult,
-    JSValue, JavaScriptEvaluationError, LoadStatus, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, Preferences, Servo, ServoBuilder, SimpleDialog, WebView,
-    WebViewDelegate,
+    ClipboardDelegate, ConsoleLogLevel, DeviceIntRect, EmbedderControl, InputEvent, InputEventId,
+    InputEventResult, JSValue, JavaScriptEvaluationError, LoadStatus, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Preferences, Servo, ServoBuilder,
+    SimpleDialog, StringRequest, WebView, WebViewDelegate,
 };
 use webrender_api::units::DevicePoint;
 
@@ -99,6 +99,7 @@ pub(crate) struct WebViewDelegateImpl {
     pub(crate) fullscreen: Cell<bool>,
     pub(crate) crashes: Cell<usize>,
     pub(crate) input_event_result: RefCell<Option<InputEventResult>>,
+    pub(crate) input_events_handled: Cell<usize>,
 }
 
 #[allow(dead_code)] // Used by some tests and not others
@@ -117,6 +118,7 @@ impl WebViewDelegateImpl {
         self.fullscreen.set(false);
         self.crashes.set(0);
         *self.input_event_result.borrow_mut() = None;
+        self.input_events_handled.set(0);
     }
 
     pub fn last_embedder_control_rect(&self) -> DeviceIntRect {
@@ -206,6 +208,8 @@ impl WebViewDelegate for WebViewDelegateImpl {
         result: InputEventResult,
     ) {
         *self.input_event_result.borrow_mut() = Some(result);
+        self.input_events_handled
+            .set(self.input_events_handled.get() + 1);
     }
 }
 
@@ -301,4 +305,31 @@ pub fn wait_for_webview_scene_to_be_up_to_date(servo_test: &ServoTest, webview: 
         callback_waiting.set(false);
     });
     servo_test.spin(move || waiting.get());
+}
+
+#[allow(dead_code)] // Used by some tests and not others
+#[derive(Default)]
+pub(crate) struct SimpleClipboardDelegate {
+    data: RefCell<String>,
+}
+
+impl SimpleClipboardDelegate {
+    #[allow(dead_code)] // Used by some tests and not others
+    pub(crate) fn data(&self) -> String {
+        self.data.borrow().clone()
+    }
+}
+
+impl ClipboardDelegate for SimpleClipboardDelegate {
+    fn clear(&self, _webview: WebView) {
+        *self.data.borrow_mut() = String::new();
+    }
+
+    fn get_text(&self, _webview: WebView, request: StringRequest) {
+        request.success(self.data.borrow_mut().clone());
+    }
+
+    fn set_text(&self, _webview: WebView, new_contents: String) {
+        *self.data.borrow_mut() = new_contents;
+    }
 }

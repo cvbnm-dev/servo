@@ -28,6 +28,7 @@ use time::OffsetDateTime;
 use crate::dom::bindings::codegen::Bindings::CookieStoreBinding::{
     CookieInit, CookieListItem, CookieStoreDeleteOptions, CookieStoreGetOptions, CookieStoreMethods,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -40,6 +41,8 @@ use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
+use crate::dom::serviceworker::extendablecookiechangeevent::ExtendableCookieChangeEvent;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
 use crate::dom::{RootedPromise, TracedPromise};
 use crate::tasks::task_source::SendableTaskSource;
@@ -97,17 +100,19 @@ impl CookieListener {
 
         // https://cookiestore.spec.whatwg.org/#process-cookie-changes
         if let CookieData::Change(changes) = message.data {
-            // 1.4. Queue a global task on the DOM manipulation task source given window to fire a
-            // change event named "change" with changes at window’s CookieStore.
             self.task_source.queue(task!(cookie_change: move |cx| {
                 let store = context.root();
                 let global = store.global();
-                let Some(window) = global.downcast::<Window>() else {
-                    return;
-                };
-                store.fire_a_change_event(cx, atom!("change"), changes, window);
-            }));
-
+                if let Some(window) = global.downcast::<Window>() {
+                    // Step 1. For every Window window, run the following steps:
+                    store.fire_a_change_event(cx, atom!("change"), changes, window);
+                } else if let Some(service_worker_global_scope) =
+                    global.downcast::<ServiceWorkerGlobalScope>()
+                {
+                    // Step 2. For every service worker registration registration, run the following steps:
+                    store.fire_a_cookiechange_event(cx, atom!("cookiechange"), changes, service_worker_global_scope);
+                }
+                }));
             return;
         }
 
@@ -178,13 +183,23 @@ impl CookieStore {
     }
 
     fn setup_route(&self) {
-        let context = Trusted::new(self);
-        let cs_listener = CookieListener {
-            task_source: self
-                .global()
+        let global = self.global();
+        let (global_url, task_source) = if let Some(service_worker_global_scope) =
+            global.downcast::<ServiceWorkerGlobalScope>()
+        {
+            let task_source = global.task_manager().functional_task_source().to_sendable();
+            (service_worker_global_scope.scope_url(), task_source)
+        } else {
+            let task_source = global
                 .task_manager()
                 .dom_manipulation_task_source()
-                .to_sendable(),
+                .to_sendable();
+            (cookie_url(&global), task_source)
+        };
+
+        let context = Trusted::new(self);
+        let cs_listener = CookieListener {
+            task_source,
             context,
         };
 
@@ -200,11 +215,18 @@ impl CookieStore {
             .send(CoreResourceMsg::NewCookieListener(
                 self.droppable.store_id,
                 callback,
-                self.global().creation_url(),
+                global_url,
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
         }
+    }
+}
+
+fn cookie_url(global: &GlobalScope) -> ServoUrl {
+    match global.downcast::<Window>() {
+        Some(window) => window.Document().cookie_url(),
+        None => global.creation_url(),
     }
 }
 
@@ -268,12 +290,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         let name = CookieStore::normalize(&name);
 
@@ -311,12 +340,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 5. If options is empty, then return a promise rejected with a TypeError.
         // "is empty" is not strictly defined anywhere in the spec but the only value we require here is "url"
@@ -392,11 +428,18 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // Normalize name here rather than passing the un-nomarlized name around to the resource thread and back
         let name = CookieStore::normalize(&name);
@@ -435,12 +478,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         let mut final_url = creation_url.clone();
 
@@ -510,12 +560,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1 Let r be the result of running set a cookie with url, name, value, null, null, "/", "strict", false, and null.
         let properties = CookieInit {
@@ -569,12 +626,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1. Let r be the result of running set a cookie with url, options["name"], options["value"],
         // options["expires"], options["domain"], options["path"], options["sameSite"], options["partitioned"],
@@ -620,12 +684,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1. Let r be the result of running delete a cookie with url, name, null, "/", and true.
         let options = CookieStoreDeleteOptions {
@@ -674,12 +745,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1. Let r be the result of running delete a cookie with url, options["name"],
         // options["domain"], options["path"], and options["partitioned"].
@@ -982,5 +1060,31 @@ impl CookieStore {
 
         // 7. Dispatch event at target.
         event.upcast::<Event>().fire(cx, self.upcast());
+    }
+
+    /// Step 2 of <https://cookiestore.spec.whatwg.org/#process-cookie-changes>
+    fn fire_a_cookiechange_event(
+        &self,
+        cx: &mut JSContext,
+        type_: Atom,
+        changes: Vec<CookieChange>,
+        global_scope: &ServiceWorkerGlobalScope,
+    ) {
+        // Step 2.4. Let changedList and deletedList be the result of running prepare lists from changes.
+        let (changed, deleted) = prepare_lists(changes);
+
+        // Step 2.5. Fire a functional event named "cookiechange"
+        // using ExtendableCookieChangeEvent on registration with these properties:
+        let event = ExtendableCookieChangeEvent::new_with_proto(
+            cx,
+            global_scope,
+            None,
+            type_,
+            false,
+            false,
+            &changed,
+            &deleted,
+        );
+        event.upcast::<Event>().fire(cx, global_scope.upcast());
     }
 }

@@ -12,9 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{Sender, select, unbounded};
+use crossbeam_channel::{SendError, Sender, select, unbounded};
 use fonts::{FontContext, SystemFontServiceProxy};
+use net_traits::image_cache::{ImageCache, ImageCacheFactory};
 use net_traits::{CoreResourceMsg, CustomResponseMediator};
+use paint_api::CrossProcessPaintApi;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender, RoutedReceiver};
 use servo_base::id::{PipelineNamespace, ServiceWorkerId, ServiceWorkerRegistrationId};
 use servo_config::pref;
@@ -30,6 +32,7 @@ use crate::dom::serviceworkerglobalscope::{
     ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScriptMsg,
 };
 use crate::dom::serviceworkerregistration::longest_prefix_match;
+use crate::event_loop::svg_font::SvgFontResolver;
 use crate::runtime::script_runtime::ThreadSafeJSContext;
 
 enum Message {
@@ -81,13 +84,17 @@ impl ServiceWorker {
     }
 
     /// Send a message to the running service worker scope.
-    fn send_message(&self, msg: ServiceWorkerScriptMsg) {
-        let _ = self.sender.send(msg);
+    fn send_message(
+        &self,
+        msg: ServiceWorkerScriptMsg,
+    ) -> Result<(), SendError<ServiceWorkerScriptMsg>> {
+        self.sender.send(msg)
     }
 }
 
-/// When updating a registration, which worker are we targetting?
-#[expect(dead_code)]
+/// <https://w3c.github.io/ServiceWorker/#update-registration-state-algorithm>
+/// target, a string (one of "installing", "waiting", and "active").
+#[derive(Debug)]
 enum RegistrationUpdateTarget {
     Installing,
     Waiting,
@@ -140,8 +147,7 @@ struct ServiceWorkerRegistration {
     waiting_worker: Option<ServiceWorker>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-installing-worker>
     installing_worker: Option<ServiceWorker>,
-    /// A channel to send control message to the worker,
-    /// currently only used to signal shutdown.
+    /// A channel to send control message to the worker
     control_sender: Option<Sender<ServiceWorkerControlMsg>>,
     /// A handle to join on the worker thread.
     join_handle: Option<JoinHandle<()>>,
@@ -222,6 +228,99 @@ impl ServiceWorkerRegistration {
                 self.installing_worker = worker;
             },
         }
+
+        // TODO: queue registration update tasks.
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#activate>
+    fn activate(&mut self, constellation_sender: GenericSender<ServiceWorkerManagerMsg>) {
+        // Step 1: If registration’s waiting worker is null, abort these steps.
+        if self.waiting_worker.is_none() {
+            return;
+        }
+
+        // Step 2: If registration’s active worker is not null, then:
+        if let Some(active_worker) = self.active_worker.as_mut() {
+            // Step 2.1: Terminate registration’s active worker.
+            // TODO: terminate.
+
+            // Step 2.2: Run the Update Worker State algorithm passing registration’s active worker and "redundant" as the arguments.
+            update_worker_state(
+                active_worker,
+                ServiceWorkerState::Redundant,
+                constellation_sender.clone(),
+            );
+        }
+
+        // Step 3: Run the Update Registration State algorithm passing registration,
+        // "active"
+        // and registration’s waiting worker as the arguments.
+        let waiting_worker = self.waiting_worker.take();
+        self.update_registration_state(RegistrationUpdateTarget::Active, waiting_worker);
+
+        // Step 4: Run the Update Registration State algorithm passing registration,
+        // "waiting"
+        // and null as the arguments.
+        self.update_registration_state(RegistrationUpdateTarget::Waiting, None);
+
+        // Step 5: Run the Update Worker State algorithm
+        // passing registration’s active worker
+        // and "activating" as the arguments.
+        if let Some(active_worker) = self.active_worker.as_mut() {
+            update_worker_state(
+                active_worker,
+                ServiceWorkerState::Activating,
+                constellation_sender.clone(),
+            );
+        }
+
+        // Step 6: Let matchedClients be a list of service worker clients
+        // whose creation URL matches registration’s storage key
+        // and registration’s scope url.
+        // TODO.
+
+        // Step 7: For each client of matchedClients,
+        // queue a task on client’s responsible event loop,
+        // using the DOM manipulation task source,
+        // to run the following substeps:
+        // TODO.
+
+        // Step 8: For each service worker client client who is using registration:
+        // TODO.
+
+        // Step 9: Let activeWorker be registration’s active worker.
+        // TODO.
+
+        // Step 10: If the result of running the Should Skip Event algorithm with activeWorker
+        // and "activate" is false, then:
+        // TODO.
+        // Step 10.1. If the result of running the Run Service Worker algorithm
+        // with activeWorker is not failure, then:
+        // TODO.: Currently done in `handle_update_job` but should be done here as well.
+        // It is roughly implemented in `update_serviceworker` but not fully spec-conforming
+        // Step 10.1.1. Queue a task task on activeWorker’s event loop using
+        // the DOM manipulation task source to run the following steps:
+        if let Some(ref active_worker) = self.active_worker &&
+            active_worker
+                .send_message(ServiceWorkerScriptMsg::ActivateEvent)
+                .is_err()
+        {
+            warn!("Failed to send activate event to service worker");
+        }
+        // Step 10.1.2. Wait for task to have executed or been discarded.
+        // TODO
+        // Step 10.1.3. Wait for the step labeled WaitForAsynchronousExtensions to complete.
+        // TODO
+
+        // Step 11: Run the Update Worker State algorithm passing registration’s active worker
+        // and "activated" as the arguments.
+        if let Some(active_worker) = self.active_worker.as_mut() {
+            update_worker_state(
+                active_worker,
+                ServiceWorkerState::Activated,
+                constellation_sender,
+            );
+        }
     }
 }
 
@@ -239,6 +338,10 @@ pub struct ServiceWorkerManager {
     resource_receiver: RoutedReceiver<CustomResponseMediator>,
     /// A shared [`FontContext`] to use for all service workers spawned by this [`ServiceWorkerManager`].
     font_context: Arc<FontContext>,
+    /// Image factory used to provide each service worker with their own image cache.
+    image_cache_factory: Arc<dyn ImageCacheFactory>,
+    /// A shared [`CrossProcessPaintApi`] to use for all service workers spawned by this [`ServiceWorkerManager`].
+    paint_api: CrossProcessPaintApi,
 }
 
 impl ServiceWorkerManager {
@@ -248,6 +351,8 @@ impl ServiceWorkerManager {
         from_constellation_receiver: RoutedReceiver<ServiceWorkerMsg>,
         resource_port: RoutedReceiver<CustomResponseMediator>,
         font_context: Arc<FontContext>,
+        paint_api: CrossProcessPaintApi,
+        image_cache_factory: Arc<dyn ImageCacheFactory>,
     ) -> ServiceWorkerManager {
         // Install a pipeline-namespace in the current thread.
         PipelineNamespace::auto_install();
@@ -259,6 +364,8 @@ impl ServiceWorkerManager {
             own_port: from_constellation_receiver,
             resource_receiver: resource_port,
             font_context,
+            paint_api,
+            image_cache_factory,
         }
     }
 
@@ -293,7 +400,12 @@ impl ServiceWorkerManager {
             let Some(registration) = self.registrations.get(&scope) &&
             let Some(ref worker) = registration.active_worker
         {
-            worker.send_message(ServiceWorkerScriptMsg::Response(mediator));
+            if worker
+                .send_message(ServiceWorkerScriptMsg::Response(mediator))
+                .is_err()
+            {
+                warn!("Failed to forward response to service worker");
+            }
             return true;
         }
         let _ = mediator.response_chan.send(None);
@@ -311,6 +423,21 @@ impl ServiceWorkerManager {
         match msg {
             ServiceWorkerMsg::Timeout(_scope) => {
                 // TODO: https://w3c.github.io/ServiceWorker/#terminate-service-worker
+            },
+            ServiceWorkerMsg::ServiceWorkerUpdateFound(registration_id) => {
+                for registration in self.registrations.values() {
+                    if let Some(ref control_sender) = registration.control_sender &&
+                        control_sender
+                            .send(ServiceWorkerControlMsg::ServiceWorkerUpdateFound(
+                                registration_id,
+                            ))
+                            .is_err()
+                    {
+                        warn!(
+                            "Failed to forward service worker update found from script to worker."
+                        );
+                    }
+                }
             },
             ServiceWorkerMsg::ForwardDOMMessage(msg, scope_url) => {
                 if let Some(registration) = self.registrations.get_mut(&scope_url) {
@@ -400,7 +527,12 @@ impl ServiceWorkerManager {
                         &registration.installing_worker,
                     ] {
                         let Some(worker) = worker else { continue };
-                        worker.send_message(ServiceWorkerScriptMsg::SetNetworkOnlineState(online));
+                        if worker
+                            .send_message(ServiceWorkerScriptMsg::SetNetworkOnlineState(online))
+                            .is_err()
+                        {
+                            warn!("Failed to send network online state to service worker.");
+                        }
                     }
                 }
             },
@@ -409,8 +541,31 @@ impl ServiceWorkerManager {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#try-activate>
-    fn try_activate_registration(&mut self, _url: ServoUrl) {
-        // TODO: implement.
+    fn try_activate_registration(&mut self, url: ServoUrl) {
+        if let Some(registration) = self.registrations.get_mut(&url) {
+            // Step 1: If registration’s waiting worker is null, return.
+            if registration.waiting_worker.is_none() {
+                return;
+            }
+
+            // Step 2: If registration’s active worker is not null and registration’s active worker’s state is "activating", return.
+            if let Some(active_worker) = registration.active_worker.as_ref() &&
+                active_worker.state == ServiceWorkerState::Activating
+            {
+                return;
+            }
+
+            // Step 3: Invoke Activate with registration if either of the following is true:
+            // - registration’s active worker is null.
+            // - The result of running Service Worker Has No Pending Events with registration’s active worker is true,
+            // and no service worker client is using registration
+            // or registration’s waiting worker’s skip waiting flag is set.
+            // Note: Has No Pending Events is not implemented yet,
+            // for now only using the first condition.
+            if registration.active_worker.is_none() {
+                registration.activate(self.constellation_sender.clone());
+            }
+        }
     }
 
     /// <https://w3c.github.io/ServiceWorker/#unregister>
@@ -598,13 +753,16 @@ impl ServiceWorkerManager {
             // Step 5.1: Let newestWorker be the result of running the Get Newest Worker algorithm passing registration as the argument.
             let newest_worker = registration.get_newest_worker();
 
-            // step 5.2: If newestWorker is not null, job’s script url equals newestWorker’s script url, job’s worker type equals newestWorker’s type, and job’s update via cache mode’s value equals registration’s update via cache mode, then:
-            if newest_worker.is_some() {
-                // TODO: the various checks of job versus worker.
+            // step 5.2: If newestWorker is not null,
+            // job’s script url equals newestWorker’s script url,
+            // job’s worker type equals newestWorker’s type,
+            // and job’s update via cache mode’s value equals registration’s update via cache mode, then:
+            if newest_worker.is_some() &&
+                newest_worker.as_ref().unwrap().script_url == job.script_url
+            {
+                // TODO: Check worker type and cache mode.
 
                 // Step 5.2.1: Invoke Resolve Job Promise with job and registration.
-                // Step 5.2.2: Invoke Finish Job with job and abort these steps.
-                // TODO: Finish Job.
                 let client = job.client.clone();
                 let _ = client.send(ServiceWorkerAlgorithmResult::Job(
                     JobResult::ResolvePromise(JobResultValue::Register(
@@ -628,6 +786,10 @@ impl ServiceWorkerManager {
                         },
                     )),
                 ));
+
+                // Step 5.2.2: Invoke Finish Job with job and abort these steps.
+                // TODO: Finish Job.
+                return;
             }
         } else {
             // Step 6: Else
@@ -635,45 +797,38 @@ impl ServiceWorkerManager {
             let new_registration = ServiceWorkerRegistration::new(job.client.clone());
             self.registrations
                 .insert(job.scope_url.clone(), new_registration);
-
-            // Step 7: Invoke Update algorithm passing job as the argument.
-            job.job_type = JobType::Update;
-            self.handle_update_job(job);
         }
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#update-worker-state>
-    fn update_worker_state(&mut self, worker: &mut ServiceWorker, state: ServiceWorkerState) {
-        // Step 1: Assert: state is not "parsed".
-        debug_assert!(!matches!(state, ServiceWorkerState::Parsed));
-
-        // Step 2: Set worker’s state to state.
-        worker.state = state.clone();
-
-        // Step 3: Let settingsObjects be all environment settings objects whose origin is worker’s script url’s origin.
-        // Step 4: For each settingsObject of settingsObjects, queue a task on settingsObject’s responsible event loop.
-        // Note: task will be queued to all pipelines for the script origin by the constellation.
-        let origin = worker.script_url.origin();
-        if self
-            .constellation_sender
-            .send(ServiceWorkerManagerMsg::UpdateWorkerState {
-                worker_id: worker.id,
-                state,
-                origin,
-            })
-            .is_err()
-        {
-            error!("Failed to send UpdateWorkerState message to constellation.");
-        }
+        // Step 7: Invoke Update algorithm passing job as the argument.
+        job.job_type = JobType::Update;
+        self.handle_update_job(job);
     }
 
     /// <https://www.w3.org/TR/service-workers/#install>
     fn install(&mut self, job: Job, mut new_worker: ServiceWorker) {
+        // Step 1. Let installFailed be false.
+        let mut install_failed = false;
+
+        // Step 2. Let newestWorker be the result of running
+        // Get Newest Worker algorithm passing registration as its argument.
+        //
+        // We only need to check if it exists later, so store as bool instead
+        let newest_worker = self
+            .registrations
+            .get(&job.scope_url)
+            .is_some_and(|registration| registration.get_newest_worker().is_some());
+
+        // Step 3. Set registration’s update via cache mode to job’s update via cache mode.
+        // TODO
+
         // Step 5: Run the Update Worker State algorithm
         // passing registration’s installing worker and "installing" as the arguments.
         // Note: running now so that the worker passed to the registration below is in the right state.
         // TODO: review how workers are passed around and mutated in this module.
-        self.update_worker_state(&mut new_worker, ServiceWorkerState::Installing);
+        update_worker_state(
+            &mut new_worker,
+            ServiceWorkerState::Installing,
+            self.constellation_sender.clone(),
+        );
 
         let (registration_id, installing_worker_id, waiting_worker_id, active_worker_id) = {
             let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
@@ -697,7 +852,7 @@ impl ServiceWorkerManager {
             )
         };
 
-        // Step 7: Invoke Resolve Job Promise with job and registration
+        // Step 6. Invoke Resolve Job Promise with job and registration
         let client = job.client.clone();
         if client
             .send(ServiceWorkerAlgorithmResult::Job(
@@ -718,10 +873,89 @@ impl ServiceWorkerManager {
             warn!("Failed to send resolve job promise result to script.");
         }
 
+        // Step 7. Let settingsObjects be all environment settings
+        // objects whose origin is registration’s scope url’s origin.
+        // Step 8. For each settingsObject of settingsObjects,
+        // queue a task on settingsObject’s responsible event loop in the
+        // DOM manipulation task source to run the following steps:
+        if self
+            .constellation_sender
+            .send(ServiceWorkerManagerMsg::UpdateFound {
+                registration_id,
+                origin: new_worker.script_url.origin(),
+            })
+            .is_err()
+        {
+            error!("Failed to send UpdateFound message to constellation.");
+        }
+
+        // Step 9. Let installingWorker be registration’s installing worker.
+        //
+        // That's set to new_worker instead.
+
+        // Step 10. If the result of running the Should Skip Event algorithm
+        // with installingWorker and "install" is false, then:
+        // TODO
+        // Step 10.1. Let forceBypassCache be true if job’s
+        // force bypass cache flag is set, and false otherwise.
+        // TODO
+        // Step 10.2. If the result of running the Run Service Worker algorithm
+        // with installingWorker and forceBypassCache is failure, then:
+        // TODO
+        // Step 10.3. Else:
+        // Step 10.3.1. Queue a task task on installingWorker’s event loop
+        // using the DOM manipulation task source to run the following steps:
+        // If task is discarded, set installFailed to true.
+        if new_worker
+            .send_message(ServiceWorkerScriptMsg::InstallEvent)
+            .is_err()
+        {
+            install_failed = true;
+        }
+
+        // Step 10.3.2. Wait for task to have executed or been discarded.
+        // TODO
+        // Step 10.3.3. Wait for the step labeled WaitForAsynchronousExtensions to complete.
+        // TODO
+
+        // Step 11. If installFailed is true, then:
+        if install_failed {
+            // Step 11.1. Run the Update Worker State algorithm passing registration’s
+            // installing worker and "redundant" as the arguments.
+            update_worker_state(
+                &mut new_worker,
+                ServiceWorkerState::Redundant,
+                self.constellation_sender.clone(),
+            );
+
+            // Step 11.2. Run the Update Registration State algorithm passing registration,
+            // "installing" and null as the arguments.
+            {
+                let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
+                    error!("Registration should exist when installing a worker.");
+                    return;
+                };
+                registration.update_registration_state(RegistrationUpdateTarget::Installing, None);
+            }
+
+            // Step 11.3. If newestWorker is null, then remove registration
+            // map[(registration’s storage key, serialized registration’s scope url)].
+            if !newest_worker {
+                self.registrations.remove(&job.scope_url);
+            }
+
+            // Step 11.4. Invoke Finish Job with job and abort these steps.
+            return;
+        }
+
         // Step 19: Run the Update Worker State algorithm
         // passing registration’s waiting worker and "installed" as the arguments.
         // Note: running here so the worker passed to the registration below is in the right state.
-        self.update_worker_state(&mut new_worker, ServiceWorkerState::Installed);
+        update_worker_state(
+            &mut new_worker,
+            ServiceWorkerState::Installed,
+            self.constellation_sender.clone(),
+        );
 
         let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
             error!("Registration should exist when installing a worker.");
@@ -737,8 +971,11 @@ impl ServiceWorkerManager {
         // Note: commenting out for now, because it causes errors in tests,
         // probably because we are still lacking functionality elsewhere.
 
-        // Step 21: Wait for all the tasks queued by Update Worker State invoked in this algorithm to have executed.
+        // Step 20: Wait for all the tasks queued by Update Worker State invoked in this algorithm to have executed.
         // Note: the algorithm will continue in the handler for the ServiceWorkerMsg::FinishInstall message.
+
+        // Step 21. Invoke Try Activate with registration.
+        self.try_activate_registration(job.scope_url);
     }
 
     /// <https://w3c.github.io/ServiceWorker/#update>
@@ -764,14 +1001,23 @@ impl ServiceWorkerManager {
                     .clone()
                     .expect("Update job should have scope things.");
 
+                let image_cache = self.image_cache_factory.create(
+                    scope_things.webview_id,
+                    scope_things.init.pipeline_id,
+                    &self.paint_api,
+                    Arc::new(SvgFontResolver::new(self.font_context.clone())),
+                );
+
                 // Very roughly steps 5 to 18.
                 // TODO: implement all steps precisely.
                 let (new_worker, join_handle, control_sender, context, closing) =
                     update_serviceworker(
+                        registration.id,
                         self.own_sender.clone(),
                         job.scope_url.clone(),
                         scope_things,
                         self.font_context.clone(),
+                        image_cache,
                     );
 
                 // Since we've just started the worker thread, ensure we can shut it down later.
@@ -792,12 +1038,42 @@ impl ServiceWorkerManager {
     }
 }
 
+/// <https://w3c.github.io/ServiceWorker/#update-worker-state>
+fn update_worker_state(
+    worker: &mut ServiceWorker,
+    state: ServiceWorkerState,
+    constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
+) {
+    // Step 1: Assert: state is not "parsed".
+    debug_assert!(!matches!(state, ServiceWorkerState::Parsed));
+
+    // Step 2: Set worker’s state to state.
+    worker.state = state.clone();
+
+    // Step 3: Let settingsObjects be all environment settings objects whose origin is worker’s script url’s origin.
+    // Step 4: For each settingsObject of settingsObjects, queue a task on settingsObject’s responsible event loop.
+    // Note: task will be queued to all pipelines for the script origin by the constellation.
+    let origin = worker.script_url.origin();
+    if constellation_sender
+        .send(ServiceWorkerManagerMsg::UpdateWorkerState {
+            worker_id: worker.id,
+            state,
+            origin,
+        })
+        .is_err()
+    {
+        error!("Failed to send UpdateWorkerState message to constellation.");
+    }
+}
+
 /// <https://w3c.github.io/ServiceWorker/#update-algorithm>
 fn update_serviceworker(
+    registration_id: ServiceWorkerRegistrationId,
     own_sender: GenericSender<ServiceWorkerMsg>,
     scope_url: ServoUrl,
     mut scope_things: ScopeThings,
     font_context: Arc<FontContext>,
+    image_cache: Arc<dyn ImageCache>,
 ) -> (
     ServiceWorker,
     JoinHandle<()>,
@@ -848,6 +1124,7 @@ fn update_serviceworker(
     let closing = Arc::new(AtomicBool::new(false));
 
     let join_handle = ServiceWorkerGlobalScope::run_serviceworker_scope(
+        registration_id,
         scope_things.clone(),
         sender.clone(),
         receiver,
@@ -858,6 +1135,7 @@ fn update_serviceworker(
         context_sender,
         closing.clone(),
         font_context,
+        image_cache,
         worker_id,
     );
 
@@ -875,7 +1153,11 @@ fn update_serviceworker(
 }
 
 impl ServiceWorkerManagerFactory for ServiceWorkerManager {
-    fn create(sw_senders: SWManagerSenders, origin: ImmutableOrigin) {
+    fn create(
+        sw_senders: SWManagerSenders,
+        origin: ImmutableOrigin,
+        image_cache_factory: Arc<dyn ImageCacheFactory>,
+    ) {
         let (resource_chan, resource_port) = generic_channel::channel().unwrap();
 
         let SWManagerSenders {
@@ -895,7 +1177,7 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
 
         let font_context = Arc::new(FontContext::new(
             SystemFontServiceProxy::new(&system_font_service_sender),
-            paint_api,
+            paint_api.clone(),
             resource_threads,
         ));
 
@@ -906,6 +1188,8 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
                 from_constellation,
                 resource_port,
                 font_context,
+                paint_api,
+                image_cache_factory,
             )
             .handle_message()
         };

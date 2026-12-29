@@ -18,7 +18,7 @@ use embedder_traits::{
 };
 use encoding_rs::ISO_8859_8;
 use euclid::{Point2D, Rect, Scale, Size2D};
-use fonts::{FontContext, FontContextWebFontMethods};
+use fonts::{FontContext, FontContextWebFontMethods, TypographicMode};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
@@ -850,7 +850,7 @@ impl Layout for LayoutThread {
         &mut self.stylist
     }
 
-    fn set_accessibility_active(&self, active: bool, epoch: Epoch) {
+    fn set_accessibility_active(&self, active: bool, embedder_epoch: Option<Epoch>) {
         self.accessibility_active.set(active);
         if !active {
             self.accessibility_tree.replace(None);
@@ -860,8 +860,15 @@ impl Layout for LayoutThread {
 
         self.set_force_accessibility_update_if_active();
         let mut accessibility_tree = self.accessibility_tree.borrow_mut();
-        if accessibility_tree.is_none() {
-            *accessibility_tree = Some(AccessibilityTree::new(self.id.into(), epoch));
+        match accessibility_tree.as_mut() {
+            Some(accessibility_tree) => {
+                if let Some(embedder_epoch) = embedder_epoch {
+                    accessibility_tree.set_embedder_epoch_if_none(embedder_epoch);
+                }
+            },
+            None => {
+                *accessibility_tree = Some(AccessibilityTree::new(self.id.into(), embedder_epoch))
+            },
         }
     }
 
@@ -1077,7 +1084,7 @@ impl LayoutThread {
 
     fn handle_accessibility_tree_update(
         &self,
-        root_element: &ServoLayoutNode,
+        document: &ServoDangerousStyleDocument,
         accessibility_damage: Option<AccessibilityDamageMap>,
         reflow_accessibility: Option<ReflowRequestAccessibility>,
         pending_accessibility_actions: &mut Vec<AccessibilityActionRequest>,
@@ -1101,27 +1108,27 @@ impl LayoutThread {
         let accessibility_tree = &mut *accessibility_tree;
 
         let stacking_context_tree = self.stacking_context_tree.borrow();
-        let Some(stacking_context_tree) = stacking_context_tree.as_ref() else {
-            return false;
-        };
         debug_assert!(!self.need_new_stacking_context_tree.get());
 
         let accessibility_context = AccessibilityContext {
             layout_thread: self,
-            stacking_context_tree,
+            stacking_context_tree: stacking_context_tree.as_ref(),
             focused_element: reflow_accessibility.focused_element,
+            viewport_size: self.stylist.device().viewport_size(),
             rooted_nodes_for_integrity_check: reflow_accessibility.rooted_nodes_for_integrity_check,
         };
 
         let action_requests = self.pending_accessibility_actions.take();
 
         let (tree_update, counters) = accessibility_tree.update_tree(
-            root_element,
+            document,
             damage,
             action_requests,
             accessibility_context,
         );
-        if let Some(tree_update) = tree_update {
+        if let Some(tree_update) = tree_update &&
+            let Some(embedder_epoch) = accessibility_tree.embedder_epoch()
+        {
             // FIXME: Handle send error. Could have a method on accessibility tree to
             // finalise after sending, removing accessibility damage? On fail, retain damage
             // for next reflow, as well as retaining document.needs_accessibility_update.
@@ -1130,7 +1137,7 @@ impl LayoutThread {
                 .send(EmbedderMsg::AccessibilityTreeUpdate(
                     self.webview_id,
                     tree_update,
-                    accessibility_tree.embedder_epoch(),
+                    embedder_epoch,
                 ));
         }
 
@@ -1171,23 +1178,8 @@ impl LayoutThread {
         let document = unsafe { document.dangerous_style_node() }
             .as_document()
             .unwrap();
-        let Some(root_element) = document.root_element() else {
-            debug!("layout: No root node: bailing");
-            return self.maybe_clear_layout_trees_and_send_empty_display_list(&reflow_request);
-        };
 
-        let image_resolver = Arc::new(ImageResolver {
-            origin: reflow_request.origin.clone(),
-            image_cache: self.image_cache.clone(),
-            resolved_images_cache: self.resolved_images_cache.clone(),
-            pending_images: Mutex::default(),
-            pending_rasterization_images: Mutex::default(),
-            pending_svg_elements_for_serialization: Mutex::default(),
-            animating_images: reflow_request.animating_images.clone(),
-            animation_timeline_value: reflow_request.animation_timeline_value,
-        });
         let mut reflow_statistics = Default::default();
-
         let mut reflow_accessibility = std::mem::take(&mut reflow_request.accessibility);
         let mut accessibility_damage = to_accessibility_damage_map(
             reflow_accessibility
@@ -1195,71 +1187,99 @@ impl LayoutThread {
                 .map(|accessibility| std::mem::take(&mut accessibility.damage)),
         );
 
-        let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
-            .restyle_and_build_trees(
-                &mut reflow_request,
-                document,
-                root_element,
-                &image_resolver,
-                accessibility_damage.as_mut(),
-            );
+        let mut reflow_result = if let Some(root_element) = document.root_element() {
+            let image_resolver = Arc::new(ImageResolver {
+                origin: reflow_request.origin.clone(),
+                image_cache: self.image_cache.clone(),
+                resolved_images_cache: self.resolved_images_cache.clone(),
+                pending_images: Mutex::default(),
+                pending_rasterization_images: Mutex::default(),
+                pending_svg_elements_for_serialization: Mutex::default(),
+                animating_images: reflow_request.animating_images.clone(),
+                animation_timeline_value: reflow_request.animation_timeline_value,
+            });
 
-        let clamped_element_scrolls = self.build_stacking_context_tree_for_reflow(&reflow_request);
-        if clamped_element_scrolls.is_some() {
-            reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
-        }
-        if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
-            reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
-        }
-        if self.handle_update_scroll_node_request(&reflow_request) {
-            reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
-        }
+            let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
+                .restyle_and_build_trees(
+                    &mut reflow_request,
+                    document,
+                    root_element,
+                    &image_resolver,
+                    accessibility_damage.as_mut(),
+                );
+
+            let clamped_element_scrolls = self.build_stacking_context_tree_for_reflow(&reflow_request);
+            if clamped_element_scrolls.is_some() {
+                reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
+            }
+            if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
+                reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
+            }
+            if self.handle_update_scroll_node_request(&reflow_request) {
+                reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
+            }
+
+            if self.debug.is_enabled(DiagnosticsLoggingOption::FlowTree) &&
+                reflow_phases_run.contains(ReflowPhasesRun::RanLayout) &&
+                let Some(fragment_tree) = &*self.fragment_tree.borrow()
+            {
+                fragment_tree.print();
+            }
+
+            let pending_images = std::mem::take(&mut *image_resolver.pending_images.lock());
+            let pending_rasterization_images =
+                std::mem::take(&mut *image_resolver.pending_rasterization_images.lock());
+            let pending_svg_elements_for_serialization =
+                std::mem::take(&mut *image_resolver.pending_svg_elements_for_serialization.lock());
+
+            let lcp_candidate = self
+                .paint_timing_handler
+                .borrow()
+                .as_ref()
+                .map(|handler| handler.largest_contentful_paint_candidate())
+                .unwrap_or_default();
+
+            Some(ReflowResult {
+                clamped_element_scrolls: clamped_element_scrolls.unwrap_or_default(),
+                reflow_phases_run,
+                pending_images,
+                pending_rasterization_images,
+                pending_svg_elements_for_serialization,
+                iframe_sizes: Some(iframe_sizes),
+                changed_web_fonts,
+                lcp_candidate,
+                container_timing_records: std::mem::take(
+                    &mut *self.pending_container_timing_records.borrow_mut(),
+                ),
+                ..Default::default()
+            })
+        } else {
+            debug!("layout: No root node: bailing");
+            self.maybe_clear_layout_trees_and_send_empty_display_list(&reflow_request)
+        };
+
         let mut pending_accessibility_actions = vec![];
+        // We need to process updates to the accessibility tree even if the document has no
+        // root element. For example, we need to update the tree after the root element
+        // itself gets removed or to handle pending actions sent to the page.
         if self.handle_accessibility_tree_update(
-            &root_element.as_node(),
+            &document,
             accessibility_damage,
             reflow_accessibility,
             &mut pending_accessibility_actions,
             &mut reflow_statistics,
         ) {
-            reflow_phases_run.insert(ReflowPhasesRun::UpdatedAccessibilityTree);
+            let reflow_result = reflow_result.get_or_insert_default();
+            reflow_result
+                .reflow_phases_run
+                .insert(ReflowPhasesRun::UpdatedAccessibilityTree);
+            reflow_result.pending_accessibility_actions = pending_accessibility_actions;
+        }
+        if let Some(reflow_result) = reflow_result.as_mut() {
+            reflow_result.reflow_statistics = reflow_statistics;
         }
 
-        if self.debug.is_enabled(DiagnosticsLoggingOption::FlowTree) &&
-            reflow_phases_run.contains(ReflowPhasesRun::RanLayout) &&
-            let Some(fragment_tree) = &*self.fragment_tree.borrow()
-        {
-            fragment_tree.print();
-        }
-
-        let pending_images = std::mem::take(&mut *image_resolver.pending_images.lock());
-        let pending_rasterization_images =
-            std::mem::take(&mut *image_resolver.pending_rasterization_images.lock());
-        let pending_svg_elements_for_serialization =
-            std::mem::take(&mut *image_resolver.pending_svg_elements_for_serialization.lock());
-
-        let lcp_candidate = self
-            .paint_timing_handler
-            .borrow()
-            .as_ref()
-            .map(|handler| handler.largest_contentful_paint_candidate())
-            .unwrap_or_default();
-
-        Some(ReflowResult {
-            clamped_element_scrolls: clamped_element_scrolls.unwrap_or_default(),
-            reflow_phases_run,
-            pending_images,
-            pending_rasterization_images,
-            pending_svg_elements_for_serialization,
-            iframe_sizes: Some(iframe_sizes),
-            reflow_statistics,
-            changed_web_fonts,
-            lcp_candidate,
-            pending_accessibility_actions,
-            container_timing_records: std::mem::take(
-                &mut *self.pending_container_timing_records.borrow_mut(),
-            ),
-        })
+        reflow_result
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -1447,7 +1467,10 @@ impl LayoutThread {
             };
 
             if !token.should_traverse() {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
+                let root = layout_context.style_context.stylist.rule_tree().root();
+                unsafe {
+                    root.maybe_gc();
+                }
                 return Default::default();
             }
 
@@ -1511,7 +1534,10 @@ impl LayoutThread {
             }
 
             if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
+                let root = layout_context.style_context.stylist.rule_tree().root();
+                unsafe {
+                    root.maybe_gc();
+                }
                 return (
                     ReflowPhasesRun::empty(),
                     IFrameSizes::default(),
@@ -1579,7 +1605,10 @@ impl LayoutThread {
         }
 
         // GC the rule tree if some heuristics are met.
-        layout_context.style_context.stylist.rule_tree().maybe_gc();
+        let root = layout_context.style_context.stylist.rule_tree().root();
+        unsafe {
+            root.maybe_gc();
+        }
 
         let mut iframe_sizes = layout_context.iframe_sizes.lock();
         (
@@ -1731,15 +1760,14 @@ impl LayoutThread {
         );
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
-        stacking_context_tree.paint_info.paint_timing_report = paint_timing_handler
-            .mark_paint_timing(
-                reflow_request.paint_timing_eligible,
-                reflow_request.halt_lcp,
-            );
+        let (paint_timing_report, lcp_candidate) = paint_timing_handler.mark_paint_timing(
+            reflow_request.paint_timing_eligible,
+            reflow_request.halt_lcp,
+        );
+        stacking_context_tree.paint_info.paint_timing_report = paint_timing_report;
 
-        if let Some(lcp_candidate) = paint_timing_handler.largest_contentful_paint_candidate() {
-            stacking_context_tree.paint_info.lcp_candidate =
-                Some((lcp_candidate.id, lcp_candidate.area));
+        if let Some(candidate) = &lcp_candidate {
+            stacking_context_tree.paint_info.lcp_candidate = Some((candidate.id, candidate.size));
         } else {
             stacking_context_tree.paint_info.lcp_candidate = None;
         }
@@ -1791,7 +1819,7 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
-            self.paint_api.scroll_node_by_delta(
+            self.paint_api.scroll_node_to_offset(
                 self.webview_id,
                 self.id.into(),
                 offset,
@@ -1839,6 +1867,7 @@ impl LayoutThread {
         self.box_tree.borrow_mut().take();
         self.fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
+        self.need_new_stacking_context_tree.set(false);
         self.need_new_display_list.set(false);
 
         // If the last display list was also empty a new one is not necessary.
@@ -2040,7 +2069,7 @@ struct LayoutFontMetricsProvider(Arc<FontContext>);
 impl FontMetricsProvider for LayoutFontMetricsProvider {
     fn query_font_metrics(
         &self,
-        _vertical: bool,
+        vertical: bool,
         font: &Font,
         base_size: CSSPixelLength,
         _flags: QueryFontMetricsFlags,
@@ -2050,12 +2079,16 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             .0
             .font_group_with_size(ServoArc::new(font.clone()), base_size.into());
 
-        let Some(first_font_metrics) = font_group
-            .first(font_context)
-            .map(|font| font.metrics().clone())
-        else {
+        let Some(first_font) = font_group.first(font_context) else {
             return Default::default();
         };
+
+        let typographic_mode = if vertical {
+            TypographicMode::Vertical
+        } else {
+            TypographicMode::Horizontal
+        };
+        let first_font_metrics = first_font.metrics(typographic_mode);
 
         // Only use the x-height of this font if it is non-zero. Some fonts return
         // inaccurate metrics, which shouldn't be used.
@@ -2064,22 +2097,32 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             .map(CSSPixelLength::from);
 
         let zero_advance_measure = first_font_metrics
-            .zero_horizontal_advance
+            .zero_advance
             .or_else(|| {
+                // If the first font has the glyph then we are just missing vertical metrics
+                // and we want to avoid doing a search in that case.
+                if first_font.has_glyph_for('0') {
+                    return None;
+                }
                 font_group
                     .find_by_codepoint(font_context, '0', None, Language::UNKNOWN)?
-                    .metrics()
-                    .zero_horizontal_advance
+                    .metrics(typographic_mode)
+                    .zero_advance
             })
             .map(CSSPixelLength::from);
 
         let ic_width = first_font_metrics
-            .ic_horizontal_advance
+            .ic_advance
             .or_else(|| {
+                // If the first font has the glyph then we are just missing vertical metrics
+                // and we want to avoid doing a search in that case.
+                if first_font.has_glyph_for('\u{6C34}') {
+                    return None;
+                }
                 font_group
                     .find_by_codepoint(font_context, '\u{6C34}', None, Language::UNKNOWN)?
-                    .metrics()
-                    .ic_horizontal_advance
+                    .metrics(typographic_mode)
+                    .ic_advance
             })
             .map(CSSPixelLength::from);
 

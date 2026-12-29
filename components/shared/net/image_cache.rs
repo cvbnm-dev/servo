@@ -5,12 +5,11 @@
 use std::sync::Arc;
 
 use log::debug;
-use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use malloc_size_of::{MallocSizeOf as MallocSizeOfTrait, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::CrossProcessPaintApi;
-use pixels::{CorsStatus, ImageMetadata, RasterImage};
+use pixels::{CorsStatus, DecodedRasterImage, ImageCodec, ImageMetadata, RasterImage};
 use profile_traits::mem::Report;
-use resvg::usvg::{Font, fontdb};
 use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
@@ -22,33 +21,19 @@ use webrender_api::units::DeviceIntSize;
 use crate::FetchResponseMsg;
 use crate::request::CorsSettings;
 
-// ======================================================================
-// Aux structs and enums.
-// ======================================================================
-
 /// An interface for resolving font families and styles for SVG images.
-pub trait FontResolver: Sync + Send + MallocSizeOf {
-    /// Attempt to resolve a font reference using the provided database of fonts.
-    /// Adding new fonts to the database is allowed. Return an index into the database
-    /// if the font resolves to an entry, otherwise return None.
-    fn resolve(&self, font: &Font, database: &mut Arc<fontdb::Database>) -> Option<fontdb::ID>;
-    /// Backup resolve. Find a font that can represent `char` and is not in `excluded`.
-    fn resolve_fallback(
-        &self,
-        char: char,
-        excluded: &[fontdb::ID],
-        database: &mut Arc<fontdb::Database>,
-    ) -> Option<fontdb::ID>;
-}
+pub trait FontResolver: resvg::usvg::FontResolver + Sync + Send + MallocSizeOfTrait {}
 
 pub type VectorImageId = PendingImageId;
 
-// Represents either a raster image for which the pixel data is available
-// or a vector image for which only the natural dimensions are available
-// and thus requires a further rasterization step to render.
+/// Represents either a raster image for which the pixel data is available or a vector image for
+/// which only the natural dimensions are available and thus requires a further rasterization step
+/// to render.
 #[derive(Clone, Debug, MallocSizeOf)]
 pub enum Image {
+    /// A rasterized image. Pixel data is stored with premultiplied alpha.
     Raster(#[conditional_malloc_size_of] Arc<RasterImage>),
+    /// A vector image that must be rasterized before it can be displayed.
     Vector(VectorImage),
 }
 
@@ -288,4 +273,10 @@ pub trait ImageCache: Sync + Send {
 
     /// Clear the image cache.
     fn clear(&self);
+
+    /// Takes an encoded image as a buffer of bytes and returns a decoded [`DecodedImage`].
+    fn decode_image(&self, buffer: &[u8]) -> Option<DecodedRasterImage>;
+
+    /// Returns the ImageCodec directly.
+    fn codec(&self) -> Arc<dyn ImageCodec>;
 }

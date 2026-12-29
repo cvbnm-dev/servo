@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use script_bindings::codegen::GenericBindings::MediaElementAudioSourceNodeBinding::{
@@ -33,6 +33,7 @@ use crate::dom::bindings::codegen::Bindings::AudioContextBinding::{
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::AudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::AudioContextState;
 use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContext_Binding::BaseAudioContextMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::AudioContextLatencyCategoryOrDouble;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -102,15 +103,16 @@ impl AudioContext {
         let pipeline_id = window.pipeline_id();
         let context = AudioContext::new_inherited(options, pipeline_id)?;
         let context = reflect_dom_object_with_proto(cx, Box::new(context), window, proto);
-        context.resume();
+        context.resume(cx.no_gc());
+        window.Document().register_audio_context(context.upcast());
         Ok(context)
     }
 
-    fn resume(&self) {
+    fn resume(&self, no_gc: &NoGC) {
         // Step 5.
         if self.context.is_allowed_to_start() {
             // Step 6.
-            self.context.resume();
+            self.context.resume(no_gc);
         }
     }
 
@@ -232,6 +234,10 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
         let trusted_promise = TrustedPromise::from(&promise);
         match self.context.audio_context_impl().lock().unwrap().close() {
             Some(_) => {
+                self.global()
+                    .as_window()
+                    .Document()
+                    .unregister_audio_context(self.upcast());
                 let base_context = Trusted::new(&self.context);
                 let context = Trusted::new(self);
                 self.global().task_manager().dom_manipulation_task_source().queue(

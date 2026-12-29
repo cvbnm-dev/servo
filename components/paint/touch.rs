@@ -5,7 +5,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use embedder_traits::{InputEventId, PaintHitTestResult, Scroll, TouchEventType, TouchId};
+use embedder_traits::{
+    InputEventId, PaintHitTestResult, Scroll, TouchEventType, TouchId, TouchPointerType,
+};
 use euclid::{Point2D, Scale, Vector2D};
 use log::{debug, error, warn};
 use paint_api::display_list::{ScrollType, TouchAction};
@@ -79,6 +81,17 @@ pub(crate) enum TouchIdMoveTracking {
     Remove,
 }
 
+/// How a `touchmove` should be forwarded to script once the paint side has
+/// computed the scroll action it triggers.
+pub(crate) enum MoveDispatch {
+    /// The move belongs to no touch point of this WebView.
+    Drop,
+    /// Within the slop: forward for the `pointermove` only.
+    WithinSlop,
+    /// Forward as a normal `touchmove`.
+    Dispatch,
+}
+
 /// The axis of a pan gesture. Once panning begins, the gesture is locked to the
 /// dominant axis for the rest of the sequence, so that e.g. a vertical pan that
 /// passes over a horizontally scrollable element keeps scrolling the page instead
@@ -125,7 +138,8 @@ impl PanPolicy {
 }
 
 /// Input captured at touch-down for deciding [`PanPolicy`] at pan-start.
-/// `touch_action` and the structurally scrollable axes of the hit node.
+/// `touch_action` is the effective restriction from the hit element up to the
+/// nearest pannable scroll container; the scrollable axes are those of the hit node.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PanPolicyInput {
     pub touch_action: TouchAction,
@@ -367,6 +381,42 @@ impl TouchHandler {
             .is_none_or(|sequence| sequence.prevent_move == TouchMoveAllowed::Allowed)
     }
 
+    /// How a `touchmove` that produced no scroll action should be forwarded.
+    ///
+    /// <https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/input/touch_event_manager.cc;l=371-374;drc=97cb7e40cf404998cc6a7b0e05ca7a0c84663926>
+    /// Blink withholds touchmove events within its touch slop
+    /// until the gesture is known to be a single-finger scroll.
+    /// This prevents sub-threshold jitter that may be used in script.
+    pub(crate) fn move_dispatch(
+        &self,
+        sequence_id: TouchSequenceId,
+        pointer_type: TouchPointerType,
+    ) -> MoveDispatch {
+        // The sequence has been deleted (up/cancel handled, or fling ended).
+        // Possible due to cross-WebView move.
+        let Some(sequence) = self.touch_sequence_map.get(&sequence_id) else {
+            return MoveDispatch::Drop;
+        };
+        // 1. Initial simulated dummy sequence.
+        // 2. Already all points up, but sequence has not yet been deleted.
+        // 3. fling / PendingFling / PendingClick
+        // Possible due to cross-WebView move.
+        if sequence.touch_count() == 0 {
+            return MoveDispatch::Drop;
+        }
+        // The slop only applies to the undecided phase of a single-finger touch gesture.
+        // `prevent_click` is set when a second touch point appears or the pan begins,
+        // and never cleared.
+        if pointer_type != TouchPointerType::Touch ||
+            sequence.touch_count() > 1 ||
+            sequence.prevent_click ||
+            sequence.prevent_move == TouchMoveAllowed::Prevented
+        {
+            return MoveDispatch::Dispatch;
+        }
+        MoveDispatch::WithinSlop
+    }
+
     pub(crate) fn take_pending_touch_move_actions(
         &mut self,
         sequence_id: TouchSequenceId,
@@ -567,8 +617,8 @@ impl TouchHandler {
                             }))
                         },
                     }
-                } else if delta.x.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale ||
-                    delta.y.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale
+                } else if delta.x.abs() >= TOUCH_PAN_MIN_SCREEN_PX * scale ||
+                    delta.y.abs() >= TOUCH_PAN_MIN_SCREEN_PX * scale
                 {
                     let _span = profile_traits::info_span!(
                         "TouchHandler::ScrollBegin",

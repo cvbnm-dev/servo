@@ -18,7 +18,10 @@ crate-type = ["rlib"]
 [features]
 # Note: Servoshell does not use the default features of servo, so you also
 # need to add feature-groups that should be default to ports/servoshell/Cargo.toml
-default = ["aws-lc-rs", "bundled", "clipboard", "default_tooling", "js_jit", "multiprocess", "harfrust"]
+default = ["aws-lc-rs", "bundled", "clipboard", "default_tooling", "js_jit", "multiprocess"]
+
+# Conformance checks of the storage SQL implementation, for development.
+storage-sql-conformance = ["dep:vedro-sql", "dep:vedro-sqlite", "storage/storage-sql-conformance"]
 
 ## Convenience feature groups, to select multiple related features for a sensible
 #  configuration with `--no-default-features` build
@@ -49,10 +52,6 @@ background_hang_monitor = ["servo-background-hang-monitor/sampler"]
 
 # Allow brotli to be used for compression and decompression in TransportStream JavaScript API
 brotli-compression-stream = ["script/brotli-compression-stream"]
-
-# Shaping backends
-harfrust = ["fonts/harfrust"]
-harfbuzz = ["fonts/harfbuzz"]
 
 # This is slightly magical, but this will also work on ohos, where `servo-default-resource` is not added,
 # which makes `baked-in-resources a no-op (as intended) on ohos (and perhaps other platforms in the future).
@@ -108,7 +107,6 @@ tracing = [
     "script/tracing",
     "net/tracing",
 ]
-vello = ["servo-constellation/vello"]
 
 ## Enable SubtleCrypto in the WebCrypto API (<https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API>)
 ## Without this feature only the core `Crypto` Object is available.
@@ -168,6 +166,7 @@ net_traits = { workspace = true }
 paint = { workspace = true }
 paint_api = { workspace = true }
 parking_lot = { workspace = true }
+pixels = { workspace = true }
 profile = { workspace = true }
 profile_traits = { workspace = true }
 rustc-hash = { workspace = true }
@@ -196,6 +195,8 @@ surfman = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, optional = true }
 url = { workspace = true }
+vedro-sql = { workspace = true, optional = true }
+vedro-sqlite = { workspace = true, optional = true }
 webgl = { workspace = true, default-features = false, optional = true }
 webgpu = { workspace = true, optional = true }
 webrender = { workspace = true }
@@ -234,6 +235,7 @@ ohos-pasteboard = { workspace = true, optional = true }
 
 [dev-dependencies]
 accesskit_consumer = { workspace = true }
+base64 = { workspace = true }
 content-security-policy = { workspace = true }
 gleam = { workspace = true }
 glow = { workspace = true }
@@ -246,6 +248,7 @@ rustls = { workspace = true, default-features = false }
 # This must always be a path dependency, we don't want to add a dependency on a
 # crates.io version of ourselves - we want to enable a feature of ourselves.
 servo = { path = ".", features = ["testbinding", "tracing", "webgl"] }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 winit = { workspace = true }
 
@@ -254,4 +257,8 @@ workspace = true
 
 [[test]]
 name = "multiprocess"
+harness = false
+
+[[test]]
+name = "multiprocess_image_codec"
 harness = false

@@ -58,6 +58,10 @@ pub fn set(preferences: Preferences) {
     // Map between Stylo preference names and Servo preference names.
     stylo_static_prefs::set_pref!("layout.threads", preferences.layout_threads as i32);
     stylo_static_prefs::set_pref!(
+        "layout.css.anchor-positioning.enabled",
+        preferences.layout_css_anchor_positioning_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.backdrop-filter.enabled",
         preferences.layout_css_backdrop_filter_enabled
     );
@@ -77,14 +81,37 @@ pub fn set(preferences: Preferences) {
         "layout.css.font-variations.enabled",
         preferences.layout_css_font_variations_enabled
     );
+    // The `display: math` CSS value is part of the same experimental MathML feature
+    // as the `MathMLElement` interface, so a single pref enables both.
+    stylo_static_prefs::set_pref!(
+        "layout.css.display-math.enabled",
+        preferences.mathml_core_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.math-properties.enabled",
+        preferences.mathml_core_enabled
+    );
     stylo_static_prefs::set_pref!(
         "layout.css.webkit-text-fill-color.enabled",
         preferences.layout_css_webkit_text_fill_color_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.text-combine-upright.enabled",
+        preferences.layout_css_writing_mode_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.writing-mode.enabled",
         preferences.layout_css_writing_mode_enabled
     );
+    stylo_static_prefs::set_pref!(
+        "layout.css.writing-mode.sideways.enabled",
+        preferences.layout_css_writing_mode_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.writing-mode.text-orientation.enabled",
+        preferences.layout_css_writing_mode_enabled
+    );
+    stylo_static_prefs::set_pref!("layout.css.baseline-metric.modern.enabled", true);
 
     *PREFERENCES.write().unwrap() = preferences;
 
@@ -120,12 +147,6 @@ pub struct Preferences {
     pub fonts_monospace: String,
     pub fonts_default_size: u64,
     pub fonts_default_monospace_size: u64,
-    /// Shaping backend:
-    ///
-    /// - harfrust - Use HarfRust shaper
-    /// - harfbuzz - Use HarfBuzz shaper
-    /// - compare  - debug setting which runs both shaping backends, diffs output and compares performance.
-    pub fonts_shaping_backend: String,
     /// The amount of time that a half cycle of a text caret blink takes in milliseconds.
     /// If this value is less than or equal to zero, then caret blink is disabled.
     pub editing_caret_blink_time: u64,
@@ -151,11 +172,10 @@ pub struct Preferences {
     // feature: Media Capture and Streams API | #26861 | Web/API/Media_Capture_and_Streams_API
     pub dom_canvas_capture_enabled: bool,
     pub dom_canvas_text_enabled: bool,
-    /// Selects canvas backend
+    /// Selects the canvas backend.
     ///
-    /// Available values:
-    /// - vello
-    /// - Everything else selects vello_cpu
+    /// The only implemented backend is `vello_cpu`; empty and unknown values
+    /// also select it, to make it easier to add backends in future.
     pub dom_canvas_backend: String,
     /// Maximum number of buffered canvas commands before an automatic flush is triggered.
     ///
@@ -230,6 +250,8 @@ pub struct Preferences {
     pub dom_sharedworker_enabled: bool,
     pub dom_servo_helpers_enabled: bool,
     pub dom_servoparser_async_html_tokenizer_enabled: bool,
+    // feature: Web Speech API | #38270 | Web/API/Web_Speech_API
+    pub dom_speech_synthesis_enabled: bool,
     pub dom_testbinding_enabled: bool,
     pub dom_testbinding_prefcontrolled_enabled: bool,
     pub dom_testbinding_prefcontrolled2_enabled: bool,
@@ -337,6 +359,8 @@ pub struct Preferences {
     // feature: Largest Contentful Paint | #42000 | Web/API/LargestContentfulPaint
     pub largest_contentful_paint_enabled: bool,
     pub layout_animations_test_enabled: bool,
+    // feature: CSS Anchor Positioning | #50272 | Web/CSS/Guides/Anchor_positioning
+    pub layout_css_anchor_positioning_enabled: bool,
     /// Enable support for `aspect-ratio` on non-replaced boxes.
     pub layout_css_aspect_ratio_enabled: bool,
     pub layout_css_backdrop_filter_enabled: bool,
@@ -391,9 +415,10 @@ pub struct Preferences {
     pub network_enforce_tls_enabled: bool,
     pub network_enforce_tls_localhost: bool,
     pub network_enforce_tls_onion: bool,
-    pub network_http_cache_disabled: bool,
-    /// The path to a disk cache file. Empty string disables the disk cache.
-    pub network_http_disk_cache: String,
+    /// Whether or not the HTTP cache is enabled.
+    pub network_http_cache_enabled: bool,
+    /// Whether or not the HTTP disk cache is enabled.
+    pub network_http_disk_cache_enabled: bool,
     /// Maximum size of the disk cache file in bytes.
     pub network_http_disk_cache_size: u64,
     /// A url for a http proxy. We treat an empty string as no proxy.
@@ -425,6 +450,8 @@ pub struct Preferences {
     pub session_history_max_length: i64,
     /// The background color of shell's viewport. This will be used by OpenGL's `glClearColor`.
     pub shell_background_color_rgba: [f64; 4],
+    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
+    pub storage_enabled: bool,
     pub webgl_testing_context_creation_error: bool,
     /// Maximum number of workers for the main thread pool
     pub thread_pool_workers_max: u64,
@@ -513,6 +540,7 @@ impl Preferences {
             dom_sharedworker_enabled: true,
             dom_servo_helpers_enabled: false,
             dom_servoparser_async_html_tokenizer_enabled: false,
+            dom_speech_synthesis_enabled: false,
             dom_testbinding_enabled: false,
             dom_testbinding_prefcontrolled2_enabled: false,
             dom_testbinding_prefcontrolled_enabled: false,
@@ -563,7 +591,6 @@ impl Preferences {
             fonts_monospace: String::new(),
             fonts_sans_serif: String::new(),
             fonts_serif: String::new(),
-            fonts_shaping_backend: String::new(),
             gfx_precache_shaders: false,
             gfx_text_antialiasing_enabled: true,
             gfx_subpixel_text_antialiasing_enabled: true,
@@ -605,6 +632,7 @@ impl Preferences {
             container_timing_enabled: false,
             largest_contentful_paint_enabled: false,
             layout_animations_test_enabled: false,
+            layout_css_anchor_positioning_enabled: false,
             layout_css_aspect_ratio_enabled: false,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
@@ -627,9 +655,9 @@ impl Preferences {
             network_enforce_tls_enabled: false,
             network_enforce_tls_localhost: false,
             network_enforce_tls_onion: false,
-            network_http_cache_disabled: false,
-            network_http_disk_cache: String::new(),
-            network_http_disk_cache_size: 1024 * 1024 * 100, // Roughtly 100MB
+            network_http_cache_enabled: true,
+            network_http_disk_cache_enabled: false,
+            network_http_disk_cache_size: 1024 * 1024 * 100, // Roughly 100MB
             network_http_proxy_uri: String::new(),
             network_https_proxy_uri: String::new(),
             network_http_no_proxy: String::new(),
@@ -640,6 +668,7 @@ impl Preferences {
             perf_thread_boost_enabled: true,
             session_history_max_length: 20,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
+            storage_enabled: true,
             log_filter: String::new(),
             thread_pool_workers_max: 4,
             thread_pool_async_runtime_workers_max: 6,

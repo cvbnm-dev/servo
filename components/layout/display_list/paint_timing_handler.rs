@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use app_units::Au;
-use euclid::Rect;
+use euclid::{Rect, Size2D};
 use layout_api::{ContainerTimingRecord, LCPCandidate};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::PaintTimingReport;
@@ -18,17 +18,17 @@ use servo_geometry::FastLayoutTransform;
 use servo_url::ServoUrl;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
-use webrender_api::units::{LayoutRect, LayoutSize};
+use webrender_api::units::{LayoutPixel, LayoutRect, LayoutSize};
 
 use super::painted_region::PaintedRegion;
 use crate::fragment_tree::{BaseFragment, FragmentFlags, Tag};
 use crate::query::transform_f32_rectangle;
 
-/// <https://w3c.github.io/paint-timing/#pending-image-record>
+/// <https://www.w3.org/TR/paint-timing/#pending-image-record>
 /// Different struct from spec, but fulfulling the same purpose.
 struct PendingImageRecord {
     /// The image element this record belongs to.
-    /// for <https://w3c.github.io/paint-timing/#pending-image-record-element>
+    /// for <https://www.w3.org/TR/paint-timing/#pending-image-record-element>
     tag: Option<Tag>,
     /// The image rect (adjusted for object-fit/object-position).
     bounds: LayoutRect,
@@ -38,7 +38,7 @@ struct PendingImageRecord {
     transform: FastLayoutTransform,
     /// The image URL, if the image has one.
     url: Option<ServoUrl>,
-    /// <https://w3c.github.io/paint-timing/#pending-image-record-loadtime>
+    /// <https://www.w3.org/TR/paint-timing/#pending-image-record-loadtime>
     load_time: Option<CrossProcessInstant>,
     /// Intrinsic width, used for upscaling normalization.
     natural_width: Option<Au>,
@@ -46,7 +46,7 @@ struct PendingImageRecord {
     natural_height: Option<Au>,
 }
 
-/// <https://w3c.github.io/paint-timing/#sec-recording-paint-timing>
+/// <https://www.w3.org/TR/paint-timing/#sec-recording-paint-timing>
 /// > Each Element has a set of owned text nodes, which is an ordered set of
 /// > Text nodes, initially empty.
 ///
@@ -55,7 +55,7 @@ struct PendingImageRecord {
 struct TextRecord {
     /// The tag of containing box fragment these texts belongs to.
     tag: Tag,
-    /// <https://w3c.github.io/paint-timing/#set-of-owned-text-nodes>
+    /// <https://www.w3.org/TR/paint-timing/#set-of-owned-text-nodes>
     /// Collection of border_boxes of all Text nodes accumulated
     border_boxes: Vec<LayoutRect>,
     /// The containing element's computed style
@@ -161,8 +161,8 @@ pub(crate) struct PaintTimingHandler {
     previously_reported_paints: PaintTimingReport,
     /// Counter for generating unique LCP candidate UUIDs.
     lcp_next_uuid: u64,
-    /// The LCP candidate, it may be a image or text.
-    lcp_candidate: Option<LCPCandidate>,
+    /// <https://www.w3.org/TR/largest-contentful-paint/#current-largest-contentful-paint-candidate>
+    current_lcp_candidate: Option<LCPCandidate>,
     /// The set of image nodes that have been reported as LCP candidates.
     reported_image_nodes: HashSet<OpaqueNode>,
     /// <https://www.w3.org/TR/paint-timing/#images-pending-rendering>
@@ -193,7 +193,7 @@ impl PaintTimingHandler {
             is_document_contentful: false,
             previously_reported_paints: PaintTimingReport::default(),
             lcp_next_uuid: 0,
-            lcp_candidate: None,
+            current_lcp_candidate: None,
             viewport_rect: LayoutRect::from_size(viewport_size),
             reported_image_nodes: HashSet::new(),
             images_pending_rendering: Vec::new(),
@@ -204,6 +204,13 @@ impl PaintTimingHandler {
             container_timing_pending: FxHashMap::default(),
             dirty_containers: FxHashSet::default(),
         }
+    }
+
+    /// Returns a next id for a new largest-contentful-paint candidate.
+    fn next_lcp_candidate_id(&mut self) -> LCPCandidateID {
+        let id = LCPCandidateID(self.lcp_next_uuid);
+        self.lcp_next_uuid += 1;
+        id
     }
 
     /// Marks the current display list as containing a paintable item.
@@ -299,13 +306,17 @@ impl PaintTimingHandler {
         &self,
         intersection_rect: LayoutRect,
         candidate_type: LCPCandidateType<'_>,
-    ) -> Option<f32> {
+    ) -> Option<(usize, Size2D<u32, LayoutPixel>)> {
         // Step 1. Let width be intersectionRect's width, rounded up to the
         // nearest integer.
+        let mut width = intersection_rect.width().ceil();
+
         // Step 2. Let height be intersectionRect's height, rounded up to the
         // nearest integer.
+        let mut height = intersection_rect.height().ceil();
+
         // Step 3. Let size be width * height.
-        let mut size = intersection_rect.area();
+        let mut size = width * height;
 
         // Step 4. Let root be document's browsing context's top-level browsing
         // context's active document.
@@ -352,10 +363,14 @@ impl PaintTimingHandler {
 
             // Step 8.6: Set width to intersectingClientContentRect's width,
             // rounded up to the nearest integer.
+            width = intersecting_client_content_rect.width().ceil();
+
             // Step 8.7: Set height to intersectingClientContentRect's height,
             // rounded up to the nearest integer.
+            height = intersecting_client_content_rect.height().ceil();
+
             // Step 8.8: Set size to width * height.
-            size = intersecting_client_content_rect.area();
+            size = width * height;
 
             // Step 8.9: Let naturalArea be imageRequest's natural width * imageRequest's natural height.
             if let (Some(natural_width), Some(natural_height)) =
@@ -384,7 +399,7 @@ impl PaintTimingHandler {
 
         // Step 9: Return an effective visual size result with size set to size,
         // width set to width, and height set to height.
-        Some(size)
+        Some((size as usize, Size2D::new(width as u32, height as u32)))
     }
 
     /// <https://www.w3.org/TR/largest-contentful-paint/#compute-a-new-largest-contentful-paint-candidate>
@@ -403,11 +418,12 @@ impl PaintTimingHandler {
     ) -> Option<LCPCandidate> {
         // Step 1. Let currentSize be currentCandidate’s size if
         // currentCandidate is not null or 0 otherwise.
-        // Step 2. Let largestSize be currentSize.
-        let mut largest_size = self
-            .lcp_candidate
+        let current_size = self
+            .current_lcp_candidate
             .as_ref()
-            .map_or(0.0, |candidate| candidate.area as f32);
+            .map_or(0, |candidate| candidate.size);
+        // Step 2. Let largestSize be currentSize.
+        let mut largest_size = current_size;
 
         // Step 3. Let newCandidate be null.
         let mut new_candidate = None;
@@ -437,24 +453,23 @@ impl PaintTimingHandler {
                 self.effective_visual_size(intersection_rect, LCPCandidateType::Image(&record));
 
             // Step 4.5. If result is null, continue.
-            let Some(result) = result else {
+            let Some((size, dimensions)) = result else {
                 continue;
             };
             // Step 4.6. If result's size is less than or equal to
             // largestSize, continue.
-            if result <= largest_size {
+            if size <= largest_size {
                 continue;
             }
 
             // Step 4.7. Set largestSize to result’s size.
-            largest_size = result;
+            largest_size = size;
 
             // Step 4.8. Set newCandidate to be a new largest contentful paint candidate ...
-            let uuid = self.lcp_next_uuid;
-            self.lcp_next_uuid += 1;
             new_candidate = Some(LCPCandidate::new(
-                LCPCandidateID(uuid),
-                result as usize,
+                self.next_lcp_candidate_id(),
+                size,
+                dimensions,
                 record.url,
                 record.tag.map(|tag| tag.node),
                 record.load_time,
@@ -495,24 +510,23 @@ impl PaintTimingHandler {
             let result = self.effective_visual_size(intersection_rect, LCPCandidateType::Text);
 
             // Step 5.5. If result is null, continue.
-            let Some(result) = result else {
+            let Some((size, dimensions)) = result else {
                 continue;
             };
             // Step 5.6. If result's size is less than or equal to
             // largestSize, continue.
-            if result <= largest_size {
+            if size <= largest_size {
                 continue;
             }
 
             // Step 5.7. Set largestSize to result’s size.
-            largest_size = result;
+            largest_size = size;
 
             // Step 5.8. Set newCandidate to be a new largest contentful paint candidate ...
-            let uuid = self.lcp_next_uuid;
-            self.lcp_next_uuid += 1;
             new_candidate = Some(LCPCandidate::new(
-                LCPCandidateID(uuid),
-                result as usize,
+                self.next_lcp_candidate_id(),
+                size,
+                dimensions,
                 None,
                 Some(record.tag.node),
                 None,
@@ -534,31 +548,32 @@ impl PaintTimingHandler {
         halt_lcp: bool,
         painted_images: Vec<PendingImageRecord>,
         painted_text_nodes: HashMap<OpaqueNode, TextRecord>,
-    ) {
+    ) -> Option<LCPCandidate> {
         // Step 1. Let window be document’s relevant global object.
         // Step 2. If either of window’s has dispatched scroll event or has
         // dispatched input event is true, return.
         if halt_lcp {
-            return;
+            return None;
         }
 
         // Step 3. Let newCandidate be the result of computing a new largest
         // contentful paint candidate given document, paintedImages,
         // paintedTextNodes, and document’s current largest contentful paint
         // candidate.
-        self.lcp_candidate = self.compute_new_lcp_candidate(painted_images, painted_text_nodes);
+        let new_candidate = self.compute_new_lcp_candidate(painted_images, painted_text_nodes);
 
         // Step 4. If newCandidate is null, return.
+        let new_candidate = new_candidate?;
+
         // Step 5. Set document’s current largest contentful paint candidate to
         // newCandidate.
-        // Note: Step 4-5 are fulfilled by the assignment above, as the new
-        // candidate wether `None or Some` is computed and assigned to the
-        // current candidate.
+        self.current_lcp_candidate = Some(new_candidate.clone());
 
         // Step 6. Let entry be the result of creating a LargestContentfulPaint
         // entry with newCandidate, paintTimingInfo, and document.
         // Step 7. Queue the PerformanceEntry entry.
         // Note: Step 6-7 are handled in script.
+        Some(new_candidate)
     }
 
     /// Accumulate a painted text or image fragment, painted by `node`, into the Container
@@ -710,20 +725,16 @@ impl PaintTimingHandler {
     }
 
     /// <https://www.w3.org/TR/paint-timing/#mark-paint-timing>
-    ///
-    /// Note: Step 10 is not in the current version of the specifications.
-    /// Refer <https://github.com/w3c/paint-timing/issues/122> for details on
-    /// the issue and for the modified steps yet to be merged.
     #[servo_tracing::instrument(name = "Mark Paint Timing", skip_all, fields(halt_lcp = halt_lcp))]
     pub(crate) fn mark_paint_timing(
         &mut self,
         paint_timing_eligible: bool,
         halt_lcp: bool,
-    ) -> PaintTimingReport {
+    ) -> (PaintTimingReport, Option<LCPCandidate>) {
         // Step 1. If the document's browsing context is not paint-timing
         // eligible, return.
         if !paint_timing_eligible {
-            return PaintTimingReport::default();
+            return (PaintTimingReport::default(), None);
         }
 
         // Step 2. Let paintTimingInfo be a new paint timing info, whose
@@ -761,45 +772,42 @@ impl PaintTimingHandler {
                 .filter(|(node, _record)| self.elements_with_rendered_text.insert(*node))
                 .collect();
 
-        // Step 7. Let reportedPaints be the document’s set of previously
-        // reported paints. (Directly accessing)
+        // TODO Step 7. Let frameTimingInfo be document’s current frame timing info.
+        // TODO Step 8. Set document’s current frame timing info to null.
 
-        // TODO Step 8. Let frameTimingInfo be document’s current frame timing info.
-        // TODO Step 9. Set document’s current frame timing info to null.
-
-        // Step 10. Let flushPaintTimings be the following steps:
+        // Step 9. Let flushPaintTimings be the following steps:
 
         // Note: A new PaintTimingReport to accumulate the paints.
         let mut paint_timing_report = PaintTimingReport::default();
 
-        // Step 10.1. If document should report first paint, then:
-        // Note: This step is not in the current version of the specifications,
-        // are waiting to be merged at w3c/paint-timing#123.
+        // Step 9.1. If document should report first paint, then:
         if self.should_report_first_paint() {
-            // Step 10.1.1. Report paint timing given document, "first-paint",
+            // Step 9.1.1. Report paint timing given document, "first-paint",
             // and paintTimingInfo.
             paint_timing_report.insert(PaintTimingReport::FirstPaint);
         }
 
-        // Step 10.2. If document should report first contentful paint, then:
+        // Step 9.2. If document should report first contentful paint, then:
         if self.should_report_first_contentful_paint() {
-            // Step 10.2.1. Report paint timing given document,
+            // Step 9.2.1. Report paint timing given document,
             // "first-contentful-paint", and paintTimingInfo.
             paint_timing_report.insert(PaintTimingReport::FirstContentfulPaint);
         }
 
-        // Step 10.3. Report largest contentful paint given document,
+        // Step 9.3. Report largest contentful paint given document,
         // paintTimingInfo, paintedImages and paintedTextNodes.
-        self.report_largest_contentful_paint(halt_lcp, painted_images, painted_text_nodes);
+        let lcp_candidate =
+            self.report_largest_contentful_paint(halt_lcp, painted_images, painted_text_nodes);
 
         // Note: Append the newly reported paints aka [`PaintTimingReport`] to
         // the document's set of previously reported paints.
         self.previously_reported_paints |= paint_timing_report;
 
-        paint_timing_report
+        (paint_timing_report, lcp_candidate)
     }
 
+    /// <https://www.w3.org/TR/largest-contentful-paint/#current-largest-contentful-paint-candidate>
     pub(crate) fn largest_contentful_paint_candidate(&self) -> Option<LCPCandidate> {
-        self.lcp_candidate.clone()
+        self.current_lcp_candidate.clone()
     }
 }

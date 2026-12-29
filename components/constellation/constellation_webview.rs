@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
-use embedder_traits::{InputEvent, MouseLeftViewportEvent, PageVisibility, Theme, ViewportDetails};
+use embedder_traits::{InputEvent, LoadStatus, MouseLeftViewportEvent, PageVisibility, Theme, ViewportDetails};
 use euclid::Size2D;
 use log::{debug, warn};
 use paint_api::{PaintMessage, PaintProxy};
@@ -28,6 +28,10 @@ use crate::session_history::{JointSessionHistory, SessionHistoryChange};
 pub(crate) struct ConstellationWebView {
     /// The [`WebViewId`] of this [`ConstellationWebView`].
     webview_id: WebViewId,
+
+    /// The last load status sent to the embedder. This is initialized to `LoadStatus::Started` to
+    /// match the embedder.
+    load_status: LoadStatus,
 
     /// The [`PipelineId`] of the currently active pipeline at the top level of this WebView.
     pub active_top_level_pipeline_id: Option<PipelineId>,
@@ -118,6 +122,7 @@ impl ConstellationWebView {
     ) -> Self {
         Self {
             webview_id,
+            load_status: LoadStatus::Started,
             user_content_manager_id,
             active_top_level_pipeline_id: None,
             active_top_level_pipeline_epoch: Epoch::default(),
@@ -167,6 +172,14 @@ impl ConstellationWebView {
             has_system_focus: Cell::new(self.has_system_focus),
             initial_page_visibility: self.initial_page_visibility,
         }
+    }
+
+    pub(crate) fn load_status(&self) -> LoadStatus {
+        self.load_status
+    }
+
+    pub(crate) fn set_load_status(&mut self, load_status: LoadStatus) {
+        self.load_status = load_status;
     }
 
     /// Set whether or not this [`ConstellationWebView`] is hidden, returning true if the
@@ -368,6 +381,10 @@ impl ConstellationWebView {
                 change.browsing_context_id == browsing_context_id
             })
             .collect()
+    }
+
+    pub(crate) fn remove_all_pending_changes(&mut self) -> Vec<SessionHistoryChange> {
+        std::mem::take(&mut self.pending_changes)
     }
 
     #[servo_tracing::instrument(skip_all)]

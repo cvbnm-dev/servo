@@ -112,12 +112,13 @@ use embedder_traits::navigation_observation::{Step, record};
 use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
-    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
-    GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
-    JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
-    MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
-    WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EmbedderProxy,
+    FocusSequenceNumber, GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome,
+    JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
+    MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction,
+    MouseButtonEvent, NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails,
+    WakeLockDelegate, WakeLockType, WebDriverCommandMsg, WebDriverLoadStatusMessage,
+    WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
@@ -134,6 +135,7 @@ use paint_api::{
     PaintMessage, PaintProxy, PinchZoomInfos, PipelineExitSource, SendableFrameTree,
     WebRenderExternalImageIdManager,
 };
+use pixels::ImageCodec;
 use profile_traits::mem::ProfilerMsg;
 use profile_traits::{mem, time};
 use rand::rngs::SmallRng;
@@ -169,13 +171,15 @@ use servo_constellation_traits::{
     PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
-    SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
-    TraversalDirection, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
+    SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
+    SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
+    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
 };
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
-use storage_traits::client_storage::ClientStorageThreadMessage;
+use storage_traits::client_storage::connection::ToClient;
+use storage_traits::client_storage::{ClientStorageThreadMessage, StorageKey};
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
 #[cfg(feature = "webgpu")]
@@ -194,6 +198,7 @@ use crate::event_loop::EventLoop;
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
+use crate::sharedworker::{SharedWorkerManagerHost, SharedWorkerUnprivilegedContent};
 
 struct PendingApprovalNavigation {
     load_data: LoadData,
@@ -429,6 +434,17 @@ pub struct Constellation<STF, SWF> {
     /// A map of origin to sender to a Service worker manager.
     sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerMsg>>,
 
+    /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
+    shared_worker_managers: HashMap<
+        (ImmutableOrigin, bool),
+        (ScriptEventLoopId, GenericSender<SharedWorkerManagerMessage>),
+    >,
+    shared_worker_manager_hosts: HashMap<ScriptEventLoopId, SharedWorkerManagerHost>,
+    shared_worker_exit_sender: Sender<ScriptEventLoopId>,
+    shared_worker_exit_receiver: Receiver<ScriptEventLoopId>,
+    shared_worker_owner_activity: HashMap<PipelineId, bool>,
+    shared_worker_has_loading_document: bool,
+
     /// A channel for the constellation to send messages to the
     /// time profiler thread.
     pub(crate) time_profiler_chan: time::ProfilerChan,
@@ -576,6 +592,9 @@ pub struct InitialConstellationState {
     #[cfg(feature = "bluetooth")]
     pub bluetooth_thread: GenericSender<BluetoothRequest>,
 
+    /// The [`ImageCodec`] to use when creating new image caches.
+    pub image_codec: Arc<dyn ImageCodec>,
+
     /// A proxy to the `SystemFontService` which manages the list of system fonts.
     pub system_font_service: Arc<SystemFontServiceProxy>,
 
@@ -658,6 +677,7 @@ where
                 let (sw_manager_sender, sw_manager_ipc_receiver) =
                     generic_channel::channel().expect("ipc channel failure");
                 let sw_manager_receiver = sw_manager_ipc_receiver.route_preserving_errors();
+                let (shared_worker_exit_sender, shared_worker_exit_receiver) = unbounded();
 
                 // If we are in multiprocess mode,
                 // a dedicated per-process hang monitor will be initialized later inside the content process.
@@ -700,6 +720,12 @@ where
                     event_loops: Default::default(),
                     sw_manager_sender,
                     sw_manager_receiver,
+                    shared_worker_managers: Default::default(),
+                    shared_worker_manager_hosts: HashMap::new(),
+                    shared_worker_exit_sender,
+                    shared_worker_exit_receiver,
+                    shared_worker_owner_activity: Default::default(),
+                    shared_worker_has_loading_document: false,
                     service_workers_pending_update: Default::default(),
                     namespace_receiver,
                     namespace_ipc_sender,
@@ -771,6 +797,7 @@ where
                     event_loop_join_handles: Default::default(),
                     privileged_urls: state.privileged_urls,
                     image_cache_factory: Arc::new(ImageCacheFactoryImpl::new(
+                        state.image_codec.clone(),
                         broken_image_icon_data,
                     )),
                     user_contents_for_manager_id: Default::default(),
@@ -812,12 +839,16 @@ where
 
     /// The main event loop for the constellation.
     fn run(&mut self) {
-        while !self.shutting_down || !self.pipelines.is_empty() {
+        while !self.shutting_down ||
+            !self.pipelines.is_empty() ||
+            !self.shared_worker_manager_hosts.is_empty()
+        {
             // Randomly close a pipeline if --random-pipeline-closure-probability is set
             // This is for testing the hardening of the constellation.
             self.maybe_close_random_pipeline();
             self.handle_request();
             self.finish_completed_session_history_traversal_requests();
+            self.update_shared_worker_lifetimes();
             self.clean_up_finished_script_event_loops();
         }
         self.handle_shutdown();
@@ -926,7 +957,7 @@ where
         // If this is an about:blank or about:srcdoc load, it must share the creator's
         // event loop. This must match the logic in the ScriptThread when determining
         // the proper origin.
-        if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc" {
+        if load_data.url.matches_about_blank() || load_data.url.is_about_srcdoc() {
             if let Some(parent) =
                 parent_pipeline_id.and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
             {
@@ -1192,6 +1223,7 @@ where
         #[derive(Debug)]
         enum Request {
             ServiceWorkerManager(ServiceWorkerManagerMsg),
+            SharedWorkerManagerExited(ScriptEventLoopId),
             PipelineNamespace(PipelineNamespaceRequest),
             Script((WebViewId, PipelineId, ScriptToConstellationMessage)),
             BackgroundHangMonitor(HangAlert),
@@ -1216,6 +1248,7 @@ where
         sel.recv(&self.script_receiver);
         sel.recv(&self.background_hang_monitor_receiver);
         sel.recv(&self.embedder_to_constellation_receiver);
+        sel.recv(&self.shared_worker_exit_receiver);
 
         #[cfg(feature = "multiprocess")]
         self.process_manager.register(&mut sel);
@@ -1248,9 +1281,13 @@ where
                     oper.recv(&self.embedder_to_constellation_receiver)
                         .expect("Unexpected embedder channel panic in constellation"),
                 )),
+                5 => Ok(Request::SharedWorkerManagerExited(
+                    oper.recv(&self.shared_worker_exit_receiver)
+                        .expect("Unexpected shared worker exit channel disconnect"),
+                )),
                 _ => {
                     // This can only be a error reading on a closed lifeline receiver.
-                    let process_index = index - 5;
+                    let process_index = index - 6;
                     #[cfg(feature = "multiprocess")]
                     let _ = oper.recv(self.process_manager.receiver_at(process_index));
                     Ok(Request::RemoveProcess(process_index))
@@ -1264,6 +1301,23 @@ where
         };
 
         match request {
+            Request::SharedWorkerManagerExited(manager_id) => {
+                if let Some(host) = self.shared_worker_manager_hosts.remove(&manager_id) {
+                    self.shared_worker_managers
+                        .retain(|_, (id, _)| *id != manager_id);
+                    match host {
+                        SharedWorkerManagerHost::Thread(handle) => {
+                            if handle.join().is_err() {
+                                error!("Failed to join SharedWorker manager");
+                            }
+                        },
+                        #[cfg(feature = "multiprocess")]
+                        SharedWorkerManagerHost::Process(process) => {
+                            self.process_manager.reap(process)
+                        },
+                    }
+                }
+            },
             Request::ServiceWorkerManager(message) => {
                 self.handle_request_from_service_worker_manager(message);
             },
@@ -1351,6 +1405,55 @@ where
                     }
                 }
             },
+            // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
+            ServiceWorkerManagerMsg::UpdateFound {
+                registration_id,
+                origin,
+            } => {
+                // Step 7. Let settingsObjects be all environment settings objects
+                // whose origin is registration’s scope url’s origin.
+                //
+                // We implement this by sending out the relevant message to every single globalscope
+                // that we know about. For Window and their corresponding DedicatedWorkerGlobalScope,
+                // that is done by sending a message to the pipeline.
+                self.pipelines
+                    .values()
+                    .filter(|pipeline| pipeline.url.origin() == origin)
+                    .for_each(|pipeline| {
+                        if pipeline
+                            .event_loop
+                            .send(ScriptThreadMessage::ServiceWorkerUpdateFound {
+                                pipeline_id: pipeline.id,
+                                registration_id,
+                            })
+                            .is_err()
+                        {
+                            error!("Failed to send UpdateFound to pipeline {}", pipeline.id);
+                        }
+                    });
+                // For sharedworkers, that is to send a message to the manager for that particular origin,
+                // which then sends the message to each worker.
+                if let Some((_, manager)) =
+                    self.shared_worker_managers.get(&(origin.clone(), false)) &&
+                    let Err(error) = manager.send(
+                        SharedWorkerManagerMessage::ServiceWorkerUpdateFound(registration_id),
+                    )
+                {
+                    warn!(
+                        "Failed to send update found for service worker to SharedWorker manager: {error}"
+                    );
+                }
+                // Lastly we also send a message to each service worker manager for the origin. All globalscopes
+                // will receive the message to search for the corresponding registration id.
+                if let Some(manager) = self.sw_managers.get(&origin) &&
+                    let Err(error) =
+                        manager.send(ServiceWorkerMsg::ServiceWorkerUpdateFound(registration_id))
+                {
+                    error!(
+                        "Failed to send ServiceWorkerUpdateFound to ServiceWorker manager: {error}"
+                    );
+                }
+            },
         }
     }
 
@@ -1435,6 +1538,9 @@ where
             },
             EmbedderToConstellationMessage::Reload(webview_id) => {
                 self.handle_reload_msg(webview_id);
+            },
+            EmbedderToConstellationMessage::Stop(webview_id) => {
+                self.handle_stop_message(webview_id);
             },
             EmbedderToConstellationMessage::LogEntry(event_loop_id, thread_name, entry) => {
                 self.handle_log_entry(event_loop_id, thread_name, entry);
@@ -1678,6 +1784,9 @@ where
         trace_script_msg!(content, "{source_pipeline_id}: {content:?}");
 
         match content {
+            ScriptToConstellationMessage::ConnectSharedWorker(request) => {
+                self.connect_shared_worker(webview_id, source_pipeline_id, request);
+            },
             ScriptToConstellationMessage::CompleteMessagePortTransfer(router_id, ports) => {
                 self.handle_complete_message_port_transfer(router_id, ports);
             },
@@ -1751,6 +1860,9 @@ where
                 }
                 self.broadcast_channels
                     .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
+            },
+            ScriptToConstellationMessage::NewClientStorageConnection(origin, client) => {
+                self.handle_new_client_storage_connection(source_pipeline_id, origin, client);
             },
             ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, origin) => {
                 if self
@@ -1864,6 +1976,11 @@ where
             // Notification that the new document is ready to become active
             ScriptToConstellationMessage::ActivateDocument => {
                 self.handle_activate_document_msg(webview_id, source_pipeline_id);
+            },
+            ScriptToConstellationMessage::TopLevelHeadParsed => {
+                if self.is_top_level_pipeline_in_webview(webview_id, source_pipeline_id) {
+                    self.set_webview_load_status(webview_id, LoadStatus::HeadParsed);
+                }
             },
             // Update pipeline url after redirections
             ScriptToConstellationMessage::SetFinalUrl(final_url) => {
@@ -2194,7 +2311,7 @@ where
         origin: &ImmutableOrigin,
     ) -> Result<(), ()> {
         let pipeline_origin = match self.pipelines.get(pipeline_id) {
-            Some(pipeline) => pipeline.load_data.url.origin(),
+            Some(pipeline) => pipeline.origin(),
             None => {
                 warn!("Received message from closed or unknown pipeline.");
                 return Err(());
@@ -2204,6 +2321,189 @@ where
             return Ok(());
         }
         Err(())
+    }
+
+    /// Hands a new storage connection over to the client storage thread, if
+    /// the pipeline can use storage for `origin`. Otherwise the client's end
+    /// is dropped, which the client sees as the connection closing.
+    fn handle_new_client_storage_connection(
+        &self,
+        pipeline_id: PipelineId,
+        origin: ImmutableOrigin,
+        client: GenericCallback<ToClient>,
+    ) {
+        // TODO: Shared and service workers send the pipeline of the document
+        // that created them, which can be gone by the time they first use
+        // storage. Their connection is then refused (see
+        // workers/SharedWorker-creator-gone-storage.https.window.js), and
+        // BroadcastChannel has the same problem. The constellation starts the
+        // managers of these workers for an origin, so it could give each
+        // manager its own channel, and check what its workers claim against
+        // that origin rather than against a pipeline.
+        if self
+            .check_origin_against_pipeline(&pipeline_id, &origin)
+            .is_err()
+        {
+            return warn!("Attempt to open a storage connection from an unexpected origin.");
+        }
+        let Some(storage_key) = StorageKey::new(origin) else {
+            return warn!("Attempt to open a storage connection for an opaque origin.");
+        };
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return;
+        };
+        let storage_threads = if pipeline.event_loop.is_private() {
+            &self.private_storage_threads
+        } else {
+            &self.public_storage_threads
+        };
+        if let Err(error) = generic_channel::GenericSend::send(
+            storage_threads,
+            ClientStorageThreadMessage::NewConnection {
+                storage_key,
+                client,
+            },
+        ) {
+            warn!("Failed to hand over a storage connection: {error:?}");
+        }
+    }
+
+    fn reject_shared_worker_connection(&mut self, request: SharedWorkerConnect) {
+        if let Err(error) = request.reply.send(SharedWorkerClientMessage::Error) {
+            warn!("Failed to report SharedWorker connection failure: {error}");
+        }
+        let port_id = *request.port.message_port_id();
+        if let Some(port) = self.message_ports.get(&port_id) {
+            self.handle_disentangle_messageports(port_id, port.entangled_with);
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
+    /// Implementations could use one per origin; that would not be observably different and enables more concurrency.
+    fn connect_shared_worker(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        mut request: Box<SharedWorkerConnect>,
+    ) {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            self.reject_shared_worker_connection(*request);
+            return;
+        };
+        if self.shutting_down ||
+            pipeline.webview_id != webview_id ||
+            request.creation.init.inherited_secure_context.is_none()
+        {
+            self.reject_shared_worker_connection(*request);
+            return;
+        }
+        let origin = request.creation.init.origin.clone();
+        let is_private = pipeline.event_loop.is_private();
+        let key = (origin.clone(), is_private);
+        let resource_threads = if is_private {
+            self.private_resource_threads.clone()
+        } else {
+            self.public_resource_threads.clone()
+        };
+        request.creation.init.resource_threads = resource_threads.clone();
+        request.creation.init.storage_threads = if is_private {
+            self.private_storage_threads.clone()
+        } else {
+            self.public_storage_threads.clone()
+        };
+        request.creation.init.script_to_constellation_chan = self.script_sender.clone();
+        request.creation.init.pipeline_id = pipeline_id;
+        request.creation.init.online = self.online;
+        request.creation.webview_id = webview_id;
+        request.creation.browsing_context_id = pipeline.browsing_context_id;
+        if !self.shared_worker_managers.contains_key(&key) {
+            let manager_id = ScriptEventLoopId::new();
+            let (sender, host) = match SharedWorkerUnprivilegedContent::spawn(
+                self,
+                origin,
+                resource_threads,
+                manager_id,
+                self.shared_worker_exit_sender.clone(),
+            ) {
+                Ok(manager) => manager,
+                Err(error) => {
+                    warn!("Failed to start SharedWorker manager: {error}");
+                    self.reject_shared_worker_connection(*request);
+                    return;
+                },
+            };
+            let _ = sender.send(self.shared_worker_owner_state());
+            let _ = sender.send(SharedWorkerManagerMessage::SetNetworkOnlineState(
+                self.online,
+            ));
+            self.shared_worker_manager_hosts.insert(manager_id, host);
+            self.shared_worker_managers
+                .insert(key.clone(), (manager_id, sender));
+        }
+        let (_, manager) = &self.shared_worker_managers[&key];
+        let failure_reply = request.reply.clone();
+        let port_id = *request.port.message_port_id();
+        let blob_transfer = request.creation.url.transfer_guard();
+        // <https://html.spec.whatwg.org/multipage/#dom-sharedworker>
+        // Step 11. Enqueue the following steps to the shared worker manager:
+        match manager.send(SharedWorkerManagerMessage::Connect(request)) {
+            Ok(()) => blob_transfer.commit(),
+            Err(error) => {
+                warn!("Failed to send SharedWorker connection: {error}");
+                self.shared_worker_managers.remove(&key);
+                let _ = failure_reply.send(SharedWorkerClientMessage::Error);
+                if let Some(port) = self.message_ports.get(&port_id) {
+                    self.handle_disentangle_messageports(port_id, port.entangled_with);
+                }
+            },
+        }
+    }
+
+    fn shared_worker_owner_state(&self) -> SharedWorkerManagerMessage {
+        let fully_active = self
+            .pipelines
+            .keys()
+            .map(|id| (*id, self.get_activity(*id) == DocumentActivity::FullyActive))
+            .collect();
+        // <https://html.spec.whatwg.org/multipage/#permissible-worker>
+        // "the user agent has a navigable whose active document is not completely loaded"
+        let has_loading_document = self.browsing_contexts.values().any(|context| {
+            self.pipelines
+                .get(&context.pipeline_id)
+                .is_some_and(|pipeline| !pipeline.completely_loaded)
+        });
+        SharedWorkerManagerMessage::UpdateOwners {
+            fully_active,
+            has_loading_document,
+        }
+    }
+
+    fn update_shared_worker_lifetimes(&mut self) {
+        if self.shared_worker_managers.is_empty() || self.shutting_down {
+            return;
+        }
+        let SharedWorkerManagerMessage::UpdateOwners {
+            fully_active,
+            has_loading_document,
+        } = self.shared_worker_owner_state()
+        else {
+            unreachable!()
+        };
+        if self.shared_worker_owner_activity == fully_active &&
+            self.shared_worker_has_loading_document == has_loading_document
+        {
+            return;
+        }
+        for (_, manager) in self.shared_worker_managers.values() {
+            if let Err(error) = manager.send(SharedWorkerManagerMessage::UpdateOwners {
+                fully_active: fully_active.clone(),
+                has_loading_document,
+            }) {
+                warn!("Failed to update SharedWorker owners: {error}");
+            }
+        }
+        self.shared_worker_owner_activity = fully_active;
+        self.shared_worker_has_loading_document = has_loading_document;
     }
 
     /// Returns `None` on every failure path, so callers can always reply to script.
@@ -2725,12 +3025,12 @@ where
                     }
                 } else {
                     let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
-                    content.start::<SWF>();
+                    content.start::<SWF>(self.image_cache_factory.clone());
                 }
                 #[cfg(not(feature = "multiprocess"))]
                 {
                     let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
-                    content.start::<SWF>();
+                    content.start::<SWF>(self.image_cache_factory.clone());
                 }
 
                 entry.insert(own_sender)
@@ -2818,7 +3118,11 @@ where
         }
         self.shutting_down = true;
 
-        self.mem_profiler_chan.send(mem::ProfilerMsg::Exit);
+        for (_, manager) in self.shared_worker_managers.values() {
+            if let Err(error) = manager.send(SharedWorkerManagerMessage::Exit) {
+                warn!("Failed to stop SharedWorker manager: {error}");
+            }
+        }
 
         // Tell all BHMs to exit, and to ensure their monitored components exit even when currently
         // hanging (on JS or sync XHR). This must be done before starting the process of closing all
@@ -2890,6 +3194,8 @@ where
                 error!("Failed to join on a script-thread.");
             }
         }
+
+        self.mem_profiler_chan.send(mem::ProfilerMsg::Exit);
 
         // In single process mode, join on the background hang monitor worker thread.
         drop(self.background_monitor_register.take());
@@ -3132,6 +3438,11 @@ where
 
     fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
         debug!("{}: Exited", pipeline_id);
+        for (_, manager) in self.shared_worker_managers.values() {
+            if let Err(error) = manager.send(SharedWorkerManagerMessage::RemoveOwner(pipeline_id)) {
+                warn!("Failed to remove SharedWorker owner: {error}");
+            }
+        }
         self.remove_worker_animation_frame_providers_for_pipeline(pipeline_id);
 
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
@@ -3574,7 +3885,7 @@ where
     fn handle_close_top_level_browsing_context(&mut self, webview_id: WebViewId) {
         debug!("{webview_id}: Closing");
 
-        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+        self.send_webdriver_load_status(webview_id, LoadStatus::Stopped);
         self.webdriver_load_status_senders.remove(&webview_id);
 
         // Step 1. Let browsingContext be traversable's active browsing context.
@@ -3689,7 +4000,7 @@ where
             webview_id,
             new_pipeline_id,
             is_private,
-            mut history_handling,
+            history_handling,
             target_snapshot_params,
             name,
             ..
@@ -3700,12 +4011,7 @@ where
             .old_pipeline_id
             .and_then(|id| self.pipelines.get(&id));
 
-        // Replacement enabled also takes into account whether the document is "completely loaded",
-        // see https://html.spec.whatwg.org/multipage/#the-iframe-element:completely-loaded
         if let Some(old_pipeline) = old_pipeline {
-            if !old_pipeline.completely_loaded {
-                history_handling = NavigationHistoryBehavior::Replace;
-            }
             debug!(
                 "{:?}: Old pipeline is {}completely loaded",
                 load_info.old_pipeline_id,
@@ -3800,6 +4106,7 @@ where
             browsing_context_id,
             webview_id,
             is_private,
+            target_snapshot_params,
             ..
         } = load_info.info;
 
@@ -3842,6 +4149,7 @@ where
             self.paint_proxy.clone(),
             webview_hidden,
             load_info.load_data,
+            target_snapshot_params,
         );
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
@@ -3932,6 +4240,10 @@ where
                 },
             };
         let new_pipeline_id = PipelineId::new();
+        let target_snapshot_params = TargetSnapshotParams {
+            sandboxing_flags: load_data.creation_sandboxing_flag_set,
+            ..Default::default()
+        };
         let pipeline = Pipeline::new_already_spawned(
             new_pipeline_id,
             new_browsing_context_id,
@@ -3944,6 +4256,7 @@ where
             // followup message will arrive to the Constellation to hide it.
             false, /* hidden */
             load_data,
+            target_snapshot_params,
         );
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
             new_webview_id,
@@ -4339,52 +4652,38 @@ where
     /// If there is already a pending page (self.pending_changes), it will not be overridden;
     /// However, if the id is not encompassed by another change, it will be.
     fn handle_allow_navigation_response(&mut self, pipeline_id: PipelineId, allowed: bool) {
-        let pending = self.pending_approval_navigations.remove(&pipeline_id);
+        let Some(pending) = self.pending_approval_navigations.remove(&pipeline_id) else {
+            return warn!("{pipeline_id}: AllowNavigationResponse for unknown request",);
+        };
 
         let webview_id = match self.pipelines.get(&pipeline_id) {
             Some(pipeline) => pipeline.webview_id,
             None => return warn!("{}: Attempted to navigate after closure", pipeline_id),
         };
 
-        match pending {
-            Some(pending) => {
-                if allowed {
-                    self.load_url(
-                        webview_id,
-                        pipeline_id,
-                        pending.load_data,
-                        pending.history_behaviour,
-                        pending.target_snapshot_params,
-                    );
-                } else {
-                    let pipeline_is_top_level_pipeline = self
-                        .browsing_contexts
-                        .get(&BrowsingContextId::from(webview_id))
-                        .is_some_and(|ctx| ctx.pipeline_id == pipeline_id);
-                    if pipeline_is_top_level_pipeline && !self.webview_is_navigating(webview_id) {
-                        self.send_webdriver_load_status(
-                            webview_id,
-                            WebDriverLoadStatus::NavigationStop,
-                        );
-                    }
-                    // If the navigation is refused, and this concerns an iframe,
-                    // we need to take it out of it's "delaying-load-events-mode".
-                    // https://html.spec.whatwg.org/multipage/#delaying-load-events-mode
-                    if !pipeline_is_top_level_pipeline {
-                        self.send_message_to_pipeline(
-                            pipeline_id,
-                            ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id),
-                            "Attempted to navigate after closure",
-                        );
-                    }
-                }
-            },
-            None => {
-                warn!(
-                    "{}: AllowNavigationResponse for unknown request",
-                    pipeline_id
-                )
-            },
+        if allowed {
+            self.load_url(
+                webview_id,
+                pipeline_id,
+                pending.load_data,
+                pending.history_behaviour,
+                pending.target_snapshot_params,
+            );
+            return;
+        }
+
+        let is_top_level_pipeline = self.is_top_level_pipeline_in_webview(webview_id, pipeline_id);
+        if is_top_level_pipeline {
+            self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
+        } else {
+            // If the navigation is refused, and this concerns an iframe,
+            // we need to take it out of it's "delaying-load-events-mode".
+            // https://html.spec.whatwg.org/multipage/#delaying-load-events-mode
+            self.send_message_to_pipeline(
+                pipeline_id,
+                ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id),
+                "Attempted to navigate after closure",
+            );
         }
     }
 
@@ -4511,9 +4810,10 @@ where
                     None
                 };
 
-                let new_pipeline_id = PipelineId::new();
                 // Report the navigation before creating the pipeline.
-                self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
+                self.set_webview_load_status(webview_id, LoadStatus::Started);
+
+                let new_pipeline_id = PipelineId::new();
                 self.new_pipeline(
                     new_pipeline_id,
                     browsing_context_id,
@@ -4558,10 +4858,8 @@ where
 
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
 
-        if change.browsing_context_id == BrowsingContextId::from(webview_id) &&
-            !self.webview_is_navigating(webview_id)
-        {
-            self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+        if change.browsing_context_id == BrowsingContextId::from(webview_id) {
+            self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
         }
 
         if let Some(webview) = self.webviews.get_mut(&webview_id) {
@@ -4570,6 +4868,16 @@ where
                 &self.pipelines,
             );
         };
+    }
+
+    fn is_top_level_pipeline_in_webview(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+    ) -> bool {
+        self.browsing_contexts
+            .get(&BrowsingContextId::from(webview_id))
+            .is_some_and(|context| context.pipeline_id == pipeline_id)
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -4589,24 +4897,9 @@ where
                 pipeline.completely_loaded = true;
             }
         }
-
-        // We need to make sure the pipeline that has finished loading is the current
-        // pipeline and that no pending pipeline will replace the current one.
-        let pipeline_is_top_level_pipeline = self
-            .browsing_contexts
-            .get(&BrowsingContextId::from(webview_id))
-            .is_some_and(|ctx| ctx.pipeline_id == pipeline_id);
-        if pipeline_is_top_level_pipeline {
-            if !self.webview_is_navigating(webview_id) {
-                self.send_webdriver_load_status(
-                    webview_id,
-                    if aborted {
-                        WebDriverLoadStatus::NavigationStop
-                    } else {
-                        WebDriverLoadStatus::Complete
-                    },
-                );
-            }
+        let is_top_level_pipeline = self.is_top_level_pipeline_in_webview(webview_id, pipeline_id);
+        if is_top_level_pipeline {
+            self.finish_webview_navigation_if_idle(webview_id, aborted);
         } else {
             self.handle_subframe_load_finished(pipeline_id, aborted, initial_about_blank);
         }
@@ -4692,7 +4985,7 @@ where
             .push_back(traversal_request);
         // Report the traversal as a navigation before applying it: it may have to wait for a
         // previous traversal to finish, and nothing else reports its start.
-        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
+        self.send_webdriver_load_status(webview_id, LoadStatus::Started);
         self.apply_queued_session_history_traversal_requests(webview_id);
     }
 
@@ -4874,12 +5167,9 @@ where
             self.apply_queued_session_history_traversal_requests(webview_id);
 
             // 1. A traversal started above (implies a pipeline is created which has load)
-            // 2. A document that is still loading
-            // will clear the outstanding status itself.
+            // 2. A document that is still loading will clear the outstanding status itself.
             // Otherwise do it manually.
-            if !self.webview_is_navigating(webview_id) {
-                self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
-            }
+            self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
         }
     }
 
@@ -4940,11 +5230,8 @@ where
             completed_any = true;
             self.notify_embedder_of_completed_session_history_traversal_request(&traversal_request);
         }
-
-        // Everything completed here finished without loading.
-        // A traversal or document still in flight reports its own.
-        if completed_any && !self.webview_is_navigating(webview_id) {
-            self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+        if completed_any {
+            self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
         }
     }
 
@@ -4991,14 +5278,13 @@ where
                     Some(pipeline) => pipeline.opener,
                     None => None,
                 };
-                let new_pipeline_id = PipelineId::new();
+
+                // Report the navigation before creating the pipeline.
                 if parent_pipeline_id.is_none() {
-                    // Report the navigation before creating the pipeline.
-                    self.send_webdriver_load_status(
-                        webview_id,
-                        WebDriverLoadStatus::NavigationStart,
-                    );
+                    self.set_webview_load_status(webview_id, LoadStatus::Started);
                 }
+
+                let new_pipeline_id = PipelineId::new();
                 self.new_pipeline(
                     new_pipeline_id,
                     browsing_context_id,
@@ -5257,14 +5543,39 @@ where
             },
         };
 
-        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
+        self.set_webview_load_status(webview_id, LoadStatus::Started);
         if !self.send_message_to_pipeline(
             pipeline_id,
             ScriptThreadMessage::Reload(pipeline_id),
             "Got reload event after closure",
         ) {
-            self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+            self.set_webview_load_status(webview_id, LoadStatus::Stopped);
         }
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_stop_message(&mut self, webview_id: WebViewId) {
+        let browsing_context_id = BrowsingContextId::from(webview_id);
+        let pipeline_id = match self.browsing_contexts.get(&browsing_context_id) {
+            Some(browsing_context) => browsing_context.pipeline_id,
+            None => {
+                return warn!("Got stop event after closure in {webview_id:?}",);
+            },
+        };
+
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            for change in webview.remove_all_pending_changes() {
+                self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+            }
+        };
+
+        self.send_message_to_pipeline(
+            pipeline_id,
+            ScriptThreadMessage::Stop(pipeline_id),
+            "Got stop event after closure",
+        );
+
+        self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#window-post-message-steps>
@@ -5580,14 +5891,15 @@ where
     }
 
     /// Report a navigation status to the WebDriver server for `webview_id`, if registered.
-    fn send_webdriver_load_status(&mut self, webview_id: WebViewId, status: WebDriverLoadStatus) {
+    fn send_webdriver_load_status(&mut self, webview_id: WebViewId, status: LoadStatus) {
         match status {
-            WebDriverLoadStatus::NavigationStart => {
+            LoadStatus::Started => {
                 self.webdriver_navigating_webviews.insert(webview_id);
             },
-            _ => {
+            LoadStatus::Stopped | LoadStatus::Complete => {
                 self.webdriver_navigating_webviews.remove(&webview_id);
             },
+            LoadStatus::HeadParsed => return,
         }
 
         let Some(sender) = self.webdriver_load_status_senders.get(&webview_id) else {
@@ -6093,6 +6405,41 @@ where
                 &self.browsing_contexts,
                 &self.pipelines,
             );
+        }
+    }
+
+    fn set_webview_load_status(&mut self, webview_id: WebViewId, load_status: LoadStatus) {
+        self.send_webdriver_load_status(webview_id, load_status);
+
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+
+        // Do not stop a WebView in the embedder that is already complete or stopped and do
+        // not send duplicate message to the embedder in general.
+        let current_load_status = webview.load_status();
+        if load_status == current_load_status ||
+            (load_status == LoadStatus::Stopped && current_load_status == LoadStatus::Complete)
+        {
+            return;
+        }
+
+        webview.set_load_status(load_status);
+        self.embedder_proxy
+            .send(EmbedderMsg::NotifyLoadStatusChanged(
+                webview_id,
+                load_status,
+            ));
+    }
+
+    fn finish_webview_navigation_if_idle(&mut self, webview_id: WebViewId, aborted: bool) {
+        if self.webview_is_navigating(webview_id) {
+            return;
+        }
+        if aborted {
+            self.set_webview_load_status(webview_id, LoadStatus::Stopped);
+        } else {
+            self.set_webview_load_status(webview_id, LoadStatus::Complete);
         }
     }
 
@@ -6741,6 +7088,14 @@ where
         let previously_online = std::mem::replace(&mut self.online, online);
         if previously_online == online {
             return;
+        }
+
+        for (_, manager) in self.shared_worker_managers.values() {
+            if let Err(error) =
+                manager.send(SharedWorkerManagerMessage::SetNetworkOnlineState(online))
+            {
+                warn!("Failed to update SharedWorker network state: {error}");
+            }
         }
 
         for event_loop in self.event_loops() {

@@ -5,13 +5,12 @@
 use std::sync::Arc;
 
 use app_units::Au;
-use euclid::default::Point2D;
+use euclid::default::{Point2D, Vector2D};
 use fonts_traits::SkrifaFont;
 use harfrust::{
-    Buffer, ClusterLevel, Feature, Language, Script, ShapeOptions, ShapePlan, ShapePlanKey,
-    ShaperFont, Tag,
+    Advances, Buffer, ClusterLevel, Feature, Language, NominalGlyphs, Script, ShapeOptions,
+    ShapePlan, ShapePlanKey, ShaperFont, Tag,
 };
-use num_traits::Zero as _;
 use read_fonts::types::GlyphId;
 
 use super::{GlyphShapingResult, unicode_script_to_iso15924_tag};
@@ -21,12 +20,17 @@ use crate::{
 
 pub(crate) struct HarfrustGlyphShapingResult {
     data: Buffer,
+    is_top_to_bottom: bool,
 }
 
 struct ShapedGlyphIterator<'a> {
+    /// Whether or not this run was shaped top-to-bottom (i.e. vertically in upright orientation).
+    is_top_to_bottom: bool,
     shaped_glyph_data: &'a HarfrustGlyphShapingResult,
     current_glyph_offset: usize,
-    y_position: Au,
+    /// The current block position, accumulated via non-inline-axis advances. This is a vector in
+    /// order to make the math simpler below.
+    block_position: Vector2D<Au>,
 }
 
 impl<'a> Iterator for ShapedGlyphIterator<'a> {
@@ -50,21 +54,26 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
         let x_advance = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.x_advance));
         let y_advance = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.y_advance));
 
-        let offset = if x_offset.is_zero() && y_offset.is_zero() && y_advance.is_zero() {
-            None
-        } else {
-            // adjust the pen..
-            if y_advance > Au::zero() {
-                self.y_position -= y_advance;
-            }
+        // HarfBuzz advances and offsets are physical with positive y moving upward, so this code
+        // compensates for that.
+        let y_advance = -y_advance;
+        let y_offset = -y_offset;
 
-            Some(Point2D::new(x_offset, self.y_position - y_offset))
+        let offset = Point2D::new(x_offset, y_offset) + self.block_position;
+        let offset = (offset != Point2D::zero()).then_some(offset);
+
+        let inline_advance = if self.is_top_to_bottom {
+            self.block_position.x += x_advance;
+            y_advance
+        } else {
+            self.block_position.y += y_advance;
+            x_advance
         };
 
         Some(ShapedGlyph {
-            glyph_id: glyph_info_i.glyph_id,
+            glyph_id: GlyphId::from(glyph_info_i.glyph_id),
             string_byte_offset: glyph_info_i.cluster as usize,
-            advance: x_advance,
+            advance: inline_advance,
             offset,
         })
     }
@@ -88,9 +97,10 @@ impl GlyphShapingResult for HarfrustGlyphShapingResult {
 
     fn iter(&self) -> impl Iterator<Item = ShapedGlyph> {
         ShapedGlyphIterator {
+            is_top_to_bottom: self.is_top_to_bottom,
             shaped_glyph_data: self,
             current_glyph_offset: 0,
-            y_position: Au::zero(),
+            block_position: Default::default(),
         }
     }
 }
@@ -120,12 +130,15 @@ impl Shaper {
         options: &crate::ShapingOptions,
         font_features: &[(Tag, u32)],
     ) -> HarfrustGlyphShapingResult {
-        let direction = if options.flags.contains(ShapingFlags::RTL_FLAG) {
+        let is_top_to_bottom = options.flags.contains(ShapingFlags::TOP_TO_BOTTOM);
+        let direction = if is_top_to_bottom {
+            harfrust::Direction::TopToBottom
+        } else if options.flags.contains(ShapingFlags::RTL_FLAG) {
             harfrust::Direction::RightToLeft
         } else {
             harfrust::Direction::LeftToRight
         };
-        let script_tag = Tag::from_u32(unicode_script_to_iso15924_tag(options.script));
+        let script_tag = unicode_script_to_iso15924_tag(options.script);
         let script = Script::from_iso15924_tag(script_tag);
         let language = match options.language_override {
             Some(language_override) => Language::from_tag(language_override),
@@ -154,7 +167,19 @@ impl Shaper {
         buffer.set_direction(direction);
         buffer.set_script(script);
         buffer.set_language(language);
-        buffer.push_str(text);
+
+        if font.needs_synthetic_small_caps(options.script) {
+            // When using synthetic small caps, we modify the text sent to the HarfRust buffer, but
+            // ensuring that when a character maps to multiple characters, all of the mapped
+            // characters have the same cluster index.
+            for (index, character) in text.char_indices() {
+                for uppercase_character in character.to_uppercase() {
+                    buffer.push(uppercase_character as u32, index as u32);
+                }
+            }
+        } else {
+            buffer.push_str(text);
+        }
 
         let font_funcs = FontFuncs { font };
         let shaper_font = ShaperFont::new(&self.skrifa_font)
@@ -170,7 +195,10 @@ impl Shaper {
         )
         .expect("Error shaping text with HarfRust");
 
-        HarfrustGlyphShapingResult { data: buffer }
+        HarfrustGlyphShapingResult {
+            data: buffer,
+            is_top_to_bottom,
+        }
     }
 
     #[allow(dead_code)]
@@ -202,16 +230,19 @@ struct FontFuncs<'a> {
 }
 
 impl harfrust::FontFuncs for FontFuncs<'_> {
-    /// Nominal character-to-glyph mapping callback.
-    fn nominal_glyph(&self, _font: &ShaperFont, c: u32) -> Option<GlyphId> {
-        self.font.glyph_index(char::from_u32(c)?).map(GlyphId::new)
+    fn nominal_glyph(&self, _font: &ShaperFont, codepoint: u32) -> Option<GlyphId> {
+        self.font.glyph_index(char::from_u32(codepoint)?)
     }
 
-    /// Horizontal advance callback.
-    ///
-    /// See "Metrics scaling" in the [trait-level docs](FontFuncs) for details
-    /// on what value this method should return.
-    fn glyph_h_advance(&self, _font: &ShaperFont, glyph: GlyphId) -> i32 {
-        Shaper::float_to_fixed(self.font.glyph_h_advance(glyph.to_u32()))
+    fn nominal_glyphs(&self, _font: &ShaperFont, glyphs: NominalGlyphs<'_>) -> usize {
+        self.font.nominal_glyphs(glyphs)
+    }
+
+    fn glyph_h_advance(&self, _font: &ShaperFont, glyph_id: GlyphId) -> i32 {
+        Shaper::float_to_fixed(self.font.glyph_h_advance(glyph_id))
+    }
+
+    fn glyph_h_advances(&self, _font: &ShaperFont, advances: Advances<'_>) {
+        self.font.glyph_h_advances(advances);
     }
 }

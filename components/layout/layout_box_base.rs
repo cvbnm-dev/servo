@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
-use euclid::Point2D;
 use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
@@ -17,7 +16,6 @@ use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::{Contain, DisplayInside};
-use style_traits::CSSPixel;
 
 use crate::containing_block::{
     ConstraintSpace, ContainingBlock, ContainingBlockSize, HasQuirkyBlockSize,
@@ -348,16 +346,10 @@ impl LayoutBoxBase {
 
         let fragment = result.result.box_fragment.clone();
         let mut logical_rect = result.result.original_logical_rect;
-        let mut physical_origin = result.result.original_physical_offset;
         if self.style.get_box().position == Position::Relative {
             let relative_adjustement = relative_adjustement(&self.style, containing_block);
             logical_rect.start_corner += relative_adjustement;
-            physical_origin +=
-                relative_adjustement.to_physical_offset(containing_block.style.writing_mode)
         }
-        // FIXME: this uses interior mutability through an `Arc` and modifies data
-        // shared with the cache. Multiple cache hits probably overwrite each other here.
-        fragment.base.set_rect_origin(physical_origin);
 
         Some(WithLogicalRect::new(fragment, logical_rect))
     }
@@ -371,12 +363,9 @@ impl LayoutBoxBase {
         fragment: WithLogicalRect<Arc<BoxFragment>>,
     ) {
         let mut original_logical_rect = fragment.logical_rect;
-        let mut original_physical_offset = fragment.fragment.content_rect().origin;
         if self.style.get_box().position == Position::Relative {
             let relative_adjustement = relative_adjustement(&self.style, containing_block);
             original_logical_rect.start_corner -= relative_adjustement;
-            original_physical_offset -=
-                relative_adjustement.to_physical_offset(containing_block.style.writing_mode)
         }
 
         self.cached_layout_result_dirty
@@ -387,7 +376,6 @@ impl LayoutBoxBase {
                     result: SameFormattingContextBlockLayoutResult {
                         box_fragment: fragment.fragment,
                         original_logical_rect,
-                        original_physical_offset,
                     },
                     containing_block_size: containing_block.size.clone(),
                     containing_block_writing_mode: containing_block.style.writing_mode,
@@ -511,7 +499,6 @@ pub(crate) struct SameFormattingContextBlockLayoutResult {
     #[conditional_malloc_size_of]
     box_fragment: Arc<BoxFragment>,
     original_logical_rect: LogicalRect<Au>,
-    original_physical_offset: Point2D<Au, CSSPixel>,
 }
 
 /// A collection of layout inputs and a cached layout result for a SameFormattingContextBlock for

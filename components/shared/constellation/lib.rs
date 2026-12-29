@@ -9,6 +9,7 @@
 //! on other parts of Servo.
 
 mod from_script_message;
+mod sharedworker;
 mod structured_data;
 
 use std::collections::VecDeque;
@@ -38,6 +39,7 @@ use servo_base::id::{
 use servo_canvas_traits::webgl::GenericSender;
 use servo_config::prefs::PrefValue;
 use servo_url::{ImmutableOrigin, ServoUrl};
+pub use sharedworker::*;
 pub use structured_data::*;
 use strum::IntoStaticStr;
 use webrender_api::units::LayoutVector2D;
@@ -68,8 +70,10 @@ pub enum EmbedderToConstellationMessage {
     NoLongerWaitingOnAsynchronousImageUpdates(Vec<PipelineId>),
     /// Dispatch a webdriver command
     WebDriverCommand(WebDriverCommandMsg),
-    /// Reload a top-level browsing context.
+    /// Reload a WebView.
     Reload(WebViewId),
+    /// Stop the load in a WebView.
+    Stop(WebViewId),
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Create a new top level browsing context.

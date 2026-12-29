@@ -125,6 +125,8 @@ pub enum WebGLMsg {
         WebGLContextId,
         Size2D<u32>,
         GenericSender<Result<(), String>>,
+        /// Returns which size it was actually resized to.
+        GenericSender<Size2D<u32>>,
     ),
     /// Drops a WebGLContext.
     RemoveContext(WebGLContextId),
@@ -166,6 +168,8 @@ pub struct WebGLCreateContextResult {
     pub glsl_version: WebGLSLVersion,
     /// The GL API used by the context.
     pub api_type: GlType,
+    /// The size the context choose.
+    pub size: Size2D<u32>,
 }
 
 /// Defines the WebGL version
@@ -228,9 +232,14 @@ impl WebGLMsgSender {
         &self,
         size: Size2D<u32>,
         sender: GenericSender<Result<(), String>>,
+        size_returner: GenericSender<Size2D<u32>>,
     ) -> WebGLSendResult {
-        self.sender
-            .send(WebGLMsg::ResizeContext(self.ctx_id, size, sender))
+        self.sender.send(WebGLMsg::ResizeContext(
+            self.ctx_id,
+            size,
+            sender,
+            size_returner,
+        ))
     }
 
     #[inline]
@@ -480,8 +489,6 @@ pub enum WebGLCommand {
         format: u32,
         data: TruncatedDebug<GenericSharedMemory>,
     },
-    DrawingBufferWidth(GenericSender<i32>),
-    DrawingBufferHeight(GenericSender<i32>),
     Finish(GenericSender<()>),
     Flush,
     GenerateMipmap(u32),
@@ -1367,6 +1374,53 @@ impl TexFormat {
         }
     }
 
+    /// Returns the data types a WebGL 2 upload from a `TexImageSource` may use with this internal
+    /// format, or `None` if such uploads cannot use it.
+    /// <https://registry.khronos.org/webgl/specs/latest/2.0/#TEXTURE_TYPES_FORMATS_FROM_DOM_ELEMENTS_TABLE>
+    pub fn tex_image_source_data_types(self) -> Option<&'static [TexDataType]> {
+        let data_types: &'static [TexDataType] = match self {
+            TexFormat::RGB | TexFormat::RGB565 => {
+                &[TexDataType::UnsignedByte, TexDataType::UnsignedShort565]
+            },
+            TexFormat::RGBA => &[
+                TexDataType::UnsignedByte,
+                TexDataType::UnsignedShort4444,
+                TexDataType::UnsignedShort5551,
+            ],
+            TexFormat::LuminanceAlpha |
+            TexFormat::Luminance |
+            TexFormat::Alpha |
+            TexFormat::R8 |
+            TexFormat::R8ui |
+            TexFormat::RG8 |
+            TexFormat::RG8ui |
+            TexFormat::RGB8 |
+            TexFormat::SRGB8 |
+            TexFormat::RGB8ui |
+            TexFormat::RGBA8 |
+            TexFormat::SRGB8Alpha8 |
+            TexFormat::RGBA8ui => &[TexDataType::UnsignedByte],
+            TexFormat::R16f |
+            TexFormat::RG16f |
+            TexFormat::RGB9E5 |
+            TexFormat::RGB16f |
+            TexFormat::RGBA16f => &[TexDataType::HalfFloat, TexDataType::Float],
+            TexFormat::R32f | TexFormat::RG32f | TexFormat::RGB32f | TexFormat::RGBA32f => {
+                &[TexDataType::Float]
+            },
+            TexFormat::R11fG11fB10f => &[
+                TexDataType::UnsignedInt10f11f11fRev,
+                TexDataType::HalfFloat,
+                TexDataType::Float,
+            ],
+            TexFormat::RGB5A1 => &[TexDataType::UnsignedByte, TexDataType::UnsignedShort5551],
+            TexFormat::RGB10A2 => &[TexDataType::UnsignedInt2101010Rev],
+            TexFormat::RGBA4 => &[TexDataType::UnsignedByte, TexDataType::UnsignedShort4444],
+            _ => return None,
+        };
+        Some(data_types)
+    }
+
     pub fn required_webgl_version(self) -> WebGLVersion {
         match self {
             TexFormat::DepthComponent |
@@ -1596,7 +1650,7 @@ impl TexDataType {
             TexDataType::UnsignedInt248 => 4,
             TexDataType::Float => 4,
             TexDataType::HalfFloat => 2,
-            TexDataType::Float32UnsignedInt248Rev => 4,
+            TexDataType::Float32UnsignedInt248Rev => 8,
         }
     }
 
@@ -1615,7 +1669,7 @@ impl TexDataType {
             TexDataType::UnsignedInt => 1,
             TexDataType::UnsignedInt10f11f11fRev => 3,
             TexDataType::UnsignedInt2101010Rev => 4,
-            TexDataType::UnsignedInt5999Rev => 4,
+            TexDataType::UnsignedInt5999Rev => 3,
             TexDataType::UnsignedInt248 => 2,
             TexDataType::Float => 1,
             TexDataType::HalfFloat => 1,
@@ -1634,6 +1688,11 @@ impl TexDataType {
             _ => WebGLVersion::WebGL2,
         }
     }
+}
+
+/// Returns the bytes one pixel of `format` and `data_type` takes in client memory.
+pub fn bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> u32 {
+    data_type.element_size() * format.components() / data_type.components_per_element()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]

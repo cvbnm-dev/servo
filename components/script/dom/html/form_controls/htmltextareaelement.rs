@@ -14,6 +14,7 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
+use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 use style::attr::AttrValue;
@@ -48,7 +49,7 @@ use crate::dom::nodelist::NodeList;
 use crate::dom::text_input::EmbedderClipboardProvider;
 use crate::dom::types::FocusEvent;
 use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
-use crate::dom::validitystate::{ValidationFlags, ValidityState};
+use crate::dom::validitystate::{ValidationFlags, ValidityState, ValidityStateData};
 
 #[dom_struct]
 pub(crate) struct HTMLTextAreaElement {
@@ -63,7 +64,7 @@ pub(crate) struct HTMLTextAreaElement {
     changed_by_user_while_focused: Cell<bool>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
-    validity_state: MutNullableDom<ValidityState>,
+    validity_state: ValidityStateData,
     /// A [`TextInputWidget`] that manages the shadow DOM for this `<textarea>`.
     text_input_widget: DomRefCell<TextInputWidget>,
 
@@ -74,8 +75,15 @@ pub(crate) struct HTMLTextAreaElement {
 impl LayoutDom<'_, HTMLTextAreaElement> {
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
-        let text_input = element.text_input.borrow();
-        text_input.selection_for_layout
+        let selection = element.text_input.borrow().selection_for_layout;
+        selection.map(|selection| {
+            let state = self.upcast::<Element>().get_state_for_layout();
+            if state.contains(ElementState::PLACEHOLDER_SHOWN) {
+                RangeAny::collapsed_at(Utf32CodeUnits(0))
+            } else {
+                selection
+            }
+        })
     }
 
     pub(crate) fn get_cols(self) -> u32 {
@@ -91,10 +99,10 @@ impl LayoutDom<'_, HTMLTextAreaElement> {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/#attr-textarea-cols-value
+/// <https://html.spec.whatwg.org/multipage/#attr-textarea-cols-value>
 const DEFAULT_COLS: u32 = 20;
 
-// https://html.spec.whatwg.org/multipage/#attr-textarea-rows-value
+/// <https://html.spec.whatwg.org/multipage/#attr-textarea-rows-value>
 const DEFAULT_ROWS: u32 = 2;
 
 const DEFAULT_MAX_LENGTH: i32 = -1;
@@ -195,14 +203,14 @@ impl HTMLTextAreaElement {
     }
 
     fn update_related_validity_states(&self, cx: &mut JSContext) {
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.perform_validation_and_update(cx, ValidationFlags::all());
         self.update_user_valid_state(cx.no_gc());
     }
 
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
-        let event_type = event.upcast::<Event>().type_();
         let document = self.owner_document();
+        let event_type = event.upcast::<Event>().type_();
+
         if *event_type == *"blur" {
             document
                 .embedder_controls()
@@ -304,6 +312,10 @@ impl TextControlElement for HTMLTextAreaElement {
         true
     }
 
+    fn has_active_composition(&self) -> bool {
+        self.text_input.borrow().has_active_composition()
+    }
+
     fn has_selectable_text(&self) -> bool {
         !self.text_input.borrow().get_content().is_empty()
     }
@@ -383,6 +395,7 @@ impl TextControlElement for HTMLTextAreaElement {
             .borrow()
             .update_placeholder_contents(cx, self);
         self.maybe_update_shared_selection();
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
@@ -393,6 +406,10 @@ impl TextControlElement for HTMLTextAreaElement {
                 self.changed_by_user_while_focused.set(true);
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
+                self.maybe_update_shared_selection();
+            },
+            KeyReaction::DispatchCompositionEnd(text) => {
+                self.queue_composition_event(atom!("compositionend"), text);
                 self.maybe_update_shared_selection();
             },
             KeyReaction::RedrawSelection => {
@@ -632,7 +649,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
-        self.validity_state(cx).set_custom_error_message(cx, error);
+        self.set_custom_error_message(cx, error);
     }
 }
 
@@ -642,6 +659,7 @@ impl HTMLTextAreaElement {
     pub(crate) fn clear(&self) {
         self.value_dirty.set(false);
         self.text_input.borrow_mut().set_content(DOMString::new());
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     pub(crate) fn set_user_validity(&self, no_gc: &NoGC, value: bool) {
@@ -761,8 +779,9 @@ impl VirtualMethods for HTMLTextAreaElement {
                 element.set_state(cx.no_gc(), ElementState::OPTIONAL_, !required);
             },
             local_name!("rows") | local_name!("cols") => {
-                // Recompute the textarea's intrinsic dimensions.
-                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+                // We need to recalculate the intrinsic sizes.
+                self.upcast::<Node>()
+                    .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
             },
             _ => {},
         }
@@ -861,6 +880,10 @@ impl FormControl for HTMLTextAreaElement {
         self.form_owner.get()
     }
 
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
+    }
+
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
@@ -875,16 +898,8 @@ impl Validatable for HTMLTextAreaElement {
         self.upcast()
     }
 
-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
-        self.validity_state
-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
-    }
-
-    fn satisfies_constraints(&self) -> bool {
-        let Some(validity_state) = self.validity_state.get() else {
-            return true;
-        };
-        validity_state.invalid_flags().is_empty()
+    fn validity_data(&self) -> &ValidityStateData {
+        &self.validity_state
     }
 
     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {

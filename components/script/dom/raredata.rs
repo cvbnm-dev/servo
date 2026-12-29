@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::dom::bindings::root::{Dom, MutNullableDom};
 use crate::dom::bindings::trace::HashMapTracedValues;
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::closewatcher::internalclosewatcher::InternalCloseWatcher;
 use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
@@ -29,6 +30,7 @@ use crate::dom::node::nodeiterator::NodeIteratorCursor;
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::Range;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
+use crate::dom::toggleevent::ToggleTaskTracker;
 use crate::dom::types::Element;
 use crate::dom::window::LayoutValue;
 
@@ -136,10 +138,13 @@ pub(crate) struct ElementRareData {
     #[no_trace]
     pub(crate) opened_in_popover_mode: Option<PopoverState>,
 
+    /// <https://html.spec.whatwg.org/multipage/#popover-toggle-task-tracker>
+    pub(crate) popover_toggle_task_tracker: Option<ToggleTaskTracker>,
+
     /// <https://html.spec.whatwg.org/multipage/#explicitly-set-attr-element>
     ///
     /// > Its reflected target has an explicitly set attr-element, which is a weak reference to an
     /// > element or null. It is initially null.
     pub(crate) explicitly_set_attr_elements:
-        HashMapTracedValues<LocalName, Dom<Element>, FxBuildHasher>,
+        HashMapTracedValues<LocalName, WeakRef<Element>, FxBuildHasher>,
 }

@@ -37,7 +37,6 @@ use script_bindings::js::{
 use script_bindings::num::Finite;
 use script_bindings::reflector::DomObject;
 use script_bindings::settings_stack::run_a_script;
-use servo_base::Epoch;
 use servo_base::generic_channel::{self, GenericOneshotSender, GenericSend, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_config::pref;
@@ -79,7 +78,8 @@ use crate::dom::bindings::error::{
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
+use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
 use crate::dom::domrect::DOMRect;
 use crate::dom::element::Element;
@@ -96,6 +96,7 @@ use crate::dom::html::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+use crate::dom::htmlinputelement::ValueMode;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::nodelist::NodeList;
@@ -334,7 +335,7 @@ fn all_matching_links(
     // Step 7.2. If a DOMException, SyntaxError, XPathException, or other error occurs
     // during the execution of the element location strategy, return error invalid selector.
     root_node
-        .query_selector_all(cx, DOMString::from_static("a"))
+        .query_selector_all(cx, BorrowedDOMString::from("a"))
         .map_err(|_| ErrorStatus::InvalidSelector)
         .map(|nodes| matching_links(cx, &nodes, link_text, partial))
 }
@@ -837,7 +838,7 @@ pub(crate) fn handle_find_elements_css_selector(
         Ok(document) => reply
             .send(
                 document
-                    .QuerySelectorAll(cx, DOMString::from(selector))
+                    .QuerySelectorAll(cx, BorrowedDOMString::from(selector.as_str()))
                     .map_err(|_| ErrorStatus::InvalidSelector)
                     .map(|nodes| {
                         nodes
@@ -985,7 +986,7 @@ pub(crate) fn handle_find_element_elements_css_selector(
             get_known_element(documents, pipeline, element_id).and_then(|element| {
                 element
                     .upcast::<Node>()
-                    .query_selector_all(cx, DOMString::from(selector))
+                    .query_selector_all(cx, BorrowedDOMString::from(selector.as_str()))
                     .map_err(|_| ErrorStatus::InvalidSelector)
                     .map(|nodes| {
                         nodes
@@ -1076,7 +1077,7 @@ pub(crate) fn handle_find_shadow_elements_css_selector(
             get_known_shadow_root(documents, pipeline, shadow_root_id).and_then(|shadow_root| {
                 shadow_root
                     .upcast::<Node>()
-                    .query_selector_all(cx, DOMString::from(selector))
+                    .query_selector_all(cx, BorrowedDOMString::from(selector.as_str()))
                     .map_err(|_| ErrorStatus::InvalidSelector)
                     .map(|nodes| {
                         nodes
@@ -1125,7 +1126,7 @@ pub(crate) fn handle_find_shadow_elements_tag_name(
             get_known_shadow_root(documents, pipeline, shadow_root_id).map(|shadow_root| {
                 shadow_root
                     .upcast::<Node>()
-                    .query_selector_all(cx, DOMString::from(selector))
+                    .query_selector_all(cx, BorrowedDOMString::from(selector.as_str()))
                     .map(|nodes| {
                         nodes
                             .iter(cx)
@@ -1387,6 +1388,24 @@ pub(crate) fn handle_get_active_element(
         .unwrap();
 }
 
+pub(crate) fn handle_get_computed_label(
+    cx: &mut JSContext,
+    documents: &DocumentCollection,
+    pipeline: PipelineId,
+    node_id: String,
+    reply: GenericSender<Result<String, ErrorStatus>>,
+) {
+    if !pref!(accessibility_enabled) {
+        return reply.send(Err(ErrorStatus::UnsupportedOperation)).unwrap();
+    }
+    reply
+        .send(
+            get_known_element(documents, pipeline, node_id)
+                .map(|element| element.get_computed_label(cx)),
+        )
+        .unwrap();
+}
+
 pub(crate) fn handle_get_computed_role(
     cx: &mut JSContext,
     documents: &DocumentCollection,
@@ -1399,14 +1418,8 @@ pub(crate) fn handle_get_computed_role(
     }
     reply
         .send(
-            get_known_element(documents, pipeline, node_id).map(|element| {
-                let document = element.upcast::<Node>().owner_doc();
-                let window = document.window();
-                window
-                    .layout()
-                    .set_accessibility_active(true, Epoch::default());
-                element.get_computed_role(cx).map(String::from)
-            }),
+            get_known_element(documents, pipeline, node_id)
+                .map(|element| element.get_computed_role(cx)),
         )
         .unwrap();
 }
@@ -1806,7 +1819,8 @@ pub(crate) fn handle_get_css(
                 String::from(
                     window
                         .GetComputedStyle(cx, &element, None)
-                        .GetPropertyValue(cx.no_gc(), DOMString::from(name)),
+                        .upcast::<CSSStyleDeclaration>()
+                        .GetPropertyValue(cx, DOMString::from(name)),
                 )
             }),
         )
@@ -1874,7 +1888,15 @@ fn clear_a_resettable_element(cx: &mut JSContext, element: &Element) -> Result<(
     // validation and value is empty, abort steps.
     if html_element.is_candidate_for_constraint_validation(cx.no_gc()) {
         if let Some(input_element) = element.downcast::<HTMLInputElement>() {
-            if input_element.Value().is_empty() {
+            if input_element.value_mode() == ValueMode::Value {
+                // In value mode, the original user input might be non-empty whereas
+                // the `input.Value()` is empty if the user input doesn't satisfy the
+                // constraints. Therefore, in this case we should check the original
+                // user input when deciding if the `<input>` has any contents or not.
+                if input_element.original_user_input().is_empty() {
+                    return Ok(());
+                }
+            } else if input_element.Value().is_empty() {
                 return Ok(());
             }
         } else if let Some(textarea_element) = element.downcast::<HTMLTextAreaElement>() &&

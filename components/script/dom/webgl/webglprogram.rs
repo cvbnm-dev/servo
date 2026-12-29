@@ -111,19 +111,12 @@ impl DroppableWebGLProgram {
     }
 
     fn detach_shaders(&mut self) {
-        if let Some(ref mut shader) = self.fragment_shader {
-            if let Some(root) = shader.root() {
-                root.decrement_attached_counter();
-                self.send_command(WebGLCommand::DetachShader(self.id, root.id()));
-            }
-            self.fragment_shader = None;
+        // glDeleteProgram detaches the shaders itself
+        if let Some(root) = self.fragment_shader.take().and_then(|shader| shader.root()) {
+            root.decrement_attached_counter();
         }
-        if let Some(ref mut shader) = self.vertex_shader {
-            if let Some(root) = shader.root() {
-                root.decrement_attached_counter();
-                self.send_command(WebGLCommand::DetachShader(self.id, root.id()));
-            }
-            self.vertex_shader = None;
+        if let Some(root) = self.vertex_shader.take().and_then(|shader| shader.root()) {
+            root.decrement_attached_counter();
         }
     }
 
@@ -456,7 +449,7 @@ impl WebGLProgram {
             .ok_or(WebGLError::InvalidValue)?;
         Ok(WebGLActiveInfo::new(
             cx,
-            self.global().as_window(),
+            &self.global(),
             data.size.unwrap_or(1),
             data.type_,
             data.name().into(),
@@ -478,7 +471,7 @@ impl WebGLProgram {
             .ok_or(WebGLError::InvalidValue)?;
         Ok(WebGLActiveInfo::new(
             cx,
-            self.global().as_window(),
+            &self.global(),
             data.size,
             data.type_,
             data.name.clone().into(),
@@ -583,7 +576,7 @@ impl WebGLProgram {
 
         Ok(Some(WebGLUniformLocation::new(
             cx,
-            self.global().as_window(),
+            &self.global(),
             location,
             context_id,
             self.id(),
@@ -765,7 +758,7 @@ impl WebGLProgram {
     }
 
     pub(crate) fn attached_shaders(&self) -> WebGLResult<Vec<DomRoot<WebGLShader>>> {
-        if self.is_marked_for_deletion() {
+        if self.is_deleted() {
             return Err(WebGLError::InvalidValue);
         }
         Ok(
@@ -777,6 +770,14 @@ impl WebGLProgram {
                 (None, None) => vec![],
             },
         )
+    }
+
+    /// Returns the number of attached shaders without rooting.
+    pub(crate) fn attached_shader_count(&self) -> WebGLResult<usize> {
+        if self.is_deleted() {
+            return Err(WebGLError::InvalidValue);
+        }
+        Ok(usize::from(self.vertex_shader.is_some()) + usize::from(self.fragment_shader.is_some()))
     }
 
     pub(crate) fn link_generation(&self) -> u64 {

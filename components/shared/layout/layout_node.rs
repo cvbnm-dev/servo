@@ -117,6 +117,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// Initialize this node with empty opaque layout data.
     fn initialize_layout_data<RequestedLayoutDataType: LayoutDataTrait>(&self);
 
+    /// Whether this node is the `Document` node of the DOM tree.
+    fn is_document(&self) -> bool;
+
     /// Returns an iterator over this node's children in the [flat tree]. This
     /// takes into account shadow tree children and slottables.
     ///
@@ -145,8 +148,14 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// - Calling this method will panic if it is a non-element node without a parent element.
     fn style(&self, context: &SharedStyleContext) -> Arc<ComputedValues>;
 
-    /// Returns the style for a text node. This is computed on the fly from the
-    /// parent style to avoid traversing text nodes in the style system.
+    /// For a pseudo-element, returns the style of the originating element (which might be
+    /// another pseudo-element). <https://www.w3.org/TR/selectors-4/#originating-element>
+    ///
+    /// Otherwise, returns the style of the parent element, or None if there is no parent
+    /// element.
+    ///
+    /// This is useful for text nodes: we can avoid traversing them in the style system
+    /// by simply using the parent style instead.
     ///
     /// # Safety
     ///
@@ -158,10 +167,26 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     ///
     /// # Panics
     ///
-    /// - Calling this method will panic if the parent element has no style data, whether
-    ///   because styling has not run yet or was not run for this element.
-    /// - Calling this method will panic if it is a non-element node without a parent element.
-    fn parent_style(&self, context: &SharedStyleContext) -> Arc<ComputedValues>;
+    /// Calling this method will panic if the parent element has no style data, whether
+    /// because styling has not run yet or was not run for this element.
+    fn parent_style(&self, context: &SharedStyleContext) -> Option<Arc<ComputedValues>>;
+
+    /// For a pseudo-element, returns the style of parent element of the ultimate
+    /// originating element, or None if the ultimate originating element has no parent.
+    /// <https://www.w3.org/TR/selectors-4/#ultimate-originating-element>
+    ///
+    /// Otherwise, returns the style of the parent element, or None if there is no parent
+    /// element.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::parent_style()`].
+    ///
+    /// # Panics
+    ///
+    /// Calling this method will panic if the parent element has no style data, whether
+    /// because styling has not run yet or was not run for this element.
+    fn parent_element_style(&self, context: &SharedStyleContext) -> Option<Arc<ComputedValues>>;
 
     /// Returns the computed `:selected` style for the given node, properly handling
     /// pseudo-elements. For elements this returns their style and for other nodes, this
@@ -243,6 +268,14 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
 
     /// Return the textarea rows and cols properties if it is an element that supports it.
     fn textarea_size(&self) -> Option<TextAreaSize>;
+
+    /// For an `<input>` element with a `type` that supports the `size` attribute, returns
+    /// the parsed value of that attribute, falling back to the default amount if needed.
+    /// Otherwise, returns None.
+    fn input_size(&self) -> Option<u32>;
+
+    /// Whether this node is an `<input>` element with a textual or password type.
+    fn is_textual_or_password_input(&self) -> bool;
 
     /// Whether this is a container for the text within a single-line text input. This
     /// is used to solve the special case of line height for a text entry widget.

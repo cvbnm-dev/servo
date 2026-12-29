@@ -15,6 +15,7 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use script_bindings::cell::DomRefCell;
+use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
@@ -59,8 +60,8 @@ pub enum Shape {
     Polygon,
 }
 
-// https://html.spec.whatwg.org/multipage/#rules-for-parsing-a-list-of-floating-point-numbers
-// https://html.spec.whatwg.org/multipage/#image-map-processing-model
+/// <https://html.spec.whatwg.org/multipage/#rules-for-parsing-a-list-of-floating-point-numbers>
+/// <https://html.spec.whatwg.org/multipage/#image-map-processing-model>
 impl Area {
     pub fn parse(coord: &str, target: Shape) -> Option<Area> {
         let points_count = match target {
@@ -330,6 +331,10 @@ impl HyperlinkElement for HTMLAreaElement {
     fn relations(&self) -> LinkRelations {
         self.relations.get()
     }
+
+    fn full_href_url_for_user_interface(&self) -> Option<ServoUrl> {
+        self.upcast::<Element>().full_href_url_for_user_interface()
+    }
 }
 
 impl VirtualMethods for HTMLAreaElement {
@@ -394,6 +399,18 @@ impl HTMLAreaElementMethods<crate::DomTypeHolder> for HTMLAreaElement {
 
     // https://html.spec.whatwg.org/multipage/#attr-hyperlink-target
     make_setter!(SetTarget, "target");
+
+    // https://html.spec.whatwg.org/multipage/#dom-a-hreflang
+    make_getter!(Hreflang, "hreflang");
+
+    // https://html.spec.whatwg.org/multipage/#dom-a-hreflang
+    make_setter!(SetHreflang, "hreflang");
+
+    // https://html.spec.whatwg.org/multipage/#dom-a-type
+    make_getter!(Type, "type");
+
+    // https://html.spec.whatwg.org/multipage/#dom-a-type
+    make_setter!(SetType, "type");
 
     // https://html.spec.whatwg.org/multipage/#dom-a-rel
     make_getter!(Rel, "rel");

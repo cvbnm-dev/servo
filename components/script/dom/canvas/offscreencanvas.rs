@@ -13,8 +13,6 @@ use pixels::{EncodedImageType, Snapshot};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::{DomRefCell, Ref};
 #[cfg(feature = "webgl")]
-use script_bindings::inheritance::Castable;
-#[cfg(feature = "webgl")]
 use script_bindings::reflector::DomObject;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::structuredclone::StructuredData;
@@ -51,7 +49,7 @@ use crate::dom::imagebitmaprenderingcontext::ImageBitmapRenderingContext;
 use crate::dom::offscreencanvasrenderingcontext2d::OffscreenCanvasRenderingContext2D;
 use crate::dom::promise::Promise;
 #[cfg(feature = "webgl")]
-use crate::dom::types::{WebGLRenderingContext, Window};
+use crate::dom::types::WebGLRenderingContext;
 #[cfg(feature = "webgl")]
 use crate::dom::webgl::webgl2renderingcontext::WebGL2RenderingContext;
 
@@ -246,20 +244,23 @@ impl OffscreenCanvas {
             RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
         let size = self.get_size();
         let attrs = Self::get_gl_attributes(cx, options)?;
-        self.global()
-            .downcast::<Window>()
-            .and_then(|window| {
-                WebGLRenderingContext::new(cx, window, &canvas, WebGLVersion::WebGL1, size, attrs)
-            })
-            .map(|context| {
-                // Step 2. If context is null, then return null;
-                // otherwise set this's context mode to webgl or webgl2.
-                *self.context.safe_borrow_mut(cx.no_gc()) =
-                    Some(OffscreenRenderingContext::WebGL(Dom::from_ref(&*context)));
+        WebGLRenderingContext::new(
+            cx,
+            &self.global(),
+            &canvas,
+            WebGLVersion::WebGL1,
+            size,
+            attrs,
+        )
+        .map(|context| {
+            // Step 2. If context is null, then return null;
+            // otherwise set this's context mode to webgl or webgl2.
+            *self.context.safe_borrow_mut(cx.no_gc()) =
+                Some(OffscreenRenderingContext::WebGL(Dom::from_ref(&*context)));
 
-                // Step 3. Return context.
-                context
-            })
+            // Step 3. Return context.
+            context
+        })
     }
 
     #[cfg(feature = "webgl")]
@@ -286,18 +287,15 @@ impl OffscreenCanvas {
             RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(DomRoot::from_ref(self));
         let size = self.get_size();
         let attrs = Self::get_gl_attributes(cx, options)?;
-        self.global()
-            .downcast::<Window>()
-            .and_then(|window| WebGL2RenderingContext::new(cx, window, &canvas, size, attrs))
-            .map(|context| {
-                // Step 2. If context is null, then return null;
-                // otherwise set this's context mode to webgl or webgl2.
-                *self.context.safe_borrow_mut(cx.no_gc()) =
-                    Some(OffscreenRenderingContext::WebGL2(Dom::from_ref(&*context)));
+        WebGL2RenderingContext::new(cx, &self.global(), &canvas, size, attrs).map(|context| {
+            // Step 2. If context is null, then return null;
+            // otherwise set this's context mode to webgl or webgl2.
+            *self.context.safe_borrow_mut(cx.no_gc()) =
+                Some(OffscreenRenderingContext::WebGL2(Dom::from_ref(&*context)));
 
-                // Step 3. Return context.
-                context
-            })
+            // Step 3. Return context.
+            context
+        })
     }
 
     pub(crate) fn placeholder(&self) -> Option<DomRoot<HTMLCanvasElement>> {
@@ -602,7 +600,7 @@ impl OffscreenCanvasMethods<crate::DomTypeHolder> for OffscreenCanvas {
 
                 // Step 7.2.2. Otherwise, resolve result with a new Blob object,
                 // created in global's relevant realm, representing file.
-                let blob_impl = BlobImpl::new_from_bytes(encoded, image_type.as_mime_type().to_owned());
+                let blob_impl = BlobImpl::new_from_bytes(encoded.into(), image_type.as_mime_type().to_owned());
                 let blob = Blob::new(cx, &this.global(), blob_impl);
 
                 promise.resolve_native(cx, &blob);

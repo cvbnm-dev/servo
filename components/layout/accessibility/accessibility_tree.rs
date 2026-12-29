@@ -8,18 +8,20 @@ use std::iter::repeat;
 use std::sync::atomic;
 use std::sync::atomic::AtomicU64;
 
-use accesskit::{ActionRequest, NodeId, Role};
+use accesskit::{ActionRequest, NodeId, Role, TextPosition, TextSelection};
 use layout_api::{
-    AccessibilityActionRequest, AccessibilityDamage, LayoutNode, node_id_from_scroll_id,
+    AccessibilityActionRequest, AccessibilityDamage, DangerousStyleNode, LayoutNode,
+    node_id_from_scroll_id,
 };
 use paint_api::display_list::SpatialTreeNodeInfo;
 use rustc_hash::{FxHashMap, FxHashSet};
-use script::layout_dom::ServoLayoutNode;
+use script::layout_dom::{ServoDangerousStyleDocument, ServoLayoutNode};
 use servo_base::Epoch;
 use servo_base::print_tree::PrintTree;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
-use style::dom::OpaqueNode;
+use style::dom::{OpaqueNode, TDocument};
 use webrender_api::ExternalScrollId;
 use webrender_api::units::LayoutVector2D;
 
@@ -64,12 +66,18 @@ pub struct AccessibilityTree {
     /// Also used for any complete tree walk, such as in [`Self::assert_integrity()`] and
     /// [`Self::print()`].
     root_node: Option<ArcRefCell<AccessibilityNode>>,
+    /// The text selection range to be set on the root node.
+    document_text_selection: Option<TextSelection>,
     /// If any nodes were scrolled since the last update, they are tracked here so that the next
     /// update can update the tree accordingly.
     pending_scroll_updates: FxHashMap<ExternalScrollId, LayoutVector2D>,
     /// Sent to the embedder alongside each [`accesskit::TreeUpdate`], so that the embedder can
     /// drop updates from documents which have been navigated away from.
-    embedder_epoch: Epoch,
+    ///
+    /// This is optional, to allow building and querying the accessibility tree even if an embedder
+    /// is not forwarding `TreeUpdate`s to an AccessKit adapter; for example, when implementing
+    /// WebDriver methods which query accessibility properties.
+    embedder_epoch: Option<Epoch>,
     /// Pending actions which have been processed from [`accesskit::ActionRequest`]s to retrieve the
     /// [`OpaqueNode`] for the corresponding DOM node.
     /// Any [`OpaqueNode`] in this list corresponds to an [`AccessibilityNode`] which is still in
@@ -88,7 +96,7 @@ pub(super) struct AccessibilityUpdate<'update> {
     /// Sent with the initial [`accesskit::TreeUpdate`], and whenever the root node changes.
     /// This is a property of the update, rather than the tree, because it only needs to exist for
     /// updates where one of those two conditions is true.
-    accesskit_tree: Option<accesskit::Tree>,
+    accesskit_tree: Option<accesskit::TreeInfo>,
     /// Nodes that changed their relation to the tree within the current update.
     tree_changes: FxHashMap<NodeId, TreeChange>,
     /// Whether the tree's focused node has changed in this update.
@@ -138,7 +146,7 @@ pub(super) enum TreeChange {
 
 impl AccessibilityTree {
     /// See [`Self::tree_id`] and [`Self::embedder_epoch`] for explanations of the parameters.
-    pub(crate) fn new(tree_id: accesskit::TreeId, embedder_epoch: Epoch) -> Self {
+    pub(crate) fn new(tree_id: accesskit::TreeId, embedder_epoch: Option<Epoch>) -> Self {
         Self {
             nodes: FxHashMap::default(),
             focused_node_id: None,
@@ -146,6 +154,7 @@ impl AccessibilityTree {
             id_to_opaque_node: FxHashMap::default(),
             tree_id,
             root_node: None,
+            document_text_selection: None,
             pending_scroll_updates: FxHashMap::default(),
             embedder_epoch,
             pending_actions: vec![],
@@ -153,22 +162,37 @@ impl AccessibilityTree {
         }
     }
 
+    /// See [`Self::embedder_epoch`].
+    pub(crate) fn set_embedder_epoch_if_none(&mut self, embedder_epoch: Epoch) {
+        if let Some(current_epoch) = self.embedder_epoch {
+            debug_assert!(
+                current_epoch == embedder_epoch,
+                "Attempting to set embedder epoch to a different value"
+            );
+            return;
+        }
+
+        self.embedder_epoch = Some(embedder_epoch);
+    }
+
     /// Update this tree based on the current state of the given DOM tree, and if anything changed,
     /// return an [`accesskit::TreeUpdate`] representing what changed.
     pub(crate) fn update_tree<'update>(
         &mut self,
-        root_dom_node: &ServoLayoutNode<'update>,
+        document: &ServoDangerousStyleDocument<'update>,
         damage_from_dom: AccessibilityDamageMap<'update>,
         action_requests: Vec<ActionRequest>,
         context: AccessibilityContext<'update>,
     ) -> (Option<accesskit::TreeUpdate>, UpdateCounters) {
         let mut update = AccessibilityUpdate::new(damage_from_dom, self);
 
-        self.ensure_root_node(root_dom_node, &context, &mut update);
+        self.ensure_root_node(document, &context, &mut update);
 
         self.apply_changes_from_dom_tree(&context, &mut update);
 
         self.update_focused_node(context.focused_element, &mut update);
+
+        self.update_document_text_selection(&mut update);
 
         self.handle_pending_scroll_updates(&mut update);
 
@@ -199,25 +223,33 @@ impl AccessibilityTree {
             .insert(external_scroll_id, offset);
     }
 
-    /// Get the node corresponding to the root DOM node, and set it as this tree's root. If the root
-    /// node is newly created, which probably means this accessibility tree is newly created, append
-    /// an `AccessibilityDamage::Rebuild` value for it to `damage_from_dom`.
+    /// Get the node corresponding to the root DOM node (the `Document` itself) and set it as
+    /// this tree's root. If the root node is newly created, which probably means this
+    /// accessibility tree is newly created, insert an [`AccessibilityDamage::all()`] value
+    /// for it into the given [`AccessibilityUpdate`].
     fn ensure_root_node<'update>(
         &mut self,
-        root_dom_node: &ServoLayoutNode<'update>,
+        document: &ServoDangerousStyleDocument<'update>,
         context: &AccessibilityContext<'update>,
         update: &mut AccessibilityUpdate<'update>,
     ) {
-        let (root_id, root_node) = self.get_or_create_node(root_dom_node, update);
+        let root_dom_node = document.as_node().layout_node();
+        let (root_id, root_node) = self.get_or_create_node(&root_dom_node, update);
         if update.is_new(&root_id) {
             // We're going to rebuild the whole tree, so ignore any incoming damage.
             update.clear_damage();
             update.insert_damage(root_id, AccessibilityDamage::all());
-            update.insert_dom_node(root_id, *root_dom_node);
+            update.insert_dom_node(root_id, root_dom_node);
             self.populate_pending_scroll_updates_from_scroll_tree(context);
         }
 
-        update.accesskit_tree = Some(accesskit::Tree::new(root_id));
+        if let Some(document_damage) = update.get_damage_mut(&root_id) &&
+            document_damage.contains(AccessibilityDamage::DocumentSelection)
+        {
+            self.document_text_selection = None;
+        }
+
+        update.accesskit_tree = Some(accesskit::TreeInfo::new(root_id));
 
         self.root_node = Some(root_node);
     }
@@ -252,7 +284,11 @@ impl AccessibilityTree {
     /// This will clear any previous pending scroll updates, as the scroll tree contains all scroll
     /// information.
     fn populate_pending_scroll_updates_from_scroll_tree(&mut self, context: &AccessibilityContext) {
-        let scroll_tree = &context.stacking_context_tree.paint_info.scroll_tree;
+        let Some(stacking_context_tree) = context.stacking_context_tree else {
+            return;
+        };
+
+        let scroll_tree = &stacking_context_tree.paint_info.scroll_tree;
         let scroll_updates = scroll_tree
             .nodes
             .iter()
@@ -402,8 +438,53 @@ impl AccessibilityTree {
         self.focused_node_id = focused_node_id;
     }
 
+    fn update_document_text_selection(&mut self, update: &mut AccessibilityUpdate) {
+        let Some(root_node) = self.root_node.clone() else {
+            return;
+        };
+        let mut root_node = root_node.borrow_mut();
+
+        if let Some(selection) = self.document_text_selection {
+            root_node.set_text_selection(selection);
+        } else {
+            root_node.clear_text_selection();
+        }
+
+        if root_node.dirty_state().updated() {
+            update.add(&mut root_node);
+        }
+    }
+
     pub(super) fn focused_node_id(&self) -> Option<NodeId> {
         self.focused_node_id
+    }
+
+    pub(super) fn add_to_document_selection(
+        &mut self,
+        node: NodeId,
+        text_value: &str,
+        range: RangeAny<Utf32CodeUnits>,
+    ) {
+        // TODO(#50873): handle reverse selections.
+        let text_selection = &mut self.document_text_selection.get_or_insert_with(|| {
+            // TODO(#50868): character_index needs to be translated from offset using the same logic
+            // as character_offsets.
+            let character_index = range.start().map_or(0usize, Into::into);
+            let anchor = TextPosition {
+                node,
+                character_index,
+            };
+            TextSelection {
+                anchor,
+                focus: anchor,
+            }
+        });
+
+        let character_index = range.end().map_or(text_value.len(), Into::into);
+        text_selection.focus = TextPosition {
+            node,
+            character_index,
+        };
     }
 
     pub(super) fn get_or_create_node(
@@ -582,7 +663,7 @@ impl AccessibilityTree {
         self.opaque_node_to_id.get(&opaque).cloned()
     }
 
-    pub(crate) fn embedder_epoch(&self) -> Epoch {
+    pub(crate) fn embedder_epoch(&self) -> Option<Epoch> {
         self.embedder_epoch
     }
 
@@ -694,7 +775,7 @@ impl<'update> AccessibilityUpdate<'update> {
         self.tree_changes.get(node_id) == Some(&TreeChange::New)
     }
 
-    /// Consume this `AccessibilityUpdate`, producing an [`accesskit::TreeUpdate`] if there have
+    /// Consume this [`AccessibilityUpdate`], producing an [`accesskit::TreeUpdate`] if there have
     /// been any changes to `tree`.
     /// This will pass `self` into [`AccessibilityTree::remove_stale_nodes()`] to consume
     /// [`Self::tree_changes`].
@@ -768,14 +849,18 @@ impl<'update> AccessibilityUpdate<'update> {
         self.damage_map.insert(node_id, damage);
     }
 
-    pub(super) fn insert_dom_node(&self, node_id: NodeId, dom_node: ServoLayoutNode<'update>) {
-        self.dom_node_map.borrow_mut().insert(node_id, dom_node);
-    }
-
     pub(super) fn take_damage(&mut self, node_id: &NodeId) -> AccessibilityDamage {
         self.damage_map
             .remove(node_id)
             .unwrap_or(AccessibilityDamage::empty())
+    }
+
+    fn get_damage_mut(&mut self, node_id: &NodeId) -> Option<&mut AccessibilityDamage> {
+        self.damage_map.get_mut(node_id)
+    }
+
+    pub(super) fn insert_dom_node(&self, node_id: NodeId, dom_node: ServoLayoutNode<'update>) {
+        self.dom_node_map.borrow_mut().insert(node_id, dom_node);
     }
 
     pub(super) fn take_dom_node(&mut self, node_id: &NodeId) -> Option<ServoLayoutNode<'update>> {
@@ -801,7 +886,7 @@ impl<'update> AccessibilityUpdate<'update> {
 #[cfg(test)]
 #[test]
 fn test_accessibility_update_add_some_nodes_twice() {
-    let mut tree = AccessibilityTree::new(accesskit::TreeId::ROOT, Epoch::default());
+    let mut tree = AccessibilityTree::new(accesskit::TreeId::ROOT, None);
     let mut root_update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), &tree);
 
     let root_node = tree.get_or_create_node_with_id(NodeId(2), &mut root_update);
@@ -816,7 +901,7 @@ fn test_accessibility_update_add_some_nodes_twice() {
     .map(|(id, role)| {
         let id = NodeId(id);
         let node = tree.get_or_create_node_with_id(id, &mut root_update);
-        node.borrow_mut().set_role(role);
+        let _ = node.borrow_mut().set_role(None, role);
         (id, node)
     })
     .collect();
@@ -842,7 +927,7 @@ fn test_accessibility_update_add_some_nodes_twice() {
         update.add(&mut node_4);
         update.add(&mut node_4);
 
-        node_3.set_role(Role::ScrollView);
+        let _ = node_3.set_role(None, Role::ScrollView);
         update.add(&mut node_3);
     }
 

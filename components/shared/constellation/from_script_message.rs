@@ -22,6 +22,7 @@ use euclid::default::Size2D as UntypedSize2D;
 use fonts_traits::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::image_cache::ImageCacheFactory;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     Destination, InsecureRequestsPolicy, Referrer, RequestBody, UpgradeInsecureNavigations,
@@ -42,8 +43,9 @@ use servo_base::id::{
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
-use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
+use storage_traits::client_storage::connection::ToClient;
 use storage_traits::webstorage_thread::WebStorageType;
 use strum::IntoStaticStr;
 #[cfg(feature = "webgpu")]
@@ -52,7 +54,7 @@ use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
-    WindowSizeType,
+    SharedWorkerConnect, WindowSizeType,
 };
 
 pub type ScriptToConstellationSender =
@@ -100,11 +102,18 @@ pub enum ServiceWorkerManagerMsg {
         /// The script url origin.
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
+    UpdateFound {
+        /// The identity of the service worker registration.
+        registration_id: ServiceWorkerRegistrationId,
+        /// The script url origin.
+        origin: ImmutableOrigin,
+    },
 }
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-state>
 /// A service worker has an associated state, which is one of:
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ServiceWorkerState {
     /// "parsed".
     /// It is initially "parsed".
@@ -342,6 +351,7 @@ pub enum ServiceWorkerMsg {
     HandleAlgorithm(ServiceWorkerAlgorithm),
     FinishInstall(ServiceWorkerId),
     SetNetworkOnlineState(bool),
+    ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
     /// Exit the service worker manager
     Exit,
 }
@@ -503,7 +513,11 @@ impl PartialEq for Job {
 /// crate.
 pub trait ServiceWorkerManagerFactory {
     /// Create a `ServiceWorkerManager`.
-    fn create(sw_senders: SWManagerSenders, origin: ImmutableOrigin);
+    fn create(
+        sw_senders: SWManagerSenders,
+        origin: ImmutableOrigin,
+        image_cache_factory: Arc<dyn ImageCacheFactory>,
+    );
 }
 
 /// Specifies the information required to load an auxiliary browsing context.
@@ -682,6 +696,7 @@ pub enum ConstellationInterest {
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
+    ConnectSharedWorker(Box<SharedWorkerConnect>),
     ServiceWorkerStateUpdateDone(ServiceWorkerId, PipelineId),
     ServiceWorkerAlgorithm(ServiceWorkerAlgorithm),
     /// Request to complete the transfer of a set of ports to a router.
@@ -721,6 +736,10 @@ pub enum ScriptToConstellationMessage {
     ),
     /// A global has stopped managing broadcast-channels.
     RemoveBroadcastChannelRouter(BroadcastChannelRouterId, ImmutableOrigin),
+    /// A global wants to open a connection to the client storage thread for
+    /// its origin. The constellation checks the origin and hands the client's
+    /// end of the connection over to the client storage thread.
+    NewClientStorageConnection(ImmutableOrigin, GenericCallback<ToClient>),
     /// A global started managing broadcast channels for a given channel-name.
     NewBroadcastChannelNameInRouter(BroadcastChannelRouterId, String, ImmutableOrigin),
     /// A global stopped managing broadcast channels for a given channel-name.
@@ -851,6 +870,8 @@ pub enum ScriptToConstellationMessage {
     CreateAuxiliaryWebView(AuxiliaryWebViewCreationRequest),
     /// Mark a new document as active
     ActivateDocument,
+    /// Mark a document as having parsed its `<head>` if it's a top-level.
+    TopLevelHeadParsed,
     /// Update the pipeline Url, which can change after redirections.
     SetFinalUrl(ServoUrl),
     /// Verify that a new pipeline is still replacing the entry that owns this state.
@@ -875,8 +896,8 @@ pub enum ScriptToConstellationMessage {
     /// Create a WebGPU Adapter instance
     RequestAdapter(
         GenericCallback<WebGPUAdapterResponse>,
-        wgpu_core::instance::RequestAdapterOptions,
-        wgpu_core::id::AdapterId,
+        webgpu_traits::RequestAdapterOptions,
+        webgpu_traits::id::AdapterId,
     ),
     #[cfg(feature = "webgpu")]
     /// Get WebGPU channel
@@ -933,6 +954,44 @@ impl Default for TargetSnapshotParams {
             iframe_element_referrer_policy: ReferrerPolicy::EmptyString,
         }
     }
+}
+
+/// <https://html.spec.whatwg.org/multipage/#determining-the-origin>
+pub fn determine_the_origin(
+    url: Option<&ServoUrl>,
+    sandbox_flags: SandboxingFlagSet,
+    source_origin: Option<MutableOrigin>,
+) -> MutableOrigin {
+    // Step 1. If sandboxFlags has its sandboxed origin browsing context flag set, then return a new opaque origin.
+    let is_sandboxed =
+        sandbox_flags.contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+    if is_sandboxed {
+        return MutableOrigin::new(ImmutableOrigin::new_opaque());
+    }
+
+    // Step 2. If url is null, then return a new opaque origin.
+    let Some(url) = url else {
+        return MutableOrigin::new(ImmutableOrigin::new_opaque());
+    };
+
+    // Step 3. If url is about:srcdoc, then:
+    if url.is_about_srcdoc() {
+        // Step 3.1 Assert: sourceOrigin is non-null.
+        let source_origin =
+            source_origin.expect("Can't have a null source origin for about:srcdoc");
+        // Step 3.2 Return sourceOrigin
+        return source_origin;
+    }
+
+    // Step 4. If url matches about:blank and sourceOrigin is non-null, then return sourceOrigin.
+    if url.matches_about_blank() &&
+        let Some(source_origin) = source_origin
+    {
+        return source_origin;
+    }
+
+    // Step 5. Return url's origin.
+    MutableOrigin::new(url.origin())
 }
 
 /// <https://html.spec.whatwg.org/multipage/#sequential-focus-direction>

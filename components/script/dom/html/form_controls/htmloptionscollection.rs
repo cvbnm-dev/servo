@@ -80,7 +80,7 @@ impl HTMLOptionsCollection {
 impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollection {
     // FIXME: This shouldn't need to be implemented here since HTMLCollection (the parent of
     // HTMLOptionsCollection) implements NamedGetter.
-    // https://github.com/servo/servo/issues/5875
+    /// <https://github.com/servo/servo/issues/5875>
     //
     /// <https://dom.spec.whatwg.org/#dom-htmlcollection-nameditem>
     fn NamedGetter(&self, cx: &JSContext, name: DOMString) -> Option<DomRoot<Element>> {
@@ -94,7 +94,7 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
 
     // FIXME: This shouldn't need to be implemented here since HTMLCollection (the parent of
     // HTMLOptionsCollection) implements IndexedGetter.
-    // https://github.com/servo/servo/issues/5875
+    /// <https://github.com/servo/servo/issues/5875>
     //
     /// <https://dom.spec.whatwg.org/#dom-htmlcollection-item>
     fn IndexedGetter(&self, cx: &JSContext, index: u32) -> Option<DomRoot<Element>> {
@@ -196,7 +196,7 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
         // Step 1: If element is an ancestor of the select element on which the
         // HTMLOptionsCollection is rooted, then throw a "HierarchyRequestError"
         // DOMException.
-        if node.is_ancestor_of(&root) {
+        if node.is_ancestor_of(cx.no_gc(), &root) {
             return Err(Error::HierarchyRequest(Some(
                 "Added element is an ancestor of the collection's associated select element".into(),
             )));
@@ -207,7 +207,7 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
             // of the select element on which the HTMLOptionsCollection is rooted,
             // then throw a "NotFoundError" DOMException.
             let before_node = before_element.upcast::<Node>();
-            if !root.is_ancestor_of(before_node) {
+            if !root.is_ancestor_of(cx.no_gc(), before_node) {
                 return Err(Error::NotFound(Some(
                     "`before` element is not a descendant of the collection's associated select element".into(),
                 )));

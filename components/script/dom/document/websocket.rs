@@ -452,7 +452,9 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
             let bytes = blob.get_bytes().unwrap_or_default();
             let _ = self
                 .callback
-                .send(WebSocketDomAction::SendMessage(MessageData::Binary(bytes)));
+                .send(WebSocketDomAction::SendMessage(MessageData::Binary(
+                    bytes.to_vec(),
+                )));
         }
 
         Ok(())
@@ -662,8 +664,11 @@ impl TaskOnce for MessageReceivedTask {
             MessageData::Text(text) => text.to_jsval(cx, message.handle_mut()),
             MessageData::Binary(data) => match ws.binary_type.get() {
                 BinaryType::Blob => {
-                    let blob =
-                        Blob::new(cx, &global, BlobImpl::new_from_bytes(data, String::new()));
+                    let blob = Blob::new(
+                        cx,
+                        &global,
+                        BlobImpl::new_from_bytes(data.into(), String::new()),
+                    );
                     blob.to_jsval(cx, message.handle_mut());
                 },
                 BinaryType::Arraybuffer => {
@@ -682,7 +687,7 @@ impl TaskOnce for MessageReceivedTask {
             ws.upcast(),
             &global,
             message.handle(),
-            Some(ws.origin().ascii_serialization().as_ref()),
+            Some(ws.origin().ascii_serialization()),
             None,
             vec![],
         );

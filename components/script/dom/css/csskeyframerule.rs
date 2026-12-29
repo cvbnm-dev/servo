@@ -13,7 +13,10 @@ use style::stylesheets::CssRuleType;
 use style::stylesheets::keyframes_rule::Keyframe;
 
 use super::cssrule::{CSSRule, SpecificCSSRule};
-use super::cssstyledeclaration::{CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner};
+use super::cssstyledeclaration::{
+    CSSModificationAccess, CSSPropertyDeclarationBlock, CSSStyleDeclaration, CSSStyleOwner,
+};
+use super::cssstyleproperties::CSSStyleProperties;
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::bindings::codegen::Bindings::CSSKeyframeRuleBinding::CSSKeyframeRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -29,7 +32,7 @@ pub(crate) struct CSSKeyframeRule {
     #[ignore_malloc_size_of = "Stylo"]
     #[no_trace]
     keyframe_rule: RefCell<Arc<Locked<Keyframe>>>,
-    style_declaration: MutNullableDom<CSSStyleDeclaration>,
+    style_declaration: MutNullableDom<CSSStyleProperties>,
 }
 
 impl CSSKeyframeRule {
@@ -69,7 +72,13 @@ impl CSSKeyframeRule {
         guard: &SharedRwLockReadGuard,
     ) {
         if let Some(ref style_decl) = self.style_declaration.get() {
-            style_decl.update_property_declaration_block(&keyframerule.read_with(guard).block);
+            style_decl
+                .upcast::<CSSStyleDeclaration>()
+                .update_property_declaration_block(
+                    CSSPropertyDeclarationBlock::PropertyDeclarationBlock(
+                        keyframerule.read_with(guard).block.clone(),
+                    ),
+                );
         }
         *self.keyframe_rule.borrow_mut() = keyframerule;
     }
@@ -77,15 +86,17 @@ impl CSSKeyframeRule {
 
 impl CSSKeyframeRuleMethods<crate::DomTypeHolder> for CSSKeyframeRule {
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframerule-style>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_declaration.or_init(|| {
             let guard = self.css_rule.shared_lock().read();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 self.global().as_window(),
                 CSSStyleOwner::CSSRule(
                     Dom::from_ref(self.upcast()),
-                    RefCell::new(self.keyframe_rule.borrow().read_with(&guard).block.clone()),
+                    RefCell::new(CSSPropertyDeclarationBlock::PropertyDeclarationBlock(
+                        self.keyframe_rule.borrow().read_with(&guard).block.clone(),
+                    )),
                 ),
                 None,
                 CSSModificationAccess::ReadWrite,

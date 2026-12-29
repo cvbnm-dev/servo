@@ -2,9 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::LazyLock;
+
 use app_units::Au;
+use fonts::TypographicMode;
 use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
 use malloc_size_of_derive::MallocSizeOf;
+use paint_api::display_list::TouchAction;
 use servo_config::pref;
 use style::Zero;
 use style::color::AbsoluteColor;
@@ -24,8 +28,8 @@ use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
-    TextWrapMode, TopLayer, WhiteSpaceCollapse,
+    BorderSideWidth, BorderStyle, Inert, Inset, Interactivity, ItemPlacement, LengthPercentage,
+    Margin, PointerEvents, SelfAlignment, TextWrapMode, TopLayer, Visibility, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -223,7 +227,7 @@ impl AspectRatio {
         ratio_dependent_axis: LogicalAxis,
         ratio_determining_size: Au,
     ) -> Au {
-        match ratio_dependent_axis {
+        let dependent_size = match ratio_dependent_axis {
             // Calculate the inline size from the block size
             LogicalAxis::Inline => {
                 (ratio_determining_size + self.box_sizing_adjustment.block).scale_by(self.i_over_b) -
@@ -235,7 +239,10 @@ impl AspectRatio {
                     .scale_by(1.0 / self.i_over_b) -
                     self.box_sizing_adjustment.block
             },
-        }
+        };
+
+        // Floor by zero, since the inner size of a box cannot be negative.
+        Au::zero().max(dependent_size)
     }
 
     pub(crate) fn from_logical_content_ratio(i_over_b: CSSFloat) -> Self {
@@ -328,16 +335,6 @@ pub(crate) trait ComputedValuesExt {
         box_size: LogicalVec2<Size<Au>>,
         pbm: &PaddingBorderMargin,
     ) -> LogicalVec2<Size<Au>>;
-    fn content_min_box_size_for_min_size(
-        &self,
-        box_size: LogicalVec2<Size<Au>>,
-        pbm: &PaddingBorderMargin,
-    ) -> LogicalVec2<Size<Au>>;
-    fn content_max_box_size_for_max_size(
-        &self,
-        box_size: LogicalVec2<Size<Au>>,
-        pbm: &PaddingBorderMargin,
-    ) -> LogicalVec2<Size<Au>>;
     fn border_style_color(
         &self,
         containing_block_writing_mode: WritingMode,
@@ -359,7 +356,11 @@ pub(crate) trait ComputedValuesExt {
     fn has_layout_containment(&self, fragment_flags: FragmentFlags) -> bool;
     fn containment_establishes_containing_block(&self, fragment_flags: FragmentFlags) -> bool;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
-    fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
+    fn establishes_block_formatting_context(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_box_style: &Self,
+    ) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
@@ -376,10 +377,12 @@ pub(crate) trait ComputedValuesExt {
         &self,
         natural_aspect_ratio: Option<CSSFloat>,
         padding_border_sums: &LogicalVec2<Au>,
+        target_writing_mode: WritingMode,
     ) -> Option<AspectRatio>;
     fn preferred_aspect_ratio_for_non_replaced(
         &self,
         padding_border_sums: &LogicalVec2<Au>,
+        target_writing_mode: WritingMode,
     ) -> Option<AspectRatio>;
     fn background_is_transparent(&self) -> bool;
     fn webrender_primitive_flags(&self) -> wr::PrimitiveFlags;
@@ -400,6 +403,19 @@ pub(crate) trait ComputedValuesExt {
     /// Whether or not this style causes conditional hanging in inline layout
     /// i.e. if it is `white-space-collapse: preserve` and `text-wrap-mode: wrap`.
     fn white_space_may_hang_conditionally(&self) -> bool;
+    /// Get the [`TypographicMode`] for these [`ComputedValues`] based on the writing mode.
+    fn typographic_mode(&self) -> TypographicMode;
+    /// Whether this style indicates that a `Fragment` will participate in hit testing
+    /// based on the vairous style properties that affect it.
+    fn participates_in_hit_testing(&self, fragment_flags: FragmentFlags) -> bool;
+    /// The effective `touch-action` for this box and its descendants. The restriction
+    /// chains from the box up through its ancestors, but starts fresh at boxes that
+    /// can be panned by touch themselves.
+    fn effective_touch_action(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_touch_action: TouchAction,
+    ) -> TouchAction;
 }
 
 impl ComputedValuesExt for ComputedValues {
@@ -408,11 +424,18 @@ impl ComputedValuesExt for ComputedValues {
             match inset {
                 Inset::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Inset::Auto => LengthPercentageOrAuto::Auto,
-                Inset::AnchorFunction(_) => unreachable!("anchor() should be disabled"),
-                Inset::AnchorSizeFunction(_) => unreachable!("anchor-size() should be disabled"),
-                Inset::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor() and anchor-size() should be disabled")
-                },
+                // TODO(#50272): Resolve anchors and use anchor position
+                Inset::AnchorFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, convert),
+                // TODO(#50272): Resolve anchors and use anchor size
+                Inset::AnchorSizeFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, convert),
+                // TODO(#50272): Resolve anchors and use anchor size in calculation
+                Inset::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let position = self.get_position();
@@ -474,42 +497,13 @@ impl ComputedValuesExt for ComputedValues {
     ) -> LogicalVec2<Size<Au>> {
         match self.get_position().box_sizing {
             BoxSizing::ContentBox => box_size,
-            // These may be negative, but will later be clamped by `min-width`/`min-height`
-            // which is clamped to zero.
             BoxSizing::BorderBox => box_size.map_inline_and_block_sizes(
-                |value| value - pbm.padding_border_sums.inline,
-                |value| value - pbm.padding_border_sums.block,
-            ),
-        }
-    }
-
-    fn content_min_box_size_for_min_size(
-        &self,
-        min_box_size: LogicalVec2<Size<Au>>,
-        pbm: &PaddingBorderMargin,
-    ) -> LogicalVec2<Size<Au>> {
-        match self.get_position().box_sizing {
-            BoxSizing::ContentBox => min_box_size,
-            // Clamp to zero to make sure the used size components are non-negative
-            BoxSizing::BorderBox => min_box_size.map_inline_and_block_sizes(
+                // https://www.w3.org/TR/css-sizing-3/#valdef-box-sizing-border-box
+                // > the content box width and height are calculated by subtracting the border
+                // > and padding in the corresponding axis from the specified <length-percentage>,
+                // > and flooring the result at zero (as the inner size of a box cannot be negative)
                 |value| Au::zero().max(value - pbm.padding_border_sums.inline),
                 |value| Au::zero().max(value - pbm.padding_border_sums.block),
-            ),
-        }
-    }
-
-    fn content_max_box_size_for_max_size(
-        &self,
-        max_box_size: LogicalVec2<Size<Au>>,
-        pbm: &PaddingBorderMargin,
-    ) -> LogicalVec2<Size<Au>> {
-        match self.get_position().box_sizing {
-            BoxSizing::ContentBox => max_box_size,
-            // This may be negative, but will later be clamped by `min-width`
-            // which itself is clamped to zero.
-            BoxSizing::BorderBox => max_box_size.map_inline_and_block_sizes(
-                |value| value - pbm.padding_border_sums.inline,
-                |value| value - pbm.padding_border_sums.block,
             ),
         }
     }
@@ -526,11 +520,18 @@ impl ComputedValuesExt for ComputedValues {
 
     fn physical_margin(&self) -> PhysicalSides<LengthPercentageOrAuto<'_>> {
         fn convert(inset: &Margin) -> LengthPercentageOrAuto<'_> {
+            static ZERO: LazyLock<LengthPercentage> = LazyLock::new(LengthPercentage::zero);
             match inset {
                 Margin::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Margin::Auto => LengthPercentageOrAuto::Auto,
-                Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor-size() should be disabled")
+                // TODO(#50272): Resolve anchors and use anchor size
+                Margin::AnchorSizeFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or_else(|| LengthPercentageOrAuto::LengthPercentage(&ZERO), convert),
+                // TODO(#50272): Resolve anchors and use anchor size in calculation
+                Margin::AnchorContainingCalcFunction(_) => {
+                    LengthPercentageOrAuto::LengthPercentage(&ZERO)
                 },
             }
         }
@@ -798,8 +799,12 @@ impl ComputedValuesExt for ComputedValues {
     ///
     /// NOTE: This should be kept in sync with the checks in `impl
     /// TElement::compute_layout_damage` for `ServoLayoutElement` in
-    /// `components/script/layout_dom/servo_dangerous_style_element.rs`.
-    fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool {
+    /// `components/script/layout_dom/element.rs`.
+    fn establishes_block_formatting_context(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_box_style: &Self,
+    ) -> bool {
         if self
             .get_box()
             .contain
@@ -827,6 +832,15 @@ impl ComputedValuesExt for ComputedValues {
         // for block containers, but we do not support subgrid containers yet which is the
         // only other case.
         if self.get_position().align_content.primary() != AlignFlags::NORMAL {
+            return true;
+        }
+
+        // Per <https://www.w3.org/TR/css-writing-modes-4/#block-flow>:
+        // > If a box has a different writing-mode value than its parent box (i.e. nearest
+        // > ancestor without display: contents): [...]
+        // > - If the box is a block container, then it establishes an independent block
+        // >   formatting context.
+        if self.get_writing_mode() != parent_box_style.get_writing_mode() {
             return true;
         }
 
@@ -1087,9 +1101,10 @@ impl ComputedValuesExt for ComputedValues {
     fn preferred_aspect_ratio_for_non_replaced(
         &self,
         padding_border_sums: &LogicalVec2<Au>,
+        target_writing_mode: WritingMode,
     ) -> Option<AspectRatio> {
         if pref!(layout_css_aspect_ratio_enabled) {
-            self.preferred_aspect_ratio(None, padding_border_sums)
+            self.preferred_aspect_ratio(None, padding_border_sums, target_writing_mode)
         } else {
             None
         }
@@ -1102,6 +1117,7 @@ impl ComputedValuesExt for ComputedValues {
         &self,
         natural_aspect_ratio: Option<CSSFloat>,
         padding_border_sums: &LogicalVec2<Au>,
+        target_writing_mode: WritingMode,
     ) -> Option<AspectRatio> {
         let &GenericAspectRatio {
             ref auto,
@@ -1115,7 +1131,7 @@ impl ComputedValuesExt for ComputedValues {
         }
 
         let to_logical_ratio = |physical_ratio| {
-            if self.writing_mode.is_horizontal() {
+            if target_writing_mode.is_horizontal() {
                 physical_ratio
             } else {
                 1.0 / physical_ratio
@@ -1272,6 +1288,55 @@ impl ComputedValuesExt for ComputedValues {
         *self.get_white_space_collapse() == WhiteSpaceCollapse::Preserve &&
             *self.get_text_wrap_mode() == TextWrapMode::Wrap
     }
+
+    /// <https://www.w3.org/TR/css-writing-modes-3/#typographic-mode>
+    fn typographic_mode(&self) -> TypographicMode {
+        if self.writing_mode.is_horizontal() || self.writing_mode.is_sideways() {
+            TypographicMode::Horizontal
+        } else {
+            TypographicMode::Vertical
+        }
+    }
+
+    fn participates_in_hit_testing(&self, fragment_flags: FragmentFlags) -> bool {
+        if fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT) {
+            return true;
+        }
+        if fragment_flags.contains(FragmentFlags::DO_NOT_PAINT) {
+            return false;
+        }
+
+        // <https://drafts.csswg.org/css-ui-4/#inertness>
+        // > Hit-testing must act as if the pointer-events property were set to none.
+        let inherited_ui = self.get_inherited_ui();
+        if inherited_ui.pointer_events == PointerEvents::None ||
+            inherited_ui._moz_inert == Inert::Inert ||
+            inherited_ui.interactivity == Interactivity::Inert
+        {
+            return false;
+        }
+        if self.get_inherited_box().visibility != Visibility::Visible {
+            return false;
+        }
+        true
+    }
+
+    fn effective_touch_action(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_touch_action: TouchAction,
+    ) -> TouchAction {
+        let overflow = self.effective_overflow(fragment_flags);
+        let scrolls_via_user_input =
+            |overflow| matches!(overflow, Overflow::Scroll | Overflow::Auto);
+        let touch_action = TouchAction::from(self.get_box().touch_action);
+        if scrolls_via_user_input(overflow.x) || scrolls_via_user_input(overflow.y) {
+            // This box can be panned by touch itself, so the chain starts fresh here.
+            touch_action
+        } else {
+            parent_touch_action.intersect(touch_action)
+        }
+    }
 }
 
 pub(crate) enum LayoutStyle<'a> {
@@ -1334,7 +1399,7 @@ impl LayoutStyle<'_> {
         // TODO: Blink and WebKit consider that a `calc()` that contains a percentage fulfills
         // the percentage requirement. See <https://github.com/whatwg/quirks/issues/48>.
         let containing_block_size = LogicalVec2 {
-            inline: containing_block.size.inline_size,
+            inline: containing_block.inline_size(),
             block: if box_size.block.to_percentage().is_some() {
                 containing_block.maybe_quirky_block_size()
             } else {
@@ -1359,11 +1424,11 @@ impl LayoutStyle<'_> {
         });
         let content_box_size = style.content_box_size_for_box_size(box_size, &pbm);
         let min_size = min_size.percentages_relative_to_basis(&containing_block_size_or_zero);
-        let content_min_box_size = style.content_min_box_size_for_min_size(min_size, &pbm);
+        let content_min_box_size = style.content_box_size_for_box_size(min_size, &pbm);
         let max_size = max_size.map_with(&containing_block_size, |size, basis| {
             size.resolve_percentages_for_max(*basis)
         });
-        let content_max_box_size = style.content_max_box_size_for_max_size(max_size, &pbm);
+        let content_max_box_size = style.content_box_size_for_box_size(max_size, &pbm);
         ContentBoxSizesAndPBM {
             content_box_sizes: LogicalVec2 {
                 block: Sizes::new(
@@ -1521,6 +1586,13 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::Flex => DisplayInside::Flex,
             stylo::DisplayInside::Grid => DisplayInside::Grid,
             stylo::DisplayInside::Table => DisplayInside::Table,
+            // Servo doesn't implement MathML math layout yet, so lay out `math` containers
+            // as flow-root boxes: inline math is an atomic inline-level box, block math is
+            // a block-level flow-root.
+            // <https://w3c.github.io/mathml-core/#new-display-math-value>
+            stylo::DisplayInside::Math => DisplayInside::FlowRoot {
+                is_list_item: packed.is_list_item(),
+            },
 
             // These should not be values of DisplayInside, but oh well
             stylo::DisplayInside::None => return Display::None,

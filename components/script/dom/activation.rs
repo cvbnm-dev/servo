@@ -29,9 +29,9 @@ pub(crate) trait Activatable {
     ) {
     }
 
-    // https://dom.spec.whatwg.org/#eventtarget-activation-behavior
-    // event and target are used only by HTMLAnchorElement, in the case
-    // where the target is an <img ismap> so the href gets coordinates appended
+    /// <https://dom.spec.whatwg.org/#eventtarget-activation-behavior>
+    /// event and target are used only by HTMLAnchorElement, in the case
+    /// where the target is an <img ismap> so the href gets coordinates appended
     fn activation_behavior(
         &self,
         cx: &mut js::context::JSContext,
@@ -41,10 +41,12 @@ pub(crate) trait Activatable {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-selector-active>
     fn enter_formal_activation_state(&self, no_gc: &NoGC) {
-        self.as_element().set_active_state(no_gc, true);
+        self.as_element()
+            .set_active_state_on_inclusive_ancestors(no_gc, true);
     }
 
     fn exit_formal_activation_state(&self, no_gc: &NoGC) {
-        self.as_element().set_active_state(no_gc, false);
+        self.as_element()
+            .set_active_state_on_inclusive_ancestors(no_gc, false);
     }
 }

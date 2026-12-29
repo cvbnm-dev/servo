@@ -31,7 +31,7 @@ use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
-    ScrollContainerQueryFlags, StyleData, TextAreaSize, with_layout_state,
+    ScrollContainerQueryFlags, StyleData, with_layout_state,
 };
 use net_traits::ReferrerPolicy;
 use net_traits::request::{CorsSettings, CredentialsMode};
@@ -48,10 +48,12 @@ use selectors::matching::ElementSelectorFlags;
 use selectors::parser::SelectorList;
 use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+use servo_url::ServoUrl;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
+use style::invalidation::element::element_wrapper::ElementSnapshot;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
     self, background_image, border_spacing, font_family, font_size,
@@ -61,9 +63,8 @@ use style::properties::{
     parse_style_attribute,
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
-use style::selector_parser::{
-    PseudoElement, RestyleDamage, SelectorImpl, SelectorParser, Snapshot,
-};
+use style::selector_parser::{PseudoElement, RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
+use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
@@ -109,8 +110,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::{
     ScrollBehavior, ScrollToOptions, WindowMethods,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrScrollIntoViewOptions, NodeOrString, TrustedHTMLOrNullIsEmptyString,
-    TrustedHTMLOrString,
+    BooleanOrScrollIntoViewOptions, NodeOrString, SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    TrustedHTMLOrNullIsEmptyString, TrustedHTMLOrString,
     TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString,
     UnrestrictedDoubleOrKeyframeAnimationOptions, UnrestrictedDoubleOrKeyframeEffectOptions,
 };
@@ -119,11 +120,15 @@ use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, namespace_from_domstring,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
+use crate::dom::bindings::inheritance::{
+    Castable, ElementTypeId, HTMLElementTypeId, MathMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    SVGGraphicsElementTypeId,
+};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
@@ -179,9 +184,12 @@ use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::mathmlelement::MathMLElement;
+use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElement;
+use crate::dom::mathml::mathmlanchorelement::MathMLAnchorElement;
+use crate::dom::mathml::mathmlelement::MathMLElement;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
+use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{
     BindContext, ChildrenMutation, CloneChildrenFlag, IsShadowTree, MoveContext, Node, NodeDamage,
@@ -190,13 +198,13 @@ use crate::dom::node::{
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::Range;
 use crate::dom::raredata::ElementRareData;
-use crate::dom::sanitizer::Sanitizer;
+use crate::dom::sanitizer::{Sanitizer, SanitizerMember};
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::text::Text;
-use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
@@ -229,6 +237,7 @@ pub struct Element {
     style_attribute: DomRefCell<Option<ServoArc<Locked<PropertyDeclarationBlock>>>>,
     attr_list: MutNullableDom<NamedNodeMap>,
     class_list: MutNullableDom<DOMTokenList>,
+    children: MutNullableDom<HTMLCollection>,
     #[no_trace]
     state: Cell<ElementState>,
     /// These flags are set by the style system to indicate the that certain
@@ -347,6 +356,7 @@ impl Element {
             style_attribute: DomRefCell::new(None),
             attr_list: Default::default(),
             class_list: Default::default(),
+            children: Default::default(),
             state: Cell::new(state),
             selector_flags: Default::default(),
             rare_data: Default::default(),
@@ -1469,36 +1479,6 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        // Textual input, specifically text entry and domain specific input has
-        // a default preferred size.
-        //
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
-        let size = self
-            .downcast::<HTMLInputElement>()
-            .and_then(|input_element| {
-                // FIXME(pcwalton): More use of atoms, please!
-                match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
-                    Some("reset") | Some("button") => None,
-                    // Others
-                    _ => match input_element.size_for_layout() {
-                        0 => None,
-                        s => Some(s as i32),
-                    },
-                }
-            });
-
-        if let Some(size) = size {
-            let value = specified::NoCalcLength::from_servo_character_width(size);
-            push(PropertyDeclaration::Width(
-                specified::Size::LengthPercentage(NonNegative(
-                    specified::LengthPercentage::Length(value),
-                )),
-            ));
-        }
-
         let width = if let Some(this) = self.downcast::<HTMLEmbedElement>() {
             this.width()
         } else if let Some(this) = self.downcast::<HTMLIFrameElement>() {
@@ -1732,14 +1712,6 @@ impl<'dom> LayoutDom<'dom, Element> {
             .and_then(|element| element.get_rowspan())
     }
 
-    pub(crate) fn get_textarea_size(self) -> Option<TextAreaSize> {
-        self.downcast::<HTMLTextAreaElement>()
-            .map(|element| TextAreaSize {
-                rows: element.get_rows(),
-                columns: element.get_cols(),
-            })
-    }
-
     #[inline]
     pub(crate) fn is_html_element(&self) -> bool {
         *self.namespace() == ns!(html)
@@ -1922,6 +1894,48 @@ impl Element {
 
     pub(crate) fn html_element_in_html_document(&self) -> bool {
         self.is_html_element() && self.upcast::<Node>().is_in_html_doc()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
+    pub(crate) fn will_lazy_load_element_steps(&self) -> bool {
+        // Step 1. If scripting is disabled for element, then return false.
+        if !self.owner_document().scripting_enabled() {
+            return false;
+        }
+        // TODO: Remove after intersection observers can see a top-level document in another
+        // script thread; until then a lazy element there would never load.
+        if self.owner_window().top_level_document_if_local().is_none() {
+            return false;
+        }
+        // Step 2. If element's lazy loading attribute is in the Lazy state, then return true.
+        if let Some(loading) = self.get_attribute_string_ref(&local_name!("loading")) &&
+            loading.eq_ignore_ascii_case("lazy")
+        {
+            return true;
+        }
+        // Step 3. Return false.
+        false
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
+        if let Some(iframe) = self.downcast::<HTMLIFrameElement>() {
+            iframe.has_lazy_load_resumption_steps()
+        } else if let Some(image) = self.downcast::<HTMLImageElement>() {
+            image.has_lazy_load_resumption_steps()
+        } else {
+            false
+        }
+    }
+
+    /// Run and clear this element's lazy load resumption steps, if it has any.
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+        if let Some(iframe) = self.downcast::<HTMLIFrameElement>() {
+            iframe.resume_lazy_load(cx);
+        } else if let Some(image) = self.downcast::<HTMLImageElement>() {
+            image.resume_lazy_load(cx);
+        }
     }
 
     pub(crate) fn local_name(&self) -> &LocalName {
@@ -2179,11 +2193,9 @@ impl Element {
         // https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls:-the-disabled-attribute
         // > If an element is disabled, it is barred from constraint validation.
         if let Some(validatable) = self.as_maybe_validatable() {
-            validatable
-                .validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
+            validatable.perform_validation_and_update(cx, ValidationFlags::all());
         } else if let Some(internals) = self.get_element_internals() {
-            internals.validity_state(cx).update_pseudo_classes(cx);
+            internals.update_pseudo_classes(cx);
         }
 
         // https://html.spec.whatwg.org/multipage/#custom-element-reactions
@@ -2312,7 +2324,7 @@ impl Element {
             value,
         };
         let attr_ref = AttrRef::Raw(&data);
-        self.will_mutate_attr(cx.no_gc(), attr_ref);
+        self.will_mutate_attr(cx, attr_ref);
         // Step 1: Append to attribute list (push clone, keep original on stack).
         self.attrs.push_raw(ContentAttributeData {
             identifier: data.identifier.clone(),
@@ -2368,19 +2380,16 @@ impl Element {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-change>
-    pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, mut value: AttrValue) {
+    pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, value: AttrValue) {
         // Step 1. Let oldValue be attribute’s value.
-        //
-        // Clone to avoid double borrow
-        let old_value = &attr.value().clone();
         // Step 2. Set attribute’s value to value.
-        self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
-        attr.swap_value(&mut value);
+        self.will_mutate_attr(cx, AttrRef::Dom(attr));
+        let old_value = attr.replace_value(value);
         // Step 3. Handle attribute changes for attribute with attribute’s element, oldValue, and value.
         //
         // Clone: attribute change steps can mutates this attribute again in beforetoggle handler.
         let new_value = attr.value().clone();
-        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(old_value), Some(&new_value));
+        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(&old_value), Some(&new_value));
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-append>
@@ -2394,7 +2403,7 @@ impl Element {
         // Handled by callers of this function and asserted here.
         assert!(attr.upcast::<Node>().owner_doc() == self.node.owner_doc());
         // Step 1. Append attribute to element’s attribute list.
-        self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
+        self.will_mutate_attr(cx, AttrRef::Dom(attr));
         self.attrs.push_dom(attr);
         // Step 4. Handle attribute changes for attribute with element, null, and attribute’s value.
         //
@@ -2569,7 +2578,6 @@ impl Element {
         if let Some(idx) = found_idx {
             let attr = self.attrs.ensure_dom(cx, idx, self);
             // Step 3. Change attribute to value.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(&attr));
             self.change_attribute(cx, &attr, value);
         } else {
             // Step 2. If attribute is null, create an attribute whose namespace is namespace,
@@ -2626,7 +2634,7 @@ impl Element {
             let attr = self.attrs.ensure_dom(cx, idx, self);
 
             // Step 2. Remove attribute from element’s attribute list.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(&attr));
+            self.will_mutate_attr(cx, AttrRef::Dom(&attr));
             self.attrs.remove(idx);
             // Step 3. Set attribute’s element to null.
             attr.set_owner(cx, None);
@@ -2656,10 +2664,10 @@ impl Element {
             .any(|attr| attr.local_name() == local_name && attr.namespace() == &ns!())
     }
 
-    pub(crate) fn will_mutate_attr(&self, no_gc: &NoGC, attr: AttrRef<'_>) {
+    pub(crate) fn will_mutate_attr(&self, cx: &mut JSContext, attr: AttrRef<'_>) {
         self.upcast::<Node>()
-            .owner_doc_unrooted(no_gc)
-            .element_attr_will_change(self, attr);
+            .owner_doc()
+            .element_attr_will_change(cx, self, attr);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
@@ -2752,9 +2760,7 @@ impl Element {
         // This ensures that the attribute is of the expected kind for this
         // specific element. This is inefficient and should probably be done
         // differently.
-        attr.swap_value(
-            &mut vtable.parse_plain_attribute(attr.local_name(), verified_value.clone()),
-        );
+        attr.replace_value(vtable.parse_plain_attribute(attr.local_name(), verified_value.clone()));
 
         // Step 3. Let oldAttr be the result of getting an attribute given attr’s namespace, attr’s local name, and element.
         let position = self.attrs.borrow().iter().position(|old_attr| {
@@ -2778,7 +2784,7 @@ impl Element {
             // Skipped, as that points to self.
 
             // Step 2. Replace oldAttribute by newAttribute in element’s attribute list.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
+            self.will_mutate_attr(cx, AttrRef::Dom(&old_attr));
             self.attrs
                 .set(position, AttributeEntry::Dom(Dom::from_ref(attr)));
             // Step 3. Set newAttribute’s element to element.
@@ -3015,6 +3021,7 @@ impl Element {
     pub(crate) fn parse_fragment(
         &self,
         markup: DOMString,
+        options: &SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
         cx: &mut JSContext,
     ) -> Fallible<DomRoot<DocumentFragment>> {
         // Steps 1-2.
@@ -3034,6 +3041,29 @@ impl Element {
         for child in new_children {
             fragment.upcast::<Node>().AppendChild(cx, &child).unwrap();
         }
+
+        // Ad-hoc workaround for applying the sanitizer config and run scripts option.
+        // FIXME: Implement the new spec for fragment parsing
+        if let Some(sanitizer) = Sanitizer::get_sanitizer_instance_from_options(
+            cx,
+            &self.owner_window(),
+            options,
+            false,
+        )? {
+            sanitizer.sanitize(cx, fragment.upcast(), false)?;
+        }
+        if options.run_scripts() {
+            for node in fragment
+                .upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::No)
+            {
+                if let Some(script) = node.downcast::<HTMLScriptElement>() {
+                    script.set_already_started(false);
+                    script.set_parser_inserted(false);
+                }
+            }
+        }
+
         // Step 5.
         Ok(fragment)
     }
@@ -3111,11 +3141,7 @@ impl Element {
     }
 
     pub(crate) fn explicitly_set_tab_index(&self) -> Option<i32> {
-        if self.has_attribute(&local_name!("tabindex")) {
-            Some(self.get_int_attribute(&local_name!("tabindex"), 0))
-        } else {
-            None
-        }
+        self.get_optional_int_attribute(&local_name!("tabindex"))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tabindex>
@@ -3243,7 +3269,7 @@ impl Element {
             .as_ref()?
             .explicitly_set_attr_elements
             .get(attr)
-            .map(|element| element.as_rooted())
+            .and_then(WeakRef::root)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-associated-element>
@@ -3269,7 +3295,9 @@ impl Element {
                 .upcast::<Node>()
                 .inclusive_ancestors(ShadowIncluding::Yes)
                 .skip(1)
-                .any(|ancestor| ancestor.is_ancestor_of(explicitly_set_attr_element_node))
+                .any(|ancestor| {
+                    ancestor.is_ancestor_of(cx.no_gc(), explicitly_set_attr_element_node)
+                })
             {
                 return Some(explicitly_set_attr_element);
             }
@@ -3325,11 +3353,9 @@ impl Element {
         self.set_string_attribute(cx, attr, DOMString::new());
 
         // Step 3. Set this's explicitly set attr-element to a weak reference to the given value.
-        //
-        // FIXME: weak reference
         self.ensure_rare_data(cx.no_gc())
             .explicitly_set_attr_elements
-            .insert(attr.clone(), Dom::from_ref(value));
+            .insert(attr.clone(), WeakRef::new(value));
     }
 }
 
@@ -4162,17 +4188,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         &self,
         cx: &mut JSContext,
         html: TrustedHTMLOrString,
-        options: &SetHTMLUnsafeOptions,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> ErrorResult {
-        // Step 1. Let compliantHTML be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, html, "Element setHTMLUnsafe", and "script".
-        let compliant_html = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            html,
-            "Element setHTMLUnsafe",
-        )?;
+        // Step 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, html, options, and
+        // "Element setHTMLUnsafe".
+        let (compliant_html, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                html,
+                options,
+                "Element setHTMLUnsafe",
+                None,
+                None,
+            )?;
         // Step 2. Let target be this's template contents if this is a template element; otherwise this.
         let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
             DomRoot::upcast(template.Content(cx))
@@ -4181,7 +4211,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         };
 
         // Step 3. Set and filter HTML given target, this, compliantHTML, options, and false.
-        Sanitizer::set_and_filter_html(cx, &target, self, compliant_html, options, false)?;
+        Sanitizer::set_and_filter_html(
+            cx,
+            &target,
+            self,
+            compliant_html,
+            &compliant_options,
+            false,
+        )?;
 
         Ok(())
     }
@@ -4244,15 +4281,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         value: TrustedHTMLOrNullIsEmptyString,
     ) -> ErrorResult {
-        // Step 1: Let compliantString be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, the given value, "Element innerHTML", and "script".
-        let value = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            value.convert(),
-            "Element innerHTML",
-        )?;
+        // Step 1: Let (compliantString, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, the given value, a new
+        // SetHTMLUnsafeOptions dictionary, "Element innerHTML", this's node document's type, and false.
+        let (compliant_string, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                value.convert(),
+                SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                    SetHTMLUnsafeOptions::empty(),
+                ),
+                "Element innerHTML",
+                Some(self.owner_document().document_type()),
+                Some(false),
+            )?;
         // https://github.com/w3c/DOM-Parsing/issues/1
         let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
             // Step 4: If context is a template element, then set context to
@@ -4266,18 +4309,18 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Fast path for when the value is small, doesn't contain any markup and doesn't require
         // extra work to set innerHTML.
         if !self.node.has_weird_parser_insertion_mode() &&
-            value.len_utf8_or_latin1() < 100 &&
-            !value
+            compliant_string.len_utf8_or_latin1() < 100 &&
+            !compliant_string
                 .as_bytes(cx.no_gc())
                 .iter()
                 .any(|c| matches!(*c, b'&' | b'\0' | b'<' | b'\r'))
         {
-            return Node::SetTextContent(&target, cx, Some(value));
+            return Node::SetTextContent(&target, cx, Some(compliant_string));
         }
 
         // Step 3: Let fragment be the result of invoking the fragment parsing algorithm steps
         // with context and compliantString.
-        let frag = self.parse_fragment(value, cx)?;
+        let frag = self.parse_fragment(compliant_string, &compliant_options, cx)?;
 
         // Step 5: Replace all with fragment within context.
         Node::replace_all(cx, Some(frag.upcast()), &target);
@@ -4304,15 +4347,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         value: TrustedHTMLOrNullIsEmptyString,
     ) -> ErrorResult {
-        // Step 1: Let compliantString be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, the given value, "Element outerHTML", and "script".
-        let value = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            value.convert(),
-            "Element outerHTML",
-        )?;
+        // Step 1: Let (compliantString, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, the given value, a new
+        // SetHTMLUnsafeOptions dictionary, "Element outerHTML", this's node document's type, and false.
+        let (compliant_string, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                value.convert(),
+                SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                    SetHTMLUnsafeOptions::empty(),
+                ),
+                "Element outerHTML",
+                Some(self.owner_document().document_type()),
+                Some(false),
+            )?;
         let context_document = self.owner_document();
         let context_node = self.upcast::<Node>();
         // Step 2: Let parent be this's parent.
@@ -4352,7 +4401,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 6: Let fragment be the result of invoking the
         // fragment parsing algorithm steps given parent and compliantString.
-        let frag = parent.parse_fragment(value, cx)?;
+        let frag = parent.parse_fragment(compliant_string, &compliant_options, cx)?;
         // Step 7: Replace this with fragment within this's parent.
         context_parent.ReplaceChild(cx, frag.upcast(), context_node)?;
         Ok(())
@@ -4374,8 +4423,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        let window = self.owner_window();
-        HTMLCollection::children(cx, &window, self.upcast())
+        self.children.or_init(|| {
+            let window = self.owner_window();
+            HTMLCollection::children(cx, &window, self.upcast())
+        })
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
@@ -4419,7 +4470,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn QuerySelector(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<Option<DomRoot<Element>>> {
         let root = self.upcast::<Node>();
         root.query_selector(cx.no_gc(), selectors)
@@ -4429,7 +4480,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn QuerySelectorAll(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<DomRoot<NodeList>> {
         let root = self.upcast::<Node>();
         root.query_selector_all(cx, selectors)
@@ -4457,10 +4508,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-matches>
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn Matches(&self, selectors: DOMString) -> Fallible<bool> {
+    fn Matches(&self, no_gc: &NoGC, selectors: BorrowedDOMString<'_>) -> Fallible<bool> {
         let document = self.owner_document();
         let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector(selectors.as_str(no_gc), &UrlExtraData(url.get_arc()))
         else {
             return Err(Error::Syntax(
                 format!("'{selectors}' is not a valid selector").into(),
@@ -4482,16 +4534,25 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-webkitmatchesselector>
-    fn WebkitMatchesSelector(&self, selectors: DOMString) -> Fallible<bool> {
-        self.Matches(selectors)
+    fn WebkitMatchesSelector(
+        &self,
+        cx: &mut JSContext,
+        selectors: BorrowedDOMString<'_>,
+    ) -> Fallible<bool> {
+        self.Matches(cx, selectors)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-closest>
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn Closest(&self, selectors: DOMString) -> Fallible<Option<DomRoot<Element>>> {
+    fn Closest(
+        &self,
+        cx: &mut JSContext,
+        selectors: BorrowedDOMString<'_>,
+    ) -> Fallible<Option<DomRoot<Element>>> {
         let document = self.owner_document();
         let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector(selectors.as_str(cx.no_gc()), &UrlExtraData(url.get_arc()))
         else {
             return Err(Error::Syntax(Some("Invalid selector".into())));
         };
@@ -4545,15 +4606,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         position: DOMString,
         text: TrustedHTMLOrString,
     ) -> ErrorResult {
-        // Step 1: Let compliantString be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, string, "Element insertAdjacentHTML", and "script".
-        let text = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            text,
-            "Element insertAdjacentHTML",
-        )?;
+        // Step 1: Let (compliantString, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, string, a new
+        // SetHTMLUnsafeOptions dictionary, "Element insertAdjacentHTML", this's node document's type,
+        // and false.
+        let (compliant_html, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                text,
+                SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                    SetHTMLUnsafeOptions::empty(),
+                ),
+                "Element insertAdjacentHTML",
+                Some(self.owner_document().document_type()),
+                Some(false),
+            )?;
         let position = position.parse::<AdjacentPosition>()?;
 
         // Step 2: Let context be null.
@@ -4595,7 +4663,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 5: Let fragment be the result of invoking the
         // fragment parsing algorithm steps with context and compliantString.
-        let fragment = context.parse_fragment(text, cx)?;
+        let fragment = context.parse_fragment(compliant_html, &compliant_options, cx)?;
 
         // Step 6.
         self.insert_adjacent(cx, position, fragment.upcast())
@@ -5477,6 +5545,8 @@ impl VirtualMethods for Element {
                         },
                     }
                 }
+
+                node.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
             },
             local_name!("name") => {
                 // Keep the name in rare data for fast access
@@ -5521,7 +5591,7 @@ impl VirtualMethods for Element {
                 }
                 slottable.assign_a_slot(cx);
             },
-            local_name!("role") => {
+            local_name!("role") | local_name!("aria-label") => {
                 self.upcast::<Node>()
                     .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
             },
@@ -5609,7 +5679,7 @@ impl VirtualMethods for Element {
             document.window().parent_info().is_some() &&
             document
                 .GetBody()
-                .is_some_and(|body| body.upcast::<Node>().is_ancestor_of(self.upcast::<Node>()))
+                .is_some_and(|body| body.upcast::<Node>().is_ancestor_of(cx.no_gc(), self.upcast::<Node>()))
         {
             use embedder_traits::frame_observation::{Event, record};
             record(Event::BodyDescendant);
@@ -5822,9 +5892,60 @@ impl Element {
                 let element = self.downcast::<HTMLElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
+            NodeTypeId::Element(ElementTypeId::SVGElement(
+                SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGAElement),
+            )) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
+            NodeTypeId::Element(ElementTypeId::MathMLElement(
+                MathMLElementTypeId::MathMLAnchorElement,
+            )) => {
+                let element = self.downcast::<MathMLAnchorElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
             _ => None,
         };
         element.filter(|elem| elem.is_instance_activatable())
+    }
+
+    /// Get the full URL of the `href` attribute of this hyperlink element, returning
+    /// `None` if the URL could not be parsed against the `Document`'s base URL.
+    pub(crate) fn full_href_url_for_user_interface(&self) -> Option<ServoUrl> {
+        debug_assert!(self.as_maybe_hyperlink().is_some());
+        let href = self.get_attribute_string_ref(&local_name!("href"))?;
+        self.owner_document()
+            .base_url()
+            .join(href.value().as_ref())
+            .ok()
+    }
+
+    pub(crate) fn as_maybe_hyperlink(&self) -> Option<&dyn HyperlinkElement> {
+        match self.upcast::<Node>().type_id() {
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLAnchorElement,
+            )) => {
+                let element = self.downcast::<HTMLAnchorElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLAreaElement)) => {
+                let element = self.downcast::<HTMLAreaElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::SVGElement(
+                SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGAElement),
+            )) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::MathMLElement(
+                MathMLElementTypeId::MathMLAnchorElement,
+            )) => {
+                let element = self.downcast::<MathMLAnchorElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            _ => None,
+        }
     }
 
     pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {
@@ -5891,9 +6012,7 @@ impl Element {
     pub(crate) fn is_invalid(&self, cx: &mut JSContext, needs_update: bool) -> bool {
         if let Some(validatable) = self.as_maybe_validatable() {
             if needs_update {
-                validatable
-                    .validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                validatable.perform_validation_and_update(cx, ValidationFlags::all());
             }
             return validatable.is_instance_validatable(cx.no_gc()) &&
                 !validatable.satisfies_constraints();
@@ -5966,12 +6085,31 @@ impl Element {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-selector-active>
-    pub(crate) fn set_active_state(&self, no_gc: &NoGC, value: bool) {
-        self.set_state(no_gc, ElementState::ACTIVE, value);
-
-        if let Some(parent) = self.upcast::<Node>().GetParentElement() {
-            parent.set_active_state(no_gc, value);
+    ///
+    /// This sets the active state on this [`Element`] and all inclusive flat tree ancestors.
+    pub(crate) fn set_active_state_on_inclusive_ancestors(&self, no_gc: &NoGC, value: bool) {
+        for inclusive_ancestor in self
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .filter_map(UnrootedDom::downcast::<Element>)
+        {
+            inclusive_ancestor.set_state(no_gc, ElementState::ACTIVE, value);
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-blur>
+    pub(crate) fn blur(&self, cx: &mut JSContext) {
+        // TODO: Run the unfocusing steps. Focus the top-level document, not
+        //       the current document.
+        if !self.focus_state() {
+            return;
+        }
+        // <https://html.spec.whatwg.org/multipage/#unfocusing-steps>
+        self.owner_document().focus_handler().focus(
+            cx,
+            &FocusableArea::Viewport,
+            FocusTrigger::Script,
+        );
     }
 
     pub(crate) fn focus_state(&self) -> bool {
@@ -5994,8 +6132,17 @@ impl Element {
         self.set_state(no_gc, ElementState::FOCUS_WITHIN, value);
     }
 
-    pub(crate) fn set_hover_state(&self, no_gc: &NoGC, value: bool) {
-        self.set_state(no_gc, ElementState::HOVER, value);
+    /// <https://html.spec.whatwg.org/multipage/#concept-selector-hover>
+    ///
+    /// This sets the hover state on this [`Element`] and all inclusive flat tree ancestors.
+    pub(crate) fn set_hover_state_on_inclusive_ancestors(&self, no_gc: &NoGC, value: bool) {
+        for inclusive_ancestor in self
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .filter_map(UnrootedDom::downcast::<Element>)
+        {
+            inclusive_ancestor.set_state(no_gc, ElementState::HOVER, value);
+        }
     }
 
     pub(crate) fn read_write_state(&self) -> bool {
@@ -6032,32 +6179,32 @@ impl Element {
 
         // Step 2. Let nodes be removedNode’s shadow-including inclusive descendants that have
         // their fullscreen flag set, in shadow-including tree order.
-        let nodes: Vec<DomRoot<Element>> = self
+        rooted_vec!(let nodes <- self
             .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::Yes)
-            .filter_map(DomRoot::downcast::<Element>)
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+            .filter_map(UnrootedDom::downcast::<Element>)
             .filter(|element| element.fullscreen_flag())
-            .collect();
+            .map(|element| (*element).clone()));
 
         // Step 3. For each node in nodes:
-        for node in nodes {
+        for node in nodes.iter() {
             // Step 3.1. If node is document’s fullscreen element, exit fullscreen document.
-            if document.overlay_handler().fullscreen_element().as_deref() == Some(&*node) {
+            if document.overlay_handler().fullscreen_element().as_deref() == Some(node) {
                 let _ = document.overlay_handler().exit_fullscreen(cx);
             }
             // Step 3.2. Otherwise, unfullscreen node.
             else {
                 document
                     .overlay_handler()
-                    .unfullscreen_an_element(cx.no_gc(), &node);
+                    .unfullscreen_an_element(cx.no_gc(), node);
             }
 
             // Step 3.3. If document’s top layer contains node, remove from the top layer
             // immediately given node.
-            if document.overlay_handler().top_layer_contains(&node) {
+            if document.overlay_handler().top_layer_contains(node) {
                 document
                     .overlay_handler()
-                    .remove_an_element_from_the_top_layer_immediately(&node, cx.no_gc());
+                    .remove_an_element_from_the_top_layer_immediately(node, cx.no_gc());
             }
         }
     }
@@ -6109,20 +6256,25 @@ impl Element {
         //
         // We use None instead of -1. Since None < Some(_), `max` below matches the spec's
         // maximum with -1.
-        let last_flat_tree_ancestor_index = |node: &Node| {
+        let last_flat_tree_ancestor_index = |node: &Node, inclusive: bool| {
             combined_popovers.iter().rposition(|popover| {
                 node.inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+                    .skip(!inclusive as usize)
                     .any(|ancestor| **ancestor == *popover.upcast::<Node>())
             })
         };
-        let popover_ancestor_index = last_flat_tree_ancestor_index(self.upcast());
+        let popover_ancestor_index = last_flat_tree_ancestor_index(self.upcast(), false);
 
         // Step 6. Let sourceAncestorIndex be -1.
         // Step 7. If source is not null, then set sourceAncestorIndex to the index of the last
         // item in combinedPopovers of which source is a flat tree descendant, or -1 if there is
         // none.
+        //
+        // See https://github.com/whatwg/html/issues/13504
+        // This actually has to be the inclusive flat tree descendant, as the source itself can be
+        // an open popover. We thus have to include it so that it stays open.
         let source_ancestor_index =
-            source.and_then(|source| last_flat_tree_ancestor_index(source.upcast()));
+            source.and_then(|source| last_flat_tree_ancestor_index(source.upcast(), true));
 
         // Step 8. Let ancestorIndex be the maximum of popoverAncestorIndex and
         // sourceAncestorIndex.
@@ -6169,12 +6321,30 @@ impl Element {
         !document.is_fully_active() || (!self.is::<HTMLAnchorElement>() && !self.is_connected())
     }
 
-    pub(crate) fn get_computed_role(&self, cx: &mut JSContext) -> Option<DOMString> {
-        let accesskit_node = self
+    pub(crate) fn get_computed_label(&self, cx: &mut JSContext) -> String {
+        let Some(accesskit_node) = self
             .owner_window()
-            .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())?;
-        let aria_role = ACCESSKIT_ROLE_TO_ARIA_ROLE.get(&accesskit_node.role())?;
-        Some(TracedDOMString::from(aria_role.clone()).root())
+            .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())
+        else {
+            warn!("No accesskit node found for {self:?}");
+            return String::default();
+        };
+
+        accesskit_node.label().map(String::from).unwrap_or_default()
+    }
+
+    pub(crate) fn get_computed_role(&self, cx: &mut JSContext) -> Option<String> {
+        let Some(accesskit_node) = self
+            .owner_window()
+            .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())
+        else {
+            warn!("No accesskit node found for {self:?}");
+            return None;
+        };
+
+        ACCESSKIT_ROLE_TO_ARIA_ROLE
+            .get(&accesskit_node.role())
+            .map(|atom| atom.to_string())
     }
 }
 
@@ -6216,6 +6386,59 @@ impl Element {
         let has_readonly_attribute = self.has_attribute(&local_name!("readonly"));
         self.set_read_write_state(no_gc, has_readonly_attribute);
     }
+
+    #[inline]
+    pub(crate) fn attribute_influences_other_pseudo_class_state(&self, attr: AttrRef<'_>) -> bool {
+        match self.upcast::<Node>().type_id() {
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLTableElement,
+            )) => attr.local_name() == &local_name!("border"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn add_other_pseudo_class_state_to_snapshot(
+        &self,
+        cx: &mut JSContext,
+        snapshot: &mut Snapshot,
+    ) {
+        if snapshot.has_other_pseudo_class_state() {
+            return;
+        }
+        snapshot
+            .flags
+            .insert(SnapshotFlags::HAS_OTHER_PSEUDO_CLASS_STATE);
+
+        let mut attr = None;
+        let mut attr_value = None;
+        if Self::is_table_border_nonzero(
+            self.upcast::<Node>().type_id(),
+            |namespace, local_name| {
+                attr = self.get_attribute_with_namespace(cx, namespace, local_name);
+                attr_value = attr.as_ref().map(|attr| attr.value());
+                attr_value.as_deref()
+            },
+        ) {
+            snapshot
+                .flags
+                .insert(SnapshotFlags::IS_TABLE_BORDER_NONZERO);
+        }
+    }
+
+    pub(crate) fn is_table_border_nonzero<'a>(
+        type_id: NodeTypeId,
+        get_attr: impl FnOnce(&Namespace, &LocalName) -> Option<&'a AttrValue>,
+    ) -> bool {
+        if type_id !=
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLTableElement,
+            ))
+        {
+            return false;
+        }
+        let attr = get_attr(&ns!(), &local_name!("border"));
+        !matches!(attr, None | Some(AttrValue::UInt(_, 0)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -6248,6 +6471,13 @@ impl AttributeMutation<'_> {
         match *self {
             AttributeMutation::Set(old) => old.map(|value| value.to_string()),
             AttributeMutation::Removed => Some(attr.value().to_string()),
+        }
+    }
+
+    pub(crate) fn old_value_as_atom(&self, attr: AttrRef<'_>) -> Option<Atom> {
+        match *self {
+            AttributeMutation::Set(old) => old.map(|value| value.as_atom().clone()),
+            AttributeMutation::Removed => Some(attr.value().as_atom().clone()),
         }
     }
 }

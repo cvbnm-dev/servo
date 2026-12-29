@@ -167,6 +167,7 @@ pub(crate) fn outer_inline(
     // TODO: Replace `depends_on_contents` with `content_size.get().is_some()` once `LazyCell::get()`
     // becomes stable.
     let depends_on_contents = Cell::new(false);
+    let containing_block_writing_mode = containing_block.style.writing_mode;
     let content_size = LazyCell::new(|| {
         depends_on_contents.set(true);
         let constraint_space = if establishes_containing_block {
@@ -205,9 +206,19 @@ pub(crate) fn outer_inline(
                     .replace_if_indefinite_with(containing_block.maybe_quirky_block_size().into())
             }
             if has_quirky_block_size {
-                ConstraintSpace::new_quirky(block_size, style, aspect_ratio)
+                ConstraintSpace::new_quirky(
+                    block_size,
+                    style,
+                    aspect_ratio,
+                    containing_block_writing_mode,
+                )
             } else {
-                ConstraintSpace::new(block_size, style, aspect_ratio)
+                ConstraintSpace::new(
+                    block_size,
+                    style,
+                    aspect_ratio,
+                    containing_block_writing_mode,
+                )
             }
         } else {
             // Even if the size doesn't directly depend on block constraints, since this box
@@ -219,9 +230,19 @@ pub(crate) fn outer_inline(
             // block size constraint to be transferred so the ratio is irrelevant.
             // We only get into here for anonymous blocks, for which the assumption holds.
             if containing_block.has_quirky_block_size() {
-                ConstraintSpace::new_quirky(block_size, containing_block.style, None)
+                ConstraintSpace::new_quirky(
+                    block_size,
+                    containing_block.style,
+                    None,
+                    containing_block_writing_mode,
+                )
             } else {
-                ConstraintSpace::new(block_size, containing_block.style, None)
+                ConstraintSpace::new(
+                    block_size,
+                    containing_block.style,
+                    None,
+                    containing_block_writing_mode,
+                )
             }
         };
         get_inline_content_size(&constraint_space)
@@ -285,14 +306,13 @@ pub(crate) fn outer_inline(
             // We need a comment here to avoid breaking `./mach test-tidy`.
             matches!(size, Size::Numeric(numeric) if numeric.has_percentage())
         };
-        let writing_mode = containing_block.style.writing_mode;
         if content_box_sizes.inline.preferred.is_initial() &&
-            has_percentage(style.box_size(writing_mode).inline)
+            has_percentage(style.box_size(containing_block_writing_mode).inline)
         {
             preferred_min_content = Au::zero();
         }
         if content_box_sizes.inline.max.is_initial() &&
-            has_percentage(style.max_box_size(writing_mode).inline)
+            has_percentage(style.max_box_size(containing_block_writing_mode).inline)
         {
             max_min_content = Some(Au::zero());
         }
@@ -432,9 +452,12 @@ impl From<&StyleSize> for Size<LengthPercentage> {
             StyleSize::FitContent => Size::FitContent,
             StyleSize::FitContentFunction(lp) => Size::FitContentFunction(lp.0.clone()),
             StyleSize::Stretch | StyleSize::WebkitFillAvailable => Size::Stretch,
-            StyleSize::AnchorSizeFunction(_) | StyleSize::AnchorContainingCalcFunction(_) => {
-                unreachable!("anchor-size() should be disabled")
+            // TODO(#50272): Resolve anchors and use anchor size
+            StyleSize::AnchorSizeFunction(function) => {
+                function.fallback.as_ref().map_or(Size::Initial, Self::from)
             },
+            // TODO(#50272): Resolve anchors and use anchor size in calculation
+            StyleSize::AnchorContainingCalcFunction(_) => Size::Initial,
         }
     }
 }
@@ -449,9 +472,12 @@ impl From<&StyleMaxSize> for Size<LengthPercentage> {
             StyleMaxSize::FitContent => Size::FitContent,
             StyleMaxSize::FitContentFunction(lp) => Size::FitContentFunction(lp.0.clone()),
             StyleMaxSize::Stretch | StyleMaxSize::WebkitFillAvailable => Size::Stretch,
-            StyleMaxSize::AnchorSizeFunction(_) | StyleMaxSize::AnchorContainingCalcFunction(_) => {
-                unreachable!("anchor-size() should be disabled")
+            // TODO(#50272): Resolve anchors and use anchor size
+            StyleMaxSize::AnchorSizeFunction(function) => {
+                function.fallback.as_ref().map_or(Size::Initial, Self::from)
             },
+            // TODO(#50272): Resolve anchors and use anchor size in calculation
+            StyleMaxSize::AnchorContainingCalcFunction(_) => Size::Initial,
         }
     }
 }

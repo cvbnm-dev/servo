@@ -393,11 +393,6 @@ impl UAShadowRoot<ShadowTree> for HTMLMediaElement {
     fn borrow_for_shadow_tree(&self) -> Ref<'_, Option<ShadowTree>> {
         self.shadow_tree.borrow()
     }
-
-    // TODO: Remove this and properly implement controls in the UA shadow root
-    fn should_mark_as_ua_widget(&self) -> bool {
-        false
-    }
 }
 
 impl HTMLMediaElement {
@@ -483,25 +478,32 @@ impl HTMLMediaElement {
             .as_ref()
             .is_some_and(|player| !player.lock().unwrap().paused());
 
-        if self.is_potentially_playing() && !is_playing {
-            if let Some(ref player) = *self.player.borrow() {
-                let player = player.lock().unwrap();
+        let is_potentially_playing = self.is_potentially_playing();
 
-                if let Err(error) = player.set_playback_rate(self.playback_rate.get()) {
-                    warn!("Could not set the playback rate: {error:?}");
+        match (is_playing, is_potentially_playing) {
+            (false, true) => {
+                if let Some(ref player) = *self.player.borrow() {
+                    let player = player.lock().unwrap();
+
+                    if let Err(error) = player.set_playback_rate(self.playback_rate.get()) {
+                        warn!("Could not set the playback rate: {error:?}");
+                    }
+                    if let Err(error) = player.set_volume(self.volume.get()) {
+                        warn!("Could not set the volume: {error:?}");
+                    }
+                    if let Err(error) = player.play() {
+                        error!("Could not play media: {error:?}");
+                    }
                 }
-                if let Err(error) = player.set_volume(self.volume.get()) {
-                    warn!("Could not set the volume: {error:?}");
+            },
+            (true, false) => {
+                if let Some(ref player) = *self.player.borrow() &&
+                    let Err(error) = player.lock().unwrap().pause()
+                {
+                    error!("Could not pause player: {error:?}");
                 }
-                if let Err(error) = player.play() {
-                    error!("Could not play media: {error:?}");
-                }
-            }
-        } else if is_playing &&
-            let Some(ref player) = *self.player.borrow() &&
-            let Err(error) = player.lock().unwrap().pause()
-        {
-            error!("Could not pause player: {error:?}");
+            },
+            (true, true) | (false, false) => {},
         }
 
         self.update_keep_alive();
@@ -1423,7 +1425,7 @@ impl HTMLMediaElement {
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
     fn select_next_source_child(&self, cx: &mut JSContext) {
         // Step 9.children.12. Forget the media element's media-resource-specific tracks.
-        self.AudioTracks(cx).clear();
+        self.AudioTracks(cx).clear(cx.no_gc());
         self.VideoTracks(cx).clear();
 
         // Step 9.children.13. Find next candidate: Let candidate be null.
@@ -1744,7 +1746,7 @@ impl HTMLMediaElement {
                         MEDIA_ERR_SRC_NOT_SUPPORTED)));
 
                     // Step 2. Forget the media element's media-resource-specific tracks.
-                    this.AudioTracks(cx).clear();
+                    this.AudioTracks(cx).clear(cx.no_gc());
                     this.VideoTracks(cx).clear();
 
                     // Step 3. Set the element's networkState attribute to the NETWORK_NO_SOURCE
@@ -1870,7 +1872,7 @@ impl HTMLMediaElement {
             // object, then detach it.
 
             // Step 7.4. Forget the media element's media-resource-specific tracks.
-            self.AudioTracks(cx).clear();
+            self.AudioTracks(cx).clear(cx.no_gc());
             self.VideoTracks(cx).clear();
 
             // Step 7.5. If readyState is not set to HAVE_NOTHING, then set it to that state.
@@ -2571,7 +2573,7 @@ impl HTMLMediaElement {
 
             // Steps 2. Update the media element's audioTracks attribute's AudioTrackList object
             // with the new AudioTrack object.
-            audio_track_list.add(&audio_track);
+            audio_track_list.add(cx.no_gc(), &audio_track);
 
             // Step 3. Let enable be unknown.
             // Step 4. If either the media resource or the URL of the current media resource
@@ -3010,7 +3012,8 @@ impl HTMLMediaElement {
     }
 
     fn remove_controls(&self, cx: &mut JSContext) {
-        if let Some(id) = self.media_controls_id.borrow_mut().take() {
+        let id = self.media_controls_id.safe_borrow_mut(cx).take();
+        if let Some(id) = id {
             // We also rerun this when removing controls, even if time marches on
             // hasn't run yet. That way, existing cues that are rendered will be
             // repositioned accordingly

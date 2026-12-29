@@ -41,7 +41,7 @@ pub use webrender_api::ExternalImageSource;
 use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
 use webrender_api::{
     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
-    ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
+    ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceKey, FontInstanceOptions,
     FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
     PipelineId as WebRenderPipelineId,
 };
@@ -102,10 +102,10 @@ pub enum PaintMessage {
     PipelineExited(WebViewId, PipelineId, PipelineExitSource),
     /// Inform WebRender of the existence of this pipeline.
     SendInitialTransaction(WebViewId, WebRenderPipelineId),
-    /// Scroll the given node ([`ExternalScrollId`]) by the provided delta. This
+    /// Scroll the given node ([`ExternalScrollId`]) to the provided offset. This
     /// will only adjust the node's scroll position and will *not* do panning in
     /// the pinch zoom viewport.
-    ScrollNodeByDelta(
+    ScrollNodeToOffset(
         WebViewId,
         WebRenderPipelineId,
         LayoutVector2D,
@@ -170,7 +170,7 @@ pub enum PaintMessage {
         FontInstanceKey,
         FontKey,
         f32,
-        FontInstanceFlags,
+        FontInstanceOptions,
         FontInstancePlatformOptions,
         Vec<FontVariation>,
     ),
@@ -259,21 +259,21 @@ impl CrossProcessPaintApi {
         }
     }
 
-    /// Scroll the given node ([`ExternalScrollId`]) by the provided delta. This
+    /// Scroll the given node ([`ExternalScrollId`]) to the provided offset. This
     /// will only adjust the node's scroll position and will *not* do panning in
     /// the pinch zoom viewport.
-    pub fn scroll_node_by_delta(
+    pub fn scroll_node_to_offset(
         &self,
         webview_id: WebViewId,
         pipeline_id: WebRenderPipelineId,
-        delta: LayoutVector2D,
-        scroll_id: ExternalScrollId,
+        offset: LayoutVector2D,
+        external_scroll_id: ExternalScrollId,
     ) {
-        if let Err(error) = self.0.send(PaintMessage::ScrollNodeByDelta(
+        if let Err(error) = self.0.send(PaintMessage::ScrollNodeToOffset(
             webview_id,
             pipeline_id,
-            delta,
-            scroll_id,
+            offset,
+            external_scroll_id,
         )) {
             warn!("Error scrolling node: {error}");
         }
@@ -451,7 +451,7 @@ impl CrossProcessPaintApi {
         font_instance_key: FontInstanceKey,
         font_key: FontKey,
         size: f32,
-        flags: FontInstanceFlags,
+        font_instance_options: FontInstanceOptions,
         options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
     ) {
@@ -460,7 +460,7 @@ impl CrossProcessPaintApi {
             font_instance_key,
             font_key,
             size,
-            flags,
+            font_instance_options,
             options,
             variations,
         ));
