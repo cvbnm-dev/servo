@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Decoding a loaded image settles in a task</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+promise_test(async () => {
+  const image = new Image();
+  const loaded = new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = reject;
+  });
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>';
+  image.src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+  await loaded;
+  assert_true(image.complete);
+  assert_equals(image.naturalWidth, 4);
+
+  const order = [];
+  const decoded = image.decode().then(() => order.push('decode'));
+  queueMicrotask(() => queueMicrotask(() => order.push('microtask checkpoint')));
+  await decoded;
+  assert_array_equals(order, ['microtask checkpoint', 'decode']);
+}, 'A completely available SVG resolves decode() after the current microtask checkpoint');
+</script>
