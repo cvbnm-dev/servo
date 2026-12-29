@@ -704,9 +704,9 @@ pub(crate) fn handle_get_computed_style(
     let computed_style = window.GetComputedStyle(cx, elem, None);
     let computed_style = computed_style.upcast::<CSSStyleDeclaration>();
 
-    let msg = (0..computed_style.Length(cx.no_gc()))
+    let msg = (0..computed_style.Length(cx))
         .map(|i| {
-            let name = computed_style.Item(cx.no_gc(), i);
+            let name = computed_style.Item(cx, i);
             NodeStyle {
                 value: String::from(computed_style.GetPropertyValue(cx, name.clone())),
                 priority: String::from(computed_style.GetPropertyPriority(name.clone())),
