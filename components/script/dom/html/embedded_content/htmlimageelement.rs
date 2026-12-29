@@ -510,19 +510,12 @@ impl HTMLImageElement {
             },
         };
 
-        // Fire image.onload and loadend
         if trigger_image_load {
             self.fire_event_including_host(cx, atom!("load"));
-            // TODO: https://html.spec.whatwg.org/multipage/#fire-a-progress-event-or-event
-            self.upcast::<EventTarget>()
-                .fire_event(cx, atom!("loadend"));
         }
 
-        // Fire image.onerror
         if trigger_image_error {
             self.fire_event_including_host(cx, atom!("error"));
-            self.upcast::<EventTarget>()
-                .fire_event(cx, atom!("loadend"));
         }
     }
 

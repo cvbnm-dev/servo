@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Image completion does not dispatch loadend</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>';
+
+for (const [outcome, source] of [['load', svg], ['error', 'invalid SVG']]) {
+  promise_test(async t => {
+    const image = new Image();
+    t.add_cleanup(() => image.remove());
+    const events = [];
+    image.addEventListener('loadend', () => events.push('loadend'));
+    const completed = new Promise(resolve => {
+      for (const type of ['load', 'error']) {
+        image.addEventListener(type, () => {
+          events.push(type);
+          resolve();
+        }, {once: true});
+      }
+    });
+
+    image.src = 'data:image/svg+xml,' + encodeURIComponent(source);
+    document.body.append(image);
+    await completed;
+    await new Promise(resolve => t.step_timeout(resolve, 0));
+    assert_array_equals(events, [outcome]);
+  }, 'The image dispatches ' + outcome + ' without a legacy loadend event');
+}
+</script>
