@@ -194,6 +194,7 @@ use crate::dom::sanitizer::Sanitizer;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -3702,7 +3703,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn GetClientRects(&self, cx: &mut JSContext) -> DomRoot<DOMRectList> {
         embedder_traits::navigation_observation::Effect::Rendering.record();
         let win = self.owner_window();
-        let raw_rects = self.upcast::<Node>().border_boxes(cx);
+        let mut raw_rects = self.upcast::<Node>().border_boxes(cx);
+        if raw_rects.is_empty() && servo_config::pref!(dom_svg_basic_geometry_enabled) &&
+            let Some(graphics) = self.downcast::<SVGGraphicsElement>() &&
+            let Some(rect) = graphics.basic_shape_client_rect(cx)
+        {
+            raw_rects.push(rect);
+        }
         let rects: Vec<DomRoot<DOMRect>> = raw_rects
             .into_iter()
             .map(|rect| {
@@ -3758,7 +3765,17 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn GetBoundingClientRect(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
         embedder_traits::navigation_observation::Effect::Rendering.record();
         let win = self.owner_window();
-        let rect = self.upcast::<Node>().border_box(cx).unwrap_or_default();
+        let rect = self
+            .upcast::<Node>()
+            .border_box(cx)
+            .or_else(|| {
+                if !servo_config::pref!(dom_svg_basic_geometry_enabled) {
+                    return None;
+                }
+                self.downcast::<SVGGraphicsElement>()?
+                    .basic_shape_client_rect(cx)
+            })
+            .unwrap_or_default();
         debug_assert!(rect.size.width.to_f64_px() >= 0.0 && rect.size.height.to_f64_px() >= 0.0);
         DOMRect::new(
             cx,
