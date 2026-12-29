@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Changing a committed iframe's attributes before its document completes</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/iframe-embed-object.html#navigate-an-iframe-or-frame">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/utils.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<body>
+<script>
+for (const [remote, inline] of [[false, false], [true, false], [false, true]]) {
+  promise_test(async t => {
+    const origin = remote ? get_host_info().HTTP_REMOTE_ORIGIN : location.origin;
+    const key = token();
+    const held = `resources/held-frame-navigation.py?key=${key}&signal=${token()}`;
+    t.add_cleanup(() => fetch(held + "&release", { credentials: "omit" }));
+    const frame = document.createElement("iframe");
+    t.add_cleanup(() => frame.remove());
+    const injector = "/html/browsers/browsing-the-web/navigating-across-documents/" +
+      "replace-before-load/resources/code-injector.html";
+    const code = `
+      const held = new Image();
+      held.src = ${JSON.stringify(new URL(held, location.href).href)};
+      document.body.append(held);
+      parent.postMessage([location.href, document.readyState], ${JSON.stringify(location.origin)});
+    `;
+    frame.src = origin + injector + "?pipe=sub(none)&code=" + encodeURIComponent(code);
+    const report = new Promise(resolve => {
+      const handler = event => {
+        if (event.origin === origin && event.source === frame.contentWindow) {
+          window.removeEventListener("message", handler);
+          resolve(event.data);
+        }
+      };
+      window.addEventListener("message", handler);
+      t.add_cleanup(() => window.removeEventListener("message", handler));
+    });
+    const length = history.length;
+    document.body.append(frame);
+    const [seenURL, state] = await report;
+    assert_equals(seenURL, frame.src);
+    assert_not_equals(state, "complete");
+    assert_equals((await fetch(held + "&started")).status, 204);
+    const replacement = inline ? "about:srcdoc" : new URL("/common/blank.html?new", location.href).href;
+    const replaced = new Promise(resolve => {
+      frame.addEventListener("load", () => {
+        if (frame.contentDocument?.URL === replacement) resolve();
+      });
+    });
+    if (inline) {
+      frame.srcdoc = "";
+    } else {
+      frame.src = replacement;
+    }
+    await replaced;
+    assert_equals(history.length, length);
+  }, `A committed ${remote ? "cross-origin" : "same-origin"} child is replaced by ${inline ? "srcdoc" : "src"} while a subresource is held`);
+}
+</script>
