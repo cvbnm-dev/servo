@@ -8,7 +8,7 @@
 <script>
 "use strict";
 promise_test(async t => {
-  const sentinelIframe = await setupSentinelIframe(t);
+  const sentinelIframe = await setupSentinelIframe(t, { observeCachedRestore: true });
   const startingHistoryLength = history.length;
 
   const code = `

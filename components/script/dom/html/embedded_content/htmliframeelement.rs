@@ -471,15 +471,26 @@ impl HTMLIFrameElement {
         load_data: LoadData,
         mode: ProcessingMode,
     ) {
-        // Step 2. If element's content navigable's active document is not completely loaded,
-        // then set historyHandling to "replace".
-        let history_handling = if !self
-            .GetContentDocument()
-            .is_some_and(|doc| doc.completely_loaded())
+        let pipeline = self.pipeline_id();
+        // The navigation algorithm requires replacements for the initial about:blank
+        // document and JavaScript URLs, including when the active document has loaded.
+        let history_handling = if pipeline == self.about_blank_pipeline_id.get()
+            || load_data.url.scheme() == "javascript"
         {
             NavigationHistoryBehavior::Replace
+        } else if let Some(document) = pipeline.and_then(ScriptThread::find_document) {
+            // Read the active document directly when it shares our script thread.
+            // The iframe's WebIDL getter can return null for cross-origin documents.
+            let same_url_and_origin = load_data.url == document.url()
+                && matches!(&load_data.load_origin, LoadOrigin::Script(origin)
+                    if origin.same_origin(&*document.origin()));
+            if !document.completely_loaded() || same_url_and_origin {
+                NavigationHistoryBehavior::Replace
+            } else {
+                NavigationHistoryBehavior::Push
+            }
         } else {
-            // Step 1. Let historyHandling be "auto".
+            // The constellation tracks completeness for remote pipelines.
             NavigationHistoryBehavior::Auto
         };
         // Step 3. If element is an iframe, then set element's pending resource-timing start time
@@ -666,26 +677,7 @@ impl HTMLIFrameElement {
             load_data.container_document_encoding = Some(document.encoding());
         }
 
-        let pipeline_id = self.pipeline_id();
-        // If the initial `about:blank` page is the current page, load with replacement enabled,
-        // see https://html.spec.whatwg.org/multipage/#the-iframe-element:about:blank-3
-        let is_about_blank =
-            pipeline_id.is_some() && pipeline_id == self.about_blank_pipeline_id.get();
-
-        let history_handling = if is_about_blank {
-            NavigationHistoryBehavior::Replace
-        } else {
-            NavigationHistoryBehavior::Push
-        };
-
-        let target_snapshot_params = snapshot_self(self);
-        self.navigate_or_reload_child_browsing_context(
-            cx,
-            load_data,
-            history_handling,
-            mode,
-            target_snapshot_params,
-        );
+        self.navigate_an_iframe_or_frame(cx, load_data, mode);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#create-a-new-child-navigable>

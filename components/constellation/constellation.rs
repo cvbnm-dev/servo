@@ -4027,23 +4027,6 @@ where
             ..
         } = load_info.info;
 
-        // If no url is specified, reload.
-        let old_pipeline = load_info
-            .old_pipeline_id
-            .and_then(|id| self.pipelines.get(&id));
-
-        if let Some(old_pipeline) = old_pipeline {
-            debug!(
-                "{:?}: Old pipeline is {}completely loaded",
-                load_info.old_pipeline_id,
-                if old_pipeline.completely_loaded {
-                    ""
-                } else {
-                    "not "
-                }
-            );
-        }
-
         let is_parent_private = {
             let parent_browsing_context_id = match self.pipelines.get(&parent_pipeline_id) {
                 Some(pipeline) => pipeline.browsing_context_id,
@@ -4071,10 +4054,18 @@ where
             );
         };
 
-        let replace = if history_handling == NavigationHistoryBehavior::Replace {
-            Some(NeedsToReload::No(browsing_context.pipeline_id))
-        } else {
-            None
+        let active_pipeline_id = browsing_context.pipeline_id;
+        let replace = match history_handling {
+            NavigationHistoryBehavior::Replace => Some(NeedsToReload::No(active_pipeline_id)),
+            NavigationHistoryBehavior::Auto
+                if self
+                    .pipelines
+                    .get(&active_pipeline_id)
+                    .is_some_and(|pipeline| !pipeline.completely_loaded) =>
+            {
+                Some(NeedsToReload::No(active_pipeline_id))
+            },
+            _ => None,
         };
 
         let browsing_context_size = browsing_context.viewport_details;

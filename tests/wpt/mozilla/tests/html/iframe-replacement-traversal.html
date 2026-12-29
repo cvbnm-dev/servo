@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Traversal after iframe replacement retains the surrounding history</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/iframe-embed-object.html#navigate-an-iframe-or-frame">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/html/browsers/browsing-the-web/navigating-across-documents/replace-before-load/resources/helpers.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const sentinel = await setupSentinelIframe(t);
+  const start = history.length;
+  const injector = "/html/browsers/browsing-the-web/navigating-across-documents/" +
+    "replace-before-load/resources/code-injector.html";
+  const destination = "/common/blank.html?replacement";
+  const code = `window.addEventListener("load", () => {
+    parent.document.getElementById("child").src = "${destination}";
+  }, { once: true });`;
+  const child = insertIframe(t, injector + "?pipe=sub(none)&code=" + encodeURIComponent(code));
+  child.id = "child";
+  t.add_cleanup(() => child.remove());
+  await waitForLoadAllowingIntermediateLoads(t, child, destination);
+  const replacement = child.contentDocument;
+  assert_equals(history.length, start);
+
+  async function waitForLocation(frame, query) {
+    while (frame.contentWindow.location.search !== query) {
+      await new Promise(resolve => t.step_timeout(resolve, 0));
+    }
+  }
+
+  history.back();
+  await waitForLocation(sentinel, "?sentinelstart");
+  assert_equals(child.contentDocument, replacement, "Back preserved the active replacement document");
+  assert_equals(history.length, start);
+
+  history.forward();
+  await waitForLocation(sentinel, "?sentinelend");
+  assert_equals(child.contentDocument, replacement, "Forward preserved the active replacement document");
+  assert_equals(history.length, start);
+}, "Back and Forward use the sentinel rather than the replaced child entry");
+</script>
