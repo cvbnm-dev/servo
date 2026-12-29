@@ -1,4 +1,4 @@
-window.waitForLoad = (t, iframe, urlRelativeToThisDocument) => {
+window.waitForLoad = (t, iframe, urlRelativeToThisDocument, signal) => {
   return new Promise(resolve => {
     iframe.addEventListener("load", t.step_func(() => {
       assert_equals(iframe.contentWindow.location.href, (new URL(urlRelativeToThisDocument, location.href)).href);
@@ -6,7 +6,7 @@ window.waitForLoad = (t, iframe, urlRelativeToThisDocument) => {
       // Wait a bit longer to ensure all history stuff has settled, e.g. the document is "completely loaded"
       // (which happens from a queued task).
       setTimeout(resolve, 0);
-    }), { once: true });
+    }), { once: true, signal });
   });
 };
 
@@ -33,7 +33,9 @@ window.waitForMessage = () => {
   });
 };
 
-window.setupSentinelIframe = async (t) => {
+const cachedSentinelRestores = new WeakMap();
+
+window.setupSentinelIframe = async (t, { observeCachedRestore = false } = {}) => {
   // If this iframe gets navigated by history.back(), then the iframe under test did not, so we did a replace.
   const sentinelIframe = document.createElement("iframe");
   sentinelIframe.src = "/common/blank.html?sentinelstart";
@@ -41,6 +43,20 @@ window.setupSentinelIframe = async (t) => {
   t.add_cleanup(() => sentinelIframe.remove());
 
   await waitForLoad(t, sentinelIframe, "/common/blank.html?sentinelstart");
+
+  if (observeCachedRestore) {
+    // Register on the initial Window before navigating away from it.
+    const controller = new AbortController();
+    t.add_cleanup(() => controller.abort());
+    const pageshow = new Promise(resolve => {
+      sentinelIframe.contentWindow.addEventListener("pageshow", event => {
+        if (event.persisted) {
+          resolve();
+        }
+      }, { signal: controller.signal });
+    });
+    cachedSentinelRestores.set(sentinelIframe, { pageshow, controller });
+  }
 
   sentinelIframe.src = "/common/blank.html?sentinelend";
   await waitForLoad(t, sentinelIframe, "/common/blank.html?sentinelend");
@@ -50,8 +66,24 @@ window.setupSentinelIframe = async (t) => {
 
 window.checkSentinelIframe = async (t, sentinelIframe) => {
   // Go back. Since iframe should have done a replace, this should move sentinelIframe back, not iframe.
+  const url = "/common/blank.html?sentinelstart";
+  const cached = cachedSentinelRestores.get(sentinelIframe);
+  if (!cached) {
+    history.back();
+    await waitForLoad(t, sentinelIframe, url);
+    return;
+  }
+
+  const load = waitForLoad(t, sentinelIframe, url, cached.controller.signal);
   history.back();
-  await waitForLoad(t, sentinelIframe, "/common/blank.html?sentinelstart");
+  // Recreating the document fires iframe load. A cached document fires persisted pageshow.
+  try {
+    await Promise.race([load, cached.pageshow]);
+    assert_equals(sentinelIframe.contentWindow.location.href, new URL(url, location.href).href,
+                  "Back must restore the sentinel's initial URL");
+  } finally {
+    cached.controller.abort();
+  }
 };
 
 window.insertIframe = (t, url, name) => {
