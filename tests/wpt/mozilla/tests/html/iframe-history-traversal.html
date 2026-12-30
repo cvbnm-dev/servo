@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Iframe history traversal restores its document and signals completion</title>
+<meta name="variant" content="?cached">
+<meta name="variant" content="?evicted">
+<meta name="variant" content="?superseded">
+<meta name="variant" content="?reinsert">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#apply-the-history-step">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#completely-finish-loading">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const mode = location.search.slice(1);
+promise_test(async t => {
+  if (document.readyState !== "complete") {
+    await new Promise(resolve => window.addEventListener("load", resolve, { once: true }));
+  }
+  const evicted = mode !== "cached";
+  const frame = document.createElement("iframe");
+  const firstURL = new URL("/common/blank.html?first", location.href).href;
+  const secondURL = new URL("/common/blank.html?second", location.href).href;
+  const nextLoad = () => new Promise(resolve => {
+    frame.addEventListener("load", resolve, { once: true });
+  });
+  const controller = new AbortController();
+  t.add_cleanup(() => {
+    controller.abort();
+    frame.remove();
+  });
+  const persistedPageShow = () => new Promise(resolve => {
+    frame.contentWindow.addEventListener("pageshow", event => {
+      if (event.persisted) {
+        resolve();
+      }
+    }, { signal: controller.signal });
+  });
+
+  const initialLoad = nextLoad();
+  frame.src = firstURL;
+  document.body.append(frame);
+  await initialLoad;
+  const firstDocument = frame.contentDocument;
+  assert_equals(firstDocument.URL, firstURL);
+  const firstRestore = evicted ? null : persistedPageShow();
+  // Servo retains 20 history steps on either side of the current entry by default.
+  // Going beyond that distance evicts both endpoints in turn.
+  const distance = evicted ? 21 : 1;
+  const initialLength = history.length;
+  for (let i = 1; i < distance; ++i) {
+    const loaded = nextLoad();
+    frame.src = "/common/blank.html?step=" + i;
+    await loaded;
+  }
+  const secondLoad = nextLoad();
+  frame.src = secondURL;
+  await secondLoad;
+  const secondDocument = frame.contentDocument;
+  assert_equals(secondDocument.URL, secondURL);
+  const secondRestore = evicted ? null : persistedPageShow();
+  const historyLength = history.length;
+  assert_equals(historyLength, initialLength + distance);
+  const loads = [];
+  frame.addEventListener("load", () => loads.push(frame.contentDocument?.URL));
+
+  const back = evicted ? nextLoad() : firstRestore;
+  history.go(-distance);
+  if (mode === "superseded" || mode === "reinsert") {
+    // Start a new navigation in this task, before script receives the
+    // pipeline id allocated for the history reload.
+    if (mode === "reinsert") frame.remove();
+    frame.src = "/common/blank.html?replacement";
+    if (mode === "reinsert") document.body.append(frame);
+    await back;
+    assert_equals(frame.contentDocument.URL, frame.src);
+    assert_array_equals(loads, [frame.src], "Only the newer navigation fires load");
+    return;
+  }
+  await back;
+  assert_equals(history.length, historyLength, "Back preserves the number of entries");
+  assert_equals(frame.contentWindow.location.href, firstURL, "Back restores the first URL");
+  assert_equals(frame.contentDocument.URL, firstURL, "The parent sees the restored child document");
+  assert_equals(frame.contentDocument.readyState, "complete");
+  assert_equals(frame.contentDocument === firstDocument, !evicted, "Back restores cached identity only");
+
+  const forward = evicted ? nextLoad() : secondRestore;
+  history.go(distance);
+  await forward;
+  assert_equals(history.length, historyLength, "Forward preserves the number of entries");
+  assert_equals(frame.contentWindow.location.href, secondURL, "Forward restores the second URL");
+  assert_equals(frame.contentDocument.URL, secondURL, "The parent sees the restored child document");
+  assert_equals(frame.contentDocument.readyState, "complete");
+  assert_equals(frame.contentDocument === secondDocument, !evicted, "Forward restores cached identity only");
+  assert_array_equals(loads, evicted ? [firstURL, secondURL] : [],
+                      "Only documents recreated after eviction fire iframe load");
+}, "Iframe history traversal and load events: " + mode);
+</script>

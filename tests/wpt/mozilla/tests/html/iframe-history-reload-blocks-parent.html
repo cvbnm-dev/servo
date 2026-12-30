@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Reloading an evicted iframe preserves the parent load delay</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#potentially-delays-the-load-event">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/utils.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  function heldURL() {
+    return new URL(`resources/held-frame-navigation.py?key=${token()}&signal=${token()}`, location.href);
+  }
+  const start = url => fetch(`${url}&started`, { credentials: "omit" });
+  const release = url => fetch(`${url}&release`, { credentials: "omit" });
+  const frame = document.createElement("iframe");
+  const first = heldURL();
+  const pendingImage = heldURL();
+  const events = [];
+  t.add_cleanup(async () => {
+    frame.remove();
+    await release(pendingImage);
+  });
+  const parentLoad = new Promise(resolve => window.addEventListener("load", () => {
+    events.push("parent load");
+    resolve();
+  }, { once: true }));
+  const pendingChild = new Promise(resolve => window.addEventListener("message", t.step_func(event => {
+    assert_equals(event.source, frame.contentWindow);
+    assert_equals(event.data, "pending document");
+    resolve();
+  }), { once: true }));
+  // Step beyond the 20 entries Servo retains, keeping the parent's load
+  // pending by starting each navigation inside the preceding load handler.
+  const distance = 21;
+  let step = 0;
+  function navigate() {
+    if (step === 0) {
+      assert_equals(frame.contentDocument.URL, first.href);
+      events.push("first load");
+    }
+    if (++step < distance) {
+      frame.src = "/common/blank.html?step=" + step;
+      return;
+    }
+    frame.removeEventListener("load", onLoad);
+    frame.srcdoc = `<img src="${pendingImage}">
+      <script>parent.postMessage("pending document", ${JSON.stringify(location.origin)});<\/script>`;
+  }
+  const onLoad = t.step_func(navigate);
+  frame.addEventListener("load", onLoad);
+  frame.src = first;
+  document.body.append(frame);
+
+  assert_equals((await start(first)).status, 204, "The original document was requested");
+  assert_equals((await release(first)).status, 204);
+  await pendingChild;
+  assert_equals((await start(pendingImage)).status, 204, "The active document is still loading");
+  assert_equals(frame.contentDocument.URL, "about:srcdoc");
+  assert_array_equals(events, ["first load"]);
+  const restored = new Promise(resolve => frame.addEventListener("load", t.step_func(() => {
+    assert_equals(frame.contentDocument.URL, first.href);
+    events.push("restored load");
+    resolve();
+  }), { once: true }));
+
+  history.go(-distance);
+  assert_equals((await start(first)).status, 204, "Back fetched the evicted document again");
+  assert_array_equals(events, ["first load"], "The parent is still waiting for the recreated child");
+  assert_equals((await release(first)).status, 204);
+  await restored;
+  await parentLoad;
+  assert_array_equals(events, ["first load", "restored load", "parent load"]);
+}, "A history reload takes over the delay of the still-loading child it replaces");
+</script>

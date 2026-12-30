@@ -5285,12 +5285,21 @@ where
                     None => None,
                 };
 
-                // Report the navigation before creating the pipeline.
-                if parent_pipeline_id.is_none() {
+                let new_pipeline_id = PipelineId::new();
+                if let Some(parent) = parent_pipeline_id {
+                    // Unlike a normal iframe navigation, script didn't allocate this id.
+                    // Register it before the child can activate or finish loading.
+                    let message = ScriptThreadMessage::StartIFrameHistoryReload {
+                        target: browsing_context_id,
+                        parent,
+                        previous: old_pipeline_id,
+                        child: new_pipeline_id,
+                    };
+                    self.send_message_to_pipeline(parent, message, "Child traversed after closure");
+                } else {
                     self.set_webview_load_status(webview_id, LoadStatus::Started);
                 }
 
-                let new_pipeline_id = PipelineId::new();
                 self.new_pipeline(
                     new_pipeline_id,
                     browsing_context_id,

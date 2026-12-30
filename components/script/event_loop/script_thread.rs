@@ -1967,6 +1967,16 @@ impl ScriptThread {
                     self.handle_web_font_loaded(cx.no_gc(), pipeline_id)
                 }
             },
+            ScriptThreadMessage::StartIFrameHistoryReload {
+                target,
+                parent,
+                previous,
+                child,
+            } => {
+                if let Some(frame) = self.documents.borrow().find_iframe(parent, target) {
+                    frame.start_history_reload(previous, child);
+                }
+            },
             ScriptThreadMessage::IFrameLoadFinished {
                 target: browsing_context_id,
                 parent: parent_id,

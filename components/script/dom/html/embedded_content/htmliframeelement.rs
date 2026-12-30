@@ -811,6 +811,20 @@ impl HTMLIFrameElement {
         }
     }
 
+    /// A cold traversal creates a new pipeline, but the active document stays
+    /// current until the usual navigation update arrives.
+    pub(crate) fn start_history_reload(&self, previous: PipelineId, child: PipelineId) {
+        if let Some(owner) = self.load_blocker_pipeline_id.get() {
+            // Script may already have started another navigation in this frame.
+            if owner != previous {
+                return;
+            }
+            // Keep the parent blocked until the replacement finishes loading.
+            self.load_blocker_pipeline_id.set(Some(child));
+        }
+        self.pending_pipeline_id.set(Some(child));
+    }
+
     /// Returns true if the contained pipeline was updated, false otherwise.
     /// This can occur if the iframe's nested browsing context has changed
     /// since the asynchronous update was started.
