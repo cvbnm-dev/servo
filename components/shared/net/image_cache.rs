@@ -192,6 +192,12 @@ pub trait ImageCacheFactory: Sync + Send {
     ) -> Arc<dyn ImageCache>;
 }
 
+/// Object bounds and the affine map into the rendered SVG image viewport.
+pub struct SvgShapeGeometry {
+    pub bounds: resvg::usvg::Rect,
+    pub to_viewport: resvg::usvg::Transform,
+}
+
 /// An [`ImageCache`] manages fetching and decoding images for a single `Pipeline` for its
 /// `Document` and all of its associated `Worker`s.
 pub trait ImageCache: Sync + Send {
@@ -221,6 +227,10 @@ pub trait ImageCache: Sync + Send {
         origin: &ImmutableOrigin,
         cors_setting: Option<CorsSettings>,
     ) -> ImageCacheResult;
+
+    /// Measure a shape in a private inline SVG geometry snapshot using the
+    /// same parser and viewport conversion as vector image rasterization.
+    fn measure_svg_shape(&self, svg: &[u8], id: &str) -> Option<SvgShapeGeometry>;
 
     /// Returns `RasterizationResult::Image` if the given `image_id` has already been rasterized at the given `size`.
     /// Returns `RasterizationResult::PendingRasterization` if a new job was triggered to perform the rasterization.

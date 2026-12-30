@@ -47,7 +47,7 @@ use js::rust::{
 };
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    ContainerTimingRecord, FragmentType, HitTestFlags, LCPCandidate, Layout,
+    ContainerTimingRecord, FragmentType, HitTestFlags, InlineSvgViewport, LCPCandidate, Layout,
     LayoutImageDestination, PendingImage, PendingImageState, PendingRasterizationImage,
     PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
@@ -172,6 +172,7 @@ use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
 use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
@@ -3019,6 +3020,7 @@ impl Window {
             selection.update_overlaps_document_selection_flags(cx.no_gc());
         }
 
+        let mut svg_sources_to_refresh = Vec::new();
         let restyle_reason = document.restyle_reason(cx.no_gc());
         document.clear_restyle_reasons();
         let restyle = if restyle_reason.needs_restyle() {
@@ -3042,8 +3044,35 @@ impl Window {
             let dirty_root = document
                 .take_dirty_root()
                 .filter(|_| !stylesheets_changed)
-                .or_else(|| document.GetDocumentElement())
-                .map(|root| root.upcast::<Node>().to_trusted_node_address());
+                .or_else(|| document.GetDocumentElement());
+
+            if servo_config::pref!(dom_svg_basic_geometry_enabled)
+                && let Some(root) = &dirty_root
+            {
+                let node = root.upcast::<Node>();
+                // A style change may affect the SVG's serialized geometry even
+                // when the replaced box's own style and size stay the same.
+                if let Some(svg) = node
+                    .inclusive_ancestors(ShadowIncluding::Yes)
+                    .filter_map(|ancestor| {
+                        ancestor.downcast::<SVGSVGElement>().map(DomRoot::from_ref)
+                    })
+                    .last()
+                {
+                    if svg.has_cached_source() {
+                        svg_sources_to_refresh.push(svg);
+                    }
+                } else {
+                    svg_sources_to_refresh.extend(
+                        node.traverse_preorder(ShadowIncluding::Yes)
+                            .filter_map(|node| {
+                                node.downcast::<SVGSVGElement>().map(DomRoot::from_ref)
+                            })
+                            .filter(|svg| svg.has_cached_source()),
+                    );
+                }
+            }
+            let dirty_root = dirty_root.map(|root| root.upcast::<Node>().to_trusted_node_address());
 
             Some(ReflowRequestRestyle {
                 reason: restyle_reason,
@@ -3132,6 +3161,10 @@ impl Window {
             reflow_result.pending_rasterization_images,
             reflow_result.pending_svg_elements_for_serialization,
         );
+
+        for svg in svg_sources_to_refresh {
+            svg.serialize_and_cache_subtree(cx);
+        }
 
         if let Some(candidate) = reflow_result.lcp_candidate {
             self.process_lcp_candidate_post_reflow(candidate, &document);
@@ -3415,6 +3448,28 @@ impl Window {
     ) -> Option<Rect<Au, CSSPixel>> {
         self.layout_reflow(cx, QueryMsg::BoxArea);
         self.box_area_query_without_reflow(node, area, exclude_transform_and_inline)
+    }
+
+    pub(crate) fn inline_svg_viewport(
+        &self,
+        cx: &mut JSContext,
+        svg: &Node,
+    ) -> Option<InlineSvgViewport> {
+        self.layout_reflow(cx, QueryMsg::BoxArea);
+        self.inline_svg_viewport_without_reflow(svg)
+    }
+
+    pub(crate) fn inline_svg_viewport_without_reflow(
+        &self,
+        svg: &Node,
+    ) -> Option<InlineSvgViewport> {
+        let layout = self.layout.borrow();
+        for id in layout.ensure_stacking_context_tree(self.viewport_details.get()) {
+            self.Document()
+                .event_handler()
+                .handle_embedder_scroll_event(id);
+        }
+        layout.query_inline_svg_viewport(svg.to_trusted_node_address())
     }
 
     pub(crate) fn box_areas_query(
@@ -4303,8 +4358,9 @@ impl Window {
         for node in pending_svg_element_for_serialization.into_iter() {
             let node = unsafe { from_untrusted_node_address(node) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
-            svg.serialize_and_cache_subtree(cx);
-            node.dirty(cx.no_gc(), NodeDamage::Other);
+            if svg.serialize_and_cache_subtree(cx) {
+                node.dirty(cx.no_gc(), NodeDamage::Other);
+            }
         }
     }
 

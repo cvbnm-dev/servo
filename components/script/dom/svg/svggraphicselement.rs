@@ -22,6 +22,7 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svggeometry;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 struct BasicGeometry {
@@ -131,6 +132,26 @@ impl SVGGraphicsElement {
     }
 
     pub(crate) fn basic_shape_client_rect(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
+        if let Some(geometry) = svggeometry::query(self.upcast(), cx) {
+            return geometry.client.map(|rect| {
+                Rect::new(
+                    Point2D::new(
+                        Au::from_f32_px(rect.origin.x),
+                        Au::from_f32_px(rect.origin.y),
+                    ),
+                    Size2D::new(
+                        Au::from_f32_px(rect.width()),
+                        Au::from_f32_px(rect.height()),
+                    ),
+                )
+            });
+        }
+
+        // The image renderer can omit shapes, including zero-area shapes.
+        self.legacy_shape_client_rect(cx)
+    }
+
+    fn legacy_shape_client_rect(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
         let BasicGeometry {
             bounds,
             viewport,
@@ -231,18 +252,24 @@ impl SVGGraphicsElement {
 impl SVGGraphicsElementMethods<crate::DomTypeHolder> for SVGGraphicsElement {
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getBBox>
     fn GetBBox(&self, cx: &mut JSContext) -> Fallible<DomRoot<DOMRect>> {
-        let bounds = self
-            .basic_geometry(cx)
-            .ok_or(Error::InvalidState(None))?
-            .bounds;
+        let bounds = svggeometry::query(self.upcast(), cx)
+            .map(|geometry| geometry.local.cast())
+            .or_else(|| {
+                let bounds = self.basic_geometry(cx)?.bounds;
+                Some(Rect::new(
+                    Point2D::new(bounds.origin.x.to_f64_px(), bounds.origin.y.to_f64_px()),
+                    Size2D::new(bounds.width().to_f64_px(), bounds.height().to_f64_px()),
+                ))
+            })
+            .ok_or(Error::InvalidState(None))?;
         let window = self.upcast::<Element>().owner_window();
         Ok(DOMRect::new(
             cx,
             window.upcast(),
-            bounds.origin.x.to_f64_px(),
-            bounds.origin.y.to_f64_px(),
-            bounds.width().to_f64_px(),
-            bounds.height().to_f64_px(),
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.width(),
+            bounds.height(),
         ))
     }
 }

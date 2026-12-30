@@ -37,7 +37,7 @@ pub use container_timing_record::ContainerTimingRecord;
 use embedder_traits::{
     NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, Transform3D};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
@@ -185,6 +185,12 @@ pub struct SVGElementData<'dom> {
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
     pub svg_id: Uuid,
+}
+
+/// The inline SVG image's content box and the outer CSS transform (including scroll).
+pub struct InlineSvgViewport {
+    pub content: Rect<Au, CSSPixel>,
+    pub to_client: Transform3D<f32, CSSPixel, CSSPixel>,
 }
 
 /// The address of a node known to be valid. These are sent from script to layout.
@@ -391,6 +397,8 @@ pub trait Layout {
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>>;
+    fn query_inline_svg_viewport(&self, node: TrustedNodeAddress) -> Option<InlineSvgViewport>;
+
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
 
     /// Collect the text fragments for a DOM Range, in logical order within each node.

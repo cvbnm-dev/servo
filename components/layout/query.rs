@@ -14,9 +14,9 @@ use bitflags::bitflags;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::{Point2D, Rect, Size2D};
 use layout_api::{
-    AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
-    LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
-    ScrollContainerResponse,
+    AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, InlineSvgViewport,
+    LayoutElement, LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse,
+    ScrollContainerQueryFlags, ScrollContainerResponse,
 };
 use paint_api::display_list::ScrollTree;
 use script::layout_dom::ServoLayoutNode;
@@ -127,6 +127,24 @@ pub(crate) fn process_box_area_request(
         };
 
         transform_au_rectangle(rect_union, transform)
+    })
+}
+
+pub(crate) fn process_inline_svg_viewport(
+    layout_thread: &LayoutThread,
+    stacking_context_tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<InlineSvgViewport> {
+    node.with_fragments(|fragments| {
+        let content = fragments
+            .first()?
+            .cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())?;
+        let transform =
+            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)?;
+        Some(InlineSvgViewport {
+            content,
+            to_client: transform.to_transform().with_source().with_destination(),
+        })
     })
 }
 

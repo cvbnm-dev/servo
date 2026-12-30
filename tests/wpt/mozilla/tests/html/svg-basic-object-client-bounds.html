@@ -1,0 +1,162 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG basic object bounds are distinct from client rectangles</title>
+<link rel="help" href="https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getBBox">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  body { margin: 0; }
+  svg { display: block; }
+  .move { transform: translate(50px, 30px); }
+  .move-root { transform: translate(4px, 6px) scale(2); transform-origin: 0 0; }
+</style>
+<svg id="root" width="200" height="100" viewBox="0 0 200 100">
+  <g transform="translate(30 10) scale(2)">
+    <rect id="grouped" x="5" y="4" width="10" height="8"/>
+  </g>
+  <rect id="css" x="5" y="4" width="10" height="8" style="transform: translate(20px, 15px)"/>
+  <svg x="70" y="10" width="40" height="40" viewBox="0 0 20 20">
+    <rect id="nested" x="5" y="4" width="10" height="8"/>
+  </svg>
+  <rect id="plain" x="5" y="4" width="10" height="8"/>
+  <g transform="translate(60 10) scale(2)">
+    <circle id="duplicate" cx="8" cy="7" r="3"/>
+    <ellipse id="duplicate" cx="15" cy="10" rx="5" ry="3"/>
+  </g>
+  <rect id="hidden" x="5" y="4" width="10" height="8" display="none"/>
+  <rect id="zero" x="5" y="4" width="0" height="8"/>
+</svg>
+<script>
+const root = document.querySelector("#root");
+const grouped = document.querySelector("#grouped");
+const css = document.querySelector("#css");
+const nested = document.querySelector("#nested");
+const plain = document.querySelector("#plain");
+const hidden = document.querySelector("#hidden");
+const zero = document.querySelector("#zero");
+const values = rect => [rect.x, rect.y, rect.width, rect.height];
+const local = [5, 4, 10, 8];
+
+for (const [target, screen] of [[plain, local],
+                                [grouped, [40, 18, 20, 16]],
+                                [css, [25, 19, 10, 8]],
+                                [nested, [80, 18, 20, 16]]]) {
+  test(() => assert_array_equals(values(target.getBBox()), local), `${target.id} local bounds`);
+  test(() => assert_array_equals(values(target.getBoundingClientRect()), screen), `${target.id} client bounds`);
+}
+
+test(() => {
+  assert_array_equals(values(hidden.getBoundingClientRect()), [0, 0, 0, 0]);
+}, "Hidden shape has no client rectangles");
+
+test(() => {
+  assert_array_equals(values(zero.getBBox()), [5, 4, 0, 8]);
+}, "Zero-size shape geometry");
+
+function withChangedViewBox(t, check) {
+  // Force geometry to be read before the mutation.
+  assert_equals(root.getBoundingClientRect().width, 200);
+  void grouped.getBoundingClientRect();
+  t.add_cleanup(() => root.setAttribute("viewBox", "0 0 200 100"));
+  root.setAttribute("viewBox", "0 0 100 50");
+  check();
+}
+
+test(t => withChangedViewBox(t, () => {
+  assert_array_equals(values(grouped.getBBox()), local);
+}), "Changing the outer viewBox preserves grouped local bounds");
+
+test(t => withChangedViewBox(t, () => {
+  assert_array_equals(values(grouped.getBoundingClientRect()), [80, 36, 40, 32]);
+}), "Changing the outer viewBox rescales grouped client bounds");
+
+test(t => withChangedViewBox(t, () => {
+  assert_array_equals(values(plain.getBoundingClientRect()), [10, 8, 20, 16]);
+}), "Changing the outer viewBox rescales untransformed client bounds");
+
+function withChangedTranslation(t, check) {
+  void css.getBoundingClientRect();
+  t.add_cleanup(() => { css.style.transform = "translate(20px, 15px)"; });
+  css.style.transform = "translate(40px, 25px)";
+  check();
+}
+
+test(t => withChangedTranslation(t, () => {
+  assert_array_equals(values(css.getBBox()), local);
+}), "Changing CSS translation preserves local bounds");
+
+test(t => withChangedTranslation(t, () => {
+  assert_array_equals(values(css.getBoundingClientRect()), [45, 29, 10, 8]);
+}), "Changing CSS translation moves client bounds");
+</script>
+<script>
+test(() => {
+  const circle = root.querySelector("circle");
+  const ellipse = root.querySelector("ellipse");
+  assert_array_equals(values(circle.getBBox()), [5, 4, 6, 6]);
+  assert_array_equals(values(circle.getBoundingClientRect()), [70, 18, 12, 12]);
+  assert_array_equals(values(ellipse.getBBox()), [10, 7, 10, 6]);
+  assert_array_equals(values(ellipse.getBoundingClientRect()), [80, 24, 20, 12]);
+}, "Circle and ellipse use their own geometry even when they share an author ID");
+
+test(t => {
+  const circle = root.querySelector("circle");
+  t.add_cleanup(() => circle.setAttribute("r", "3"));
+  circle.setAttribute("r", "4");
+  assert_array_equals(values(circle.getBBox()), [4, 3, 8, 8]);
+  assert_array_equals(values(circle.getBoundingClientRect()), [68, 16, 16, 16]);
+}, "A shape geometry attribute change is reflected synchronously");
+
+test(t => {
+  css.style.removeProperty("transform");
+  t.add_cleanup(() => {
+    css.classList.remove("move");
+    css.style.transform = "translate(20px, 15px)";
+  });
+  void css.getBoundingClientRect();
+  css.classList.add("move");
+  assert_array_equals(values(css.getBoundingClientRect()), [55, 34, 10, 8]);
+}, "The query uses the current stylesheet transform");
+
+test(t => {
+  void grouped.getBoundingClientRect();
+  t.add_cleanup(() => root.classList.remove("move-root"));
+  root.classList.add("move-root");
+  assert_array_equals(values(grouped.getBBox()), local);
+  assert_array_equals(values(grouped.getBoundingClientRect()), [84, 42, 40, 32]);
+}, "Layout composes the outer CSS transform with the SVG transform once");
+</script>
+<script>
+test(() => {
+  const rects = grouped.getClientRects();
+  assert_equals(rects.length, 1);
+  assert_array_equals(values(rects[0]), [40, 18, 20, 16]);
+  assert_equals(hidden.getClientRects().length, 0);
+}, "getClientRects uses the same SVG geometry and skips hidden shapes");
+
+test(t => {
+  const scroller = document.createElement("div");
+  scroller.style = "position: absolute; left: 0; top: 0; width: 50px; height: 50px; overflow: scroll";
+  scroller.innerHTML = '<svg width="100" height="100"><g transform="translate(30 10) scale(2)">' +
+    '<rect x="5" y="4" width="10" height="8"/></g></svg>';
+  t.add_cleanup(() => scroller.remove());
+  document.body.append(scroller);
+  const rect = scroller.querySelector("rect");
+  assert_array_equals(values(rect.getBoundingClientRect()), [40, 18, 20, 16]);
+  scroller.scrollTo(11, 7);
+  assert_array_equals(values(rect.getBoundingClientRect()), [29, 11, 20, 16]);
+}, "Client geometry follows the outer SVG's scroll chain");
+</script>
+<script>
+test(t => {
+  t.add_cleanup(() => {
+    css.style.removeProperty("transform-origin");
+    css.style.transform = "translate(20px, 15px)";
+  });
+  css.style.transformOrigin = "10px 5px";
+  css.style.transform = "rotate(180deg)";
+  assert_array_equals(values(css.getBBox()), local);
+  assert_array_equals(values(css.getBoundingClientRect()), [5, -2, 10, 8]);
+}, "CSS transform origin is applied inside the SVG viewport");
+</script>

@@ -5,3 +5,9 @@
 svg > :is(rect, circle, ellipse, g, a) {
   display: inline;
 }
+
+/* The outer SVG uses CSS box rules. Inline SVG graphics use the origin
+ * of their SVG transform reference box. */
+svg :is(svg, rect, circle, ellipse, g, a) {
+  transform-origin: 0 0;
+}

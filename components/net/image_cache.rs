@@ -770,6 +770,15 @@ impl ImageCacheStore {
             .rasterized_vector_images
             .remove(&(*image_id, *device_size))
         {
+            for (pipeline_id, callback) in entry.listeners {
+                callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+                    RasterizationCompleteResponse {
+                        pipeline_id,
+                        image_id: *image_id,
+                        requested_size: *device_size,
+                    },
+                ));
+            }
             if let Some(result) = entry.result {
                 if let Some(image_id) = result.id {
                     self.paint_api.update_images(
@@ -1039,19 +1048,12 @@ impl ImageCache for ImageCacheImpl {
     ) {
         {
             let mut store = self.store.lock();
+            // A superseding SVG paint source can evict a task before
+            // layout registers its listener. A missing task is settled too.
             let key = (image_id, requested_size);
-            if !store.vector_images.contains_key(&image_id) {
-                warn!("Unknown image requested for rasterization for key {key:?}");
-                return;
-            };
-
-            let Some(task) = store.rasterized_vector_images.get_mut(&key) else {
-                warn!("Image rasterization task not found in the cache for key {key:?}");
-                return;
-            };
-
-            // If `result` is `None`, the task is still pending.
-            if task.result.is_none() {
+            if let Some(task) = store.rasterized_vector_images.get_mut(&key) &&
+                task.result.is_none()
+            {
                 task.listeners.push((pipeline_id, callback));
                 return;
             }
@@ -1064,6 +1066,24 @@ impl ImageCache for ImageCacheImpl {
                 requested_size,
             },
         ));
+    }
+
+    fn measure_svg_shape(
+        &self,
+        svg: &[u8],
+        id: &str,
+    ) -> Option<net_traits::image_cache::SvgShapeGeometry> {
+        let tree = parse_svg_document_in_memory(
+            svg,
+            self.usvg_options.clone(),
+            self.usvg_font_resolver.clone(),
+        )
+        .ok()?;
+        let node = tree.node_by_id(id)?;
+        Some(net_traits::image_cache::SvgShapeGeometry {
+            bounds: node.bounding_box()?,
+            to_viewport: node.abs_transform(),
+        })
     }
 
     fn rasterize_vector_image(
