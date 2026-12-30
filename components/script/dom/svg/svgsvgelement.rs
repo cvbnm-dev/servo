@@ -39,6 +39,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::svg::svggeometry;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
@@ -84,7 +85,12 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+    pub(crate) fn has_cached_source(&self) -> bool {
+        self.cached_serialized_data_url.borrow().is_some()
+    }
+
+    /// Returns whether the paint source changed.
+    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut JSContext) -> bool {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -99,24 +105,109 @@ impl SVGSVGElement {
             .is_err()
         {
             error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return self.update_serialized_source(cx.no_gc(), Err(()));
         }
 
+        if servo_config::pref!(dom_svg_basic_geometry_enabled) {
+            self.apply_geometry_style_to_clone(cx, &cloned_node);
+        }
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return self.update_serialized_source(cx.no_gc(), Err(()));
         };
 
         let xml_source: String = xml_source.into();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
+        let source = ServoUrl::parse(&data_url).map_err(|error| {
+            error!("Unable to parse serialized SVG data url: {error}");
+        });
+        self.update_serialized_source(cx.no_gc(), source)
+    }
+
+    fn update_serialized_source(&self, no_gc: &NoGC, source: Result<ServoUrl, ()>) -> bool {
+        if self.cached_serialized_data_url.borrow().as_ref() == Some(&source) {
+            return false;
+        }
+        if self.has_cached_source() {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+        }
+        *self.cached_serialized_data_url.borrow_mut() = Some(source);
+        true
+    }
+
+    fn apply_geometry_style_to_clone(&self, cx: &mut JSContext, cloned_node: &Node) {
+        if let Some(viewport) = self
+            .owner_window()
+            .inline_svg_viewport_without_reflow(self.upcast())
+        {
+            let clone = cloned_node.downcast::<Element>().unwrap();
+            for (name, dimension) in [
+                (local_name!("width"), viewport.content.width()),
+                (local_name!("height"), viewport.content.height()),
+            ] {
+                clone.set_attribute(
+                    cx,
+                    &name,
+                    AttrValue::String(dimension.to_f64_px().to_string()),
+                );
+            }
+            if self
+                .upcast::<Element>()
+                .style_without_reflow()
+                .is_some_and(|style| !style.get_box().transform.0.is_empty())
+            {
+                // CSS layout projects the outer SVG image. Applying its CSS
+                // transform inside the SVG renderer would apply it twice.
+                Self::append_geometry_style(cx, clone, "transform:matrix(1,0,0,1,0,0);");
+            }
+        }
+        let originals = self
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .skip(1);
+        let copies = cloned_node.traverse_preorder(ShadowIncluding::No).skip(1);
+        for (original, copy) in originals.zip(copies) {
+            let (Some(element), Some(clone)) =
+                (original.downcast::<Element>(), copy.downcast::<Element>())
+            else {
+                continue;
+            };
+            if element.namespace() != &ns!(svg)
+                || !matches!(
+                    &**element.local_name(),
+                    "svg" | "g" | "a" | "rect" | "circle" | "ellipse"
+                )
+            {
+                continue;
+            }
+            for (name, value) in svggeometry::shape_attributes(element) {
+                clone.set_attribute(cx, &LocalName::from(name), AttrValue::String(value));
+            }
+            let mut declarations = svggeometry::transform_declaration(element).unwrap_or_default();
+            if svggeometry::is_display_none(element) == Some(true) {
+                declarations.push_str("display:none;");
+            }
+            if !declarations.is_empty() {
+                Self::append_geometry_style(cx, clone, &declarations);
+            }
+        }
+    }
+
+    fn append_geometry_style(cx: &mut JSContext, clone: &Element, declarations: &str) {
+        let name = local_name!("style");
+        let existing = clone
+            .get_attribute_string_value_with_namespace(&ns!(), &name)
+            .unwrap_or_default();
+        // The SVG image parser stops at an empty first declaration.
+        let existing = existing.trim_start_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+        let style = if existing.is_empty() {
+            declarations.to_owned()
+        } else {
+            format!("{existing};{declarations}")
         };
+        clone.set_attribute(cx, &name, AttrValue::String(style));
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {

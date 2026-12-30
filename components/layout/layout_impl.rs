@@ -23,12 +23,12 @@ use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
-    LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
-    OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
-    ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
-    with_layout_state,
+    ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes,
+    InlineSvgViewport, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory,
+    LayoutNode, NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal,
+    ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+    ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity,
+    TrustedNodeAddress, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
@@ -98,7 +98,7 @@ use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
     process_box_area_request, process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
-    process_current_css_zoom_query, process_effective_overflow_query,
+    process_current_css_zoom_query, process_effective_overflow_query, process_inline_svg_viewport,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query,
@@ -454,6 +454,15 @@ impl Layout for LayoutThread {
             };
 
             process_box_area_request(self, stacking_context_tree, node, area, inclusion)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_inline_svg_viewport(&self, node: TrustedNodeAddress) -> Option<InlineSvgViewport> {
+        with_layout_state(|| {
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            process_inline_svg_viewport(self, stacking_context_tree.as_ref()?, node)
         })
     }
 

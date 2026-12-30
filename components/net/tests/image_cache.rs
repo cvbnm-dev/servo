@@ -737,6 +737,77 @@ fn test_svg_rasterization_do_not_double_rasterize() {
 }
 
 #[test]
+fn test_svg_eviction_settles_rasterization_listeners() {
+    let (cache, _key_receiver) = create_test_image_cache();
+    let url = ServoUrl::parse("https://example.com/image.svg").unwrap();
+    let origin = mock_origin();
+    let ImageCacheResult::ReadyForRequest(id) =
+        cache.get_cached_image_status(url, &origin, None)
+    else {
+        panic!("expected a fresh image request");
+    };
+    let (decoded, response) = unbounded();
+    cache.add_listener(create_test_listener(id, decoded));
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponse(
+            create_request_id(),
+            Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
+        ),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg_image_bytes().into()),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+    );
+    let image = loop {
+        match response.recv().expect("image response") {
+            ImageResponse::Loaded(net_traits::image_cache::Image::Vector(image), _) => break image,
+            ImageResponse::MetadataLoaded(_) => (),
+            other => panic!("expected a vector image, got {other:?}"),
+        }
+    };
+
+    // Hold WebRender image keys so rasterization cannot complete normally.
+    let svg_id = Uuid::new_v4();
+    let size = webrender_api::units::DeviceIntSize::new(100, 100);
+    assert!(matches!(
+        cache.rasterize_vector_image(image.id, size, Some(svg_id)),
+        RasterizationResult::PendingRasterization,
+    ));
+    let add_listener = || {
+        let (send, receive) = unbounded();
+        cache.add_rasterization_complete_listener(
+            TEST_PIPELINE_ID,
+            image.id,
+            size,
+            Box::new(move |response| {
+                send.send(response).unwrap();
+            }),
+        );
+        receive
+    };
+    let pending = add_listener();
+    assert!(pending.is_empty());
+    cache.evict_rasterized_image(&svg_id);
+    let late = add_listener();
+
+    for response in [pending, late] {
+        let ImageCacheResponseMessage::VectorImageRasterizationComplete(response) =
+            response.try_recv().expect("eviction settles the rasterization listener")
+        else {
+            panic!("expected rasterization completion");
+        };
+        assert_eq!(response.image_id, image.id);
+        assert_eq!(response.requested_size, size);
+        assert_eq!(response.pipeline_id, TEST_PIPELINE_ID);
+    }
+}
+
+#[test]
 fn test_svg_rasterize_zero_size_fallback() {
     let (cache, key_receiver) = create_test_image_cache();
     let url = ServoUrl::parse("http://example.com/image.svg").unwrap();
