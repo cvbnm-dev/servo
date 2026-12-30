@@ -1116,7 +1116,9 @@ impl ParserContext {
         debug_request_session::mark_origin_keyed();
         // The broker sends this header only for an explicit isolation
         // restriction. Conservatively deny if it reaches this path at all.
-        !headers.contains_key("permissions-policy")
+        let policy_accepted = !headers.contains_key("permissions-policy");
+        debug!("Debug cross-origin isolation policy accepted: {policy_accepted}");
+        policy_accepted
     }
 
     /// <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>

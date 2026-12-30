@@ -1404,10 +1404,8 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
 impl WindowMethods<crate::DomTypeHolder> for Window {
     /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
     fn CrossOriginIsolated(&self) -> bool {
-        let document = self.Document();
-        document.policy_container().debug_cross_origin_isolated
-            && document.active_sandboxing_flag_set().is_empty()
-            && embedder_traits::debug_request_session::post_origin(document.origin().immutable())
+        // The debug policy signal does not establish a concrete agent-cluster mode.
+        false
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-alert>
