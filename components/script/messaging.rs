@@ -95,6 +95,7 @@ impl MixedMessage {
                 ScriptThreadMessage::WebDriverScriptCommand(id, ..) => Some(*id),
                 ScriptThreadMessage::TickAllAnimations(..) => None,
                 ScriptThreadMessage::WebFontLoadFinished(id, ..) => Some(*id),
+                ScriptThreadMessage::StartIFrameHistoryReload { parent: id, .. } => Some(*id),
                 ScriptThreadMessage::IFrameLoadFinished { parent: id, .. } => Some(*id),
                 ScriptThreadMessage::DispatchStorageEvent(id, ..) => Some(*id),
                 #[cfg(feature = "devtools")]

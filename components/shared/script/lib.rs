@@ -285,6 +285,17 @@ pub enum ScriptThreadMessage {
     /// that it should try to resolve `document.fonts.ready` because the font was the last one
     /// loading.
     WebFontLoadFinished(PipelineId, WebFontLoadEvent),
+    /// Reserve the pipeline created by the constellation to reload an evicted iframe entry.
+    StartIFrameHistoryReload {
+        /// The frame being traversed.
+        target: BrowsingContextId,
+        /// The pipeline containing the iframe element.
+        parent: PipelineId,
+        /// The active child pipeline when the traversal started.
+        previous: PipelineId,
+        /// The pipeline fetching the evicted entry.
+        child: PipelineId,
+    },
     /// Notify a parent pipeline that one of its `<iframe>` children has finished loading,
     /// either by completing or by being aborted. When completing this causes the `load` event
     /// to be dispatched at the appropriate iframe element.
